@@ -9,6 +9,9 @@ exclude_re = [
     # mutant name does not say which `+=` it changes, so this also covers the two `index += 2`
     # sites (`**` and `//`), which do not hang. The unspaced `2**3` and `100//3` tests check them.
     "replace \\+= with \\*= in tokenize$",
+    # crates/bot-core/src/bcra.rs: at exactly 100 bps, one decimal prints "100.0", which `trimmed` turns back into "100",
+    # the same as no decimals. No other value changes.
+    "replace < with <= in risk_decimals$",
     # Moving the parser back makes it read the same operand again, forever.
     "replace \\+= with -= in Parser<'a>::parse_(additive|multiplicative|primary)$",
     # Without the exponent cap, the tests' large powers run until the timeout: the slow work the

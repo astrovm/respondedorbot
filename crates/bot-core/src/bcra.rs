@@ -73,6 +73,11 @@ fn trimmed(value: f64, decimals: usize) -> String {
         .to_owned()
 }
 
+/// Country risk shows one decimal below 100 bps and none from 100 up.
+fn risk_decimals(bps: f64) -> usize {
+    usize::from(bps.abs() < 100.0)
+}
+
 fn format_bcra_value(value: &str, percentage: bool) -> String {
     let normalized = if percentage {
         value.replace(',', ".")
@@ -331,11 +336,11 @@ pub fn render_bcra(snapshot: &BcraSnapshot, locale: Locale, today_days: i64) -> 
         }
     }
     if let Some(risk) = &snapshot.country_risk {
-        let decimals = usize::from(risk.value_bps.abs() < 100.0);
+        let decimals = risk_decimals(risk.value_bps);
         let value = trimmed(risk.value_bps, decimals);
         let mut details = risk.valuation_label.iter().cloned().collect::<Vec<_>>();
         if let Some(delta) = risk.delta_one_day.filter(|delta| delta.abs() >= 0.05) {
-            let decimals = usize::from(delta.abs() < 100.0);
+            let decimals = risk_decimals(delta);
             // The filter above keeps only nonzero changes.
             let sign = if delta.is_sign_negative() { "-" } else { "+" };
             let change = format!("{sign}{}", trimmed(delta.abs(), decimals));
@@ -427,6 +432,7 @@ mod tests {
                 "Tasa TAMAR",
                 "Tasa BADLAR",
                 "Reservas internacionales",
+                "Tipo de cambio mayorista",
             ]
             .iter()
             .zip(dates)
@@ -450,6 +456,18 @@ mod tests {
         let most = snapshot(&["15/01/2025", "15/01/2025", "15/01/2025", "16/01/2025"]);
         assert!(
             render_bcra(&most, Locale::En, today).starts_with("BCRA indicators as of 15/01/25\n\n")
+        );
+        // 3 of 5 is more than half.
+        let three_of_five = snapshot(&[
+            "15/01/2025",
+            "15/01/2025",
+            "15/01/2025",
+            "16/01/2025",
+            "17/01/2025",
+        ]);
+        assert!(
+            render_bcra(&three_of_five, Locale::En, today)
+                .starts_with("BCRA indicators as of 15/01/25\n\n")
         );
     }
 
