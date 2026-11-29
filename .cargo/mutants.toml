@@ -1,3 +1,20 @@
 # cargo-mutants settings, used by scripts/mutants.sh.
 # Build and test with the lock file, as CI does.
 additional_cargo_args = ["--locked"]
+
+# Mutants no test can tell apart from the real code, or that only hang.
+exclude_re = [
+    # crates/bot-core/src/ai_calculator.rs: the tokenizer checks the limit after each token,
+    # and the list grows one token at a time, so `>` and `==` first fail at the same token.
+    "replace > with == in tokenize$",
+    # `index *= 1` never moves the tokenizer forward. A test then fails at the token limit or
+    # hangs until the timeout, which costs 2 minutes per mutant and finds nothing.
+    "replace \\+= with \\*= in tokenize$",
+    # Moving the parser back makes it read the same operand again, forever.
+    "replace \\+= with -= in Parser<'a>::parse_(additive|multiplicative|primary)$",
+    # Without the exponent cap, the tests' large powers run until the timeout: the slow work the
+    # cap exists to refuse. The tests check the cap's error text where the result is too big.
+    "replace \\|\\| with && in power$",
+    # crates/bot-core/src/base_conversion.rs: `value *= target` grows the number forever.
+    "replace /= with \\*= in convert_base$",
+]

@@ -3,6 +3,7 @@
 use std::thread;
 use std::time::Duration;
 
+use bot_core::calendar::civil_from_days;
 use bot_core::weather::{
     DEFAULT_WEATHER_LOCATION, WeatherObservation, search_key, select_forecast_hour,
     select_location_candidate,
@@ -298,20 +299,6 @@ fn location_label(location: &Location) -> String {
         }
     }
     parts.join(", ")
-}
-
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    (year + i64::from(month <= 2), month, day)
 }
 
 fn buenos_aires_hour(now_unix: i64) -> String {

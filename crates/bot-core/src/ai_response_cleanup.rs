@@ -143,9 +143,6 @@ fn collapse_double_periods(text: &str) -> String {
 
 #[must_use]
 pub fn strip_leading_context(response: &str, contexts: &[Option<String>]) -> String {
-    if response.is_empty() || contexts.is_empty() {
-        return response.to_owned();
-    }
     let normalized = contexts
         .iter()
         .filter_map(|context| context.as_deref().map(str::trim))
