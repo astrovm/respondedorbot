@@ -59,12 +59,12 @@ mod tests {
     const UNIX_EPOCH_FROM_CE: i64 = 719_163;
 
     #[test]
-    fn every_day_from_year_minus_500_to_4980_matches_chrono() -> Result<(), String> {
+    fn every_day_from_year_minus_500_to_4980_matches_chrono() -> Result<(), &'static str> {
         for days in -900_000..1_100_000 {
             let date = i32::try_from(days + UNIX_EPOCH_FROM_CE)
                 .ok()
                 .and_then(NaiveDate::from_num_days_from_ce_opt)
-                .ok_or_else(|| format!("day {days} is outside chrono's range"))?;
+                .ok_or("a day is outside chrono's range")?;
             let civil = (
                 i64::from(date.year()),
                 i64::from(date.month()),
