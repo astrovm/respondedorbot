@@ -17,4 +17,8 @@ exclude_re = [
     "replace \\|\\| with && in power$",
     # crates/bot-core/src/base_conversion.rs: `value *= target` grows the number forever.
     "replace /= with \\*= in convert_base$",
+    # crates/bot-core/src/command_normalization.rs: `start *= length` stays at 0 forever.
+    "replace \\+= with \\*= in romanize_japanese$",
+    # crates/bot-core/src/polymarket.rs: at exactly 10%, 1 and 2 decimals both print "10".
+    "replace < with <= in render_elections$",
 ]

@@ -4327,6 +4327,80 @@ mod tests {
     }
 
     #[test]
+    fn slug_requests_split_on_commas_and_spaces_and_skip_listed_symbols() {
+        let named = |symbol: &str, name: &str| {
+            let mut asset = coin(symbol, 1.0);
+            asset.name = name.to_owned();
+            asset
+        };
+        assert_eq!(
+            explicit_slug_requests(
+                "examplecoin, othercoin othercoin",
+                &[named("EXC", "Examplecoin"), named("OTC", "Othercoin")]
+            ),
+            vec!["EXAMPLECOIN".to_owned(), "OTHERCOIN".to_owned()]
+        );
+        // A listed symbol is a symbol request, not a slug.
+        assert!(explicit_slug_requests("longcoin", &[named("LONGCOIN", "Longcoin")]).is_empty());
+    }
+
+    #[test]
+    fn a_request_with_a_usable_quote_is_not_missing() {
+        assert!(
+            missing_usable_tokens(&[coin("FOOCOIN", 1.0)], &["FOOCOIN".to_owned()], "USD")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn merging_keeps_a_usable_price_and_other_ids_apart() {
+        let mut rows = vec![coin("BTC", 1.0)];
+        merge_assets(&mut rows, vec![coin("BTC", 2.0), coin("ETH", 3.0)]);
+        assert_eq!(
+            rows.iter()
+                .map(|asset| (asset.symbol.as_str(), asset.quotes["USD"].price))
+                .collect::<Vec<_>>(),
+            vec![("BTC", 1.0), ("ETH", 3.0)]
+        );
+    }
+
+    #[test]
+    fn slug_quotes_keep_only_the_requested_slugs() {
+        let slugged = |slug: &str| {
+            let mut asset = coin("EXC", 1.0);
+            asset.slug = slug.to_owned();
+            asset
+        };
+        let mut rows = vec![slugged("examplecoin"), slugged("other")];
+        retain_requested_slugs(&mut rows, &["EXAMPLECOIN".to_owned()]);
+        assert_eq!(
+            rows.iter()
+                .map(|asset| asset.slug.as_str())
+                .collect::<Vec<_>>(),
+            vec!["examplecoin"]
+        );
+    }
+
+    #[test]
+    fn a_query_of_several_unknown_words_goes_to_stocks_as_typed() {
+        let nothing = Selection {
+            rows: Vec::new(),
+            count: 0,
+            requested: Vec::new(),
+            explicit_requested: Vec::new(),
+        };
+        let words = ["APPLE".to_owned(), "INC".to_owned()];
+        assert_eq!(
+            stock_fallback_query("apple inc", &nothing, &words),
+            "apple inc"
+        );
+        assert_eq!(
+            stock_fallback_query("apple inc", &nothing, &words[..1]),
+            "APPLE"
+        );
+    }
+
+    #[test]
     fn top_list_counts_include_unrequested_coins_within_the_count() {
         assert_eq!(select_assets("foo,5", &[coin("BTC", 1.0)]).rows.len(), 1);
         assert_eq!(requested_count("inf"), 0);

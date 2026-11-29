@@ -83,6 +83,34 @@ mod tests {
     };
 
     #[test]
+    fn a_recovered_result_needs_both_the_summary_and_the_marker() {
+        // Only the summary matches the result.
+        assert_eq!(
+            evaluate_compaction(
+                Some("new"),
+                Some("m1"),
+                Some("new"),
+                Some("m1"),
+                Some("new"),
+                "m2"
+            ),
+            CompactionDisposition::SaveAndSettle
+        );
+        // Only the marker matches the target.
+        assert_eq!(
+            evaluate_compaction(
+                Some("old"),
+                Some("m2"),
+                Some("old"),
+                Some("m2"),
+                Some("new"),
+                "m2"
+            ),
+            CompactionDisposition::SaveAndSettle
+        );
+    }
+
+    #[test]
     fn evaluates_recovery_obsolescence_generation_and_save_paths() {
         assert_eq!(
             evaluate_compaction(

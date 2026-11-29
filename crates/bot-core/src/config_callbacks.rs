@@ -71,7 +71,8 @@ fn evaluate_creditless(input: &ConfigCallbackInput) -> ConfigCallbackEvaluation 
     let current = input.current_creditless_limit;
     let limit = match input.value.as_str() {
         "none" => Some(0),
-        "decrease" => current.map(|value| if value < 0 { value } else { (value - 1).max(0) }),
+        // A negative limit means unlimited and stays as it is; 0 cannot go lower.
+        "decrease" => current.map(|value| if value > 0 { value - 1 } else { value }),
         "increase" => current.map(|value| {
             if value < 0 {
                 value
@@ -538,6 +539,13 @@ mod tests {
                 },
             ),
             (
+                "cfg:creditless:increase",
+                ChatConfig {
+                    creditless_user_hourly_limit: current.creditless_user_hourly_limit + 1,
+                    ..current.clone()
+                },
+            ),
+            (
                 "cfg:creditless:unlimited",
                 ChatConfig {
                     creditless_user_hourly_limit: -1,
@@ -621,6 +629,27 @@ mod tests {
             false,
             None
         ));
+    }
+
+    #[test]
+    fn a_creditless_limit_of_zero_moves_like_any_other_number() {
+        for (value, expected) in [("increase", 1), ("decrease", 0)] {
+            let mut zero = input("creditless", value);
+            zero.current_creditless_limit = Some(0);
+            assert_eq!(
+                evaluate_config_callback(&zero),
+                ConfigCallbackEvaluation::SetCreditlessLimit(expected),
+                "{value}"
+            );
+        }
+        for number in [0, -1] {
+            let mut explicit = input("creditless", "n");
+            explicit.numeric_value = Some(number);
+            assert_eq!(
+                evaluate_config_callback(&explicit),
+                ConfigCallbackEvaluation::SetCreditlessLimit(number)
+            );
+        }
     }
 
     #[test]

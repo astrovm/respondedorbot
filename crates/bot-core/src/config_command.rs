@@ -415,6 +415,48 @@ mod tests {
     }
 
     #[test]
+    fn link_modes_and_a_zero_creditless_limit_have_their_own_texts() {
+        let texts = |markup: &InlineKeyboardMarkup| {
+            markup
+                .inline_keyboard
+                .iter()
+                .flatten()
+                .map(|button| button.text.clone())
+                .collect::<Vec<_>>()
+        };
+        for (mode, selected, summary) in [
+            ("reply", "✓ Reply with link", "Reply with link"),
+            ("delete", "✓ Replace original", "Replace original"),
+            ("off", "✓ Off", "Off"),
+        ] {
+            let config = ChatConfig {
+                link_mode: mode.to_owned(),
+                creditless_user_hourly_limit: 0,
+                ..ChatConfig::default()
+            };
+            let (_, page) = render_config_page(&config, Locale::En, true, "link");
+            assert!(
+                texts(&page).iter().any(|text| text == selected),
+                "{mode}: {:?}",
+                texts(&page)
+            );
+            let (_, home) = render_config(&config, Locale::En, true);
+            assert!(
+                home.inline_keyboard[1][0]
+                    .text
+                    .ends_with(&format!(": {summary}")),
+                "{}",
+                home.inline_keyboard[1][0].text
+            );
+            assert!(
+                home.inline_keyboard[7][0].text.ends_with(": 0"),
+                "{}",
+                home.inline_keyboard[7][0].text
+            );
+        }
+    }
+
+    #[test]
     fn details_preserve_selected_options_and_timezone_bounds() {
         let config = ChatConfig {
             link_mode: "delete".to_owned(),

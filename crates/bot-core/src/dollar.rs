@@ -427,6 +427,26 @@ mod tests {
     }
 
     #[test]
+    fn english_names_the_wholesale_and_card_rates() {
+        let rates = [
+            DollarRate {
+                name: "Mayorista",
+                price: 1000.0,
+                change: Some(1.0),
+            },
+            DollarRate {
+                name: "Tarjeta",
+                price: 1500.0,
+                change: Some(2.0),
+            },
+        ];
+        assert_eq!(
+            render_dollar_rates(&rates, None, 6, Locale::En).as_deref(),
+            Some("Dollar in pesos, 6h change\n\nWholesale: 1,000 (+1%)\nCard: 1,500 (+2%)")
+        );
+    }
+
+    #[test]
     fn short_timeframes_with_history_skip_the_missing_history_note() {
         let rates = [DollarRate {
             name: "Oficial",
