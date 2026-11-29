@@ -462,6 +462,8 @@ mod tests {
             ("1.", None),
             ("a.5", None),
             ("1,a", None),
+            ("1,5e3", None),
+            ("+1,5", None),
         ] {
             assert_eq!(super::parse_conversion_amount(raw), expected);
         }

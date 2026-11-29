@@ -233,6 +233,16 @@ mod tests {
         let text = format!("{prefix}\n{}", "b".repeat(1000));
         assert_eq!(truncate_text(&text), format!("{prefix}..."));
 
+        let middle = format!(
+            "{}\n{}",
+            "a".repeat(100),
+            "b".repeat(MAX_TELEGRAM_TEXT_LENGTH)
+        );
+        assert_eq!(
+            truncate_text(&middle).chars().count(),
+            MAX_TELEGRAM_TEXT_LENGTH
+        );
+
         let early = format!("line\n{}", "b".repeat(MAX_TELEGRAM_TEXT_LENGTH + 10));
         assert_eq!(
             truncate_text(&early).chars().count(),

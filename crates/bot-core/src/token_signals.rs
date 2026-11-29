@@ -521,8 +521,8 @@ fn candle_change_for_span(candles: &[Vec<f64>], seconds: i64) -> Option<(f64, i6
     }
     let (oldest_timestamp, oldest_close) = closes.first().copied()?;
     let actual = latest_timestamp.saturating_sub(oldest_timestamp);
-    (actual > 0 && oldest_close > 0.0)
-        .then_some(((latest_close / oldest_close - 1.0) * 100.0, actual))
+    // Every kept close is positive.
+    (actual > 0).then_some(((latest_close / oldest_close - 1.0) * 100.0, actual))
 }
 
 fn format_available_period(seconds: i64) -> Option<String> {
@@ -1091,7 +1091,8 @@ pub fn format_signal_caption_for_period_with_candles(
             .filter(|timestamp| *timestamp > 0);
         (pump_ath, timestamp)
     } else if let Some((ath_price, timestamp)) =
-        ath(&signal.candles, (price > 0.0).then_some(price))
+        // `is_usable_chart_candle` ignores a reference price that is not positive.
+        ath(&signal.candles, Some(price))
     {
         let value = if price > 0.0 && market_cap > 0.0 {
             market_cap * ath_price / price
@@ -1102,7 +1103,7 @@ pub fn format_signal_caption_for_period_with_candles(
     } else {
         (0.0, None)
     };
-    let ath_line = if ath_value > 0.0 {
+    let ath_line = (ath_value > 0.0).then(|| {
         let drawdown_base = if market_cap > 0.0 { market_cap } else { price };
         let drawdown = if drawdown_base == 0.0 {
             0.0
@@ -1120,9 +1121,7 @@ pub fn format_signal_caption_for_period_with_candles(
             format_money(ath_value, false),
             format_percentage(drawdown)
         )
-    } else {
-        "?".to_owned()
-    };
+    });
     let age = age_from_milliseconds(&pair.pair_created_at, now_unix)
         .or_else(|| {
             signal
@@ -1163,7 +1162,7 @@ pub fn format_signal_caption_for_period_with_candles(
     if period == "1h" && (!pair.txns.h1.buys.is_null() || !pair.txns.h1.sells.is_null()) {
         stats.push(format!("1h: 🟩 {buys} 🟥 {sells}"));
     }
-    if ath_value > 0.0 {
+    if let Some(ath_line) = ath_line {
         stats.push(format!("ATH <b>{ath_line}</b>"));
     }
     let mut rows = vec![
@@ -1263,7 +1262,6 @@ pub fn build_signal_keyboard_localized(
 pub fn callback_text(key: &str, locale: Locale) -> &'static str {
     match (key, locale) {
         ("expired", Locale::Es) => "Esta tarjeta ya venció",
-        ("expired", Locale::En) => "This card expired",
         ("owner_only", Locale::Es) => "Solo quien pidió la tarjeta o un admin puede hacer eso",
         ("owner_only", Locale::En) => "Only the requester or an admin can do that",
         ("deleted", Locale::Es) => "Tarjeta borrada",
@@ -1718,6 +1716,59 @@ mod tests {
     }
 
     #[test]
+    fn published_ath_age_counts_days_from_its_millisecond_timestamp() {
+        let mut signal = signal();
+        signal.pump = Some(PumpMetadata {
+            ath_market_cap: json!(51_600),
+            ath_market_cap_timestamp: json!(1_710_100_000_000_i64),
+            ..PumpMetadata::default()
+        });
+        // 9,900,000 seconds after the ATH.
+        let caption = format_signal_caption(&signal, 1_720_000_000);
+        assert!(caption.contains(" / 114d)</b>"), "{caption}");
+    }
+
+    #[test]
+    fn captions_ignore_history_far_from_the_live_price() {
+        let mut signal = signal();
+        signal.pair.price_usd = json!(1.0);
+        signal.pair.market_cap = json!(1_000_000.0);
+        signal.candles = vec![
+            vec![1.0, 0.9, 1.1, 0.8, 1.0],
+            // Consistent in itself, but 2.2 million times the live price.
+            vec![2.0, 2_000_000.0, 2_200_000.0, 2_000_000.0, 2_000_000.0],
+        ];
+        let caption = format_signal_caption(&signal, 1_700_000_000);
+        assert!(caption.contains("ATH <b>$1.10M"), "{caption}");
+    }
+
+    #[test]
+    fn a_zero_supply_is_not_shown() {
+        let mut signal = signal();
+        signal.supply = Some(0.0);
+        let caption = format_signal_caption(&signal, 1_720_000_000);
+        assert!(!caption.contains("Supply"), "{caption}");
+    }
+
+    #[test]
+    fn a_zero_close_is_not_a_price() {
+        let candles = [
+            vec![0.0, 1.0, 1.0, 1.0, 100.0],
+            vec![3_600.0, 1.0, 1.0, 1.0, 110.0],
+            vec![7_200.0, 1.0, 1.0, 1.0, 0.0],
+        ];
+        let (change, span) = super::candle_change_for_span(&candles, 3_600).unwrap_or_default();
+        assert!((change - 10.0).abs() < 1e-9, "{change}");
+        assert_eq!(span, 3_600);
+    }
+
+    #[test]
+    fn tiny_changes_read_as_zero_and_half_a_tenth_rounds_up() {
+        assert_eq!(super::format_percentage(-0.03), "+0%");
+        assert_eq!(super::format_percentage(0.05), "+0.1%");
+    }
+
+    #[test]
     fn usable_chart_requires_five_nonflat_candles() {
         let mut signal = signal();
         signal.candles.clear();
@@ -1725,6 +1776,8 @@ mod tests {
         signal.candles = vec![vec![1.0, 1.0, 1.0, 1.0, 1.0]; 5];
         assert!(!has_usable_chart(&signal));
         signal.candles = [candles(), candles()].concat();
+        assert!(has_usable_chart(&signal));
+        signal.candles.truncate(5);
         assert!(has_usable_chart(&signal));
     }
 

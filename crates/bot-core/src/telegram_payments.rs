@@ -364,7 +364,8 @@ fn payer_order(config: &ChatConfig, locale: Locale) -> String {
         }
         .to_owned();
     }
-    let cap = (limit > 0).then(|| match locale {
+    // `limit` is not 0 here, and a negative limit has no cap.
+    let cap = u64::try_from(limit).ok().map(|limit| match locale {
         Locale::Es if limit == 1 => ", hasta 1 mensaje por hora a cada uno".to_owned(),
         Locale::Es => format!(", hasta {limit} mensajes por hora a cada uno"),
         Locale::En if limit == 1 => ", up to 1 message per hour per person".to_owned(),
@@ -761,12 +762,12 @@ pub fn evaluate_pre_checkout(
     };
     let payload = string_or_empty(query.get("invoice_payload"));
     let (pack_id, payload_user_id) = parse_topup_payload(&payload);
-    let total_amount = strict_python_int(query.get("total_amount")).unwrap_or(-1);
+    let total_amount = strict_python_int(query.get("total_amount"));
     let currency = string_or_empty(query.get("currency"));
     let valid = expected_pack.is_some_and(|pack| {
         pack_id.as_deref() == Some(pack.id.as_str())
             && currency == "XTR"
-            && total_amount == pack.xtr_amount
+            && total_amount == Some(pack.xtr_amount)
             && (payload_user_id == Some(user_id) || payload == format!("topup:{}", pack.id))
     });
     Ok(if valid {

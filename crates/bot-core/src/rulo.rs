@@ -386,6 +386,32 @@ mod tests {
     }
 
     #[test]
+    fn usdt_route_keeps_the_first_of_equal_quotes_and_buys_with_the_ask() {
+        let quote = |exchange: &str, price| ExchangeQuote {
+            exchange: exchange.to_owned(),
+            price,
+        };
+        let mut input = complete_input();
+        input.mep = None;
+        input.blue = None;
+        input.usd_to_usdt = vec![quote("first", Some(1.25)), quote("second", Some(1.25))];
+        input.usdt_to_ars = vec![quote("alpha", Some(1500.0)), quote("beta", Some(1500.0))];
+        let text = render_rulo(&evaluate_rulo(&input), Locale::En);
+        assert!(
+            text.contains("Route: USD→USDT FIRST, USDT→ARS ALPHA"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1,000 USD → 800 USDT → 1,200,000 ARS"),
+            "{text}"
+        );
+
+        input.usdt_to_ars = vec![quote("free", Some(0.0))];
+        let text = render_rulo(&evaluate_rulo(&input), Locale::En);
+        assert!(!text.contains("USDT"), "{text}");
+    }
+
+    #[test]
     fn usdt_route_picks_the_cheapest_ask_and_the_best_bid() {
         let quote = |exchange: &str, price| ExchangeQuote {
             exchange: exchange.to_owned(),

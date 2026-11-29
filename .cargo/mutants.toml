@@ -21,4 +21,6 @@ exclude_re = [
     "replace \\+= with \\*= in romanize_japanese$",
     # crates/bot-core/src/polymarket.rs: at exactly 10%, 1 and 2 decimals both print "10".
     "replace < with <= in render_elections$",
+    # crates/bot-core/src/price_queries.rs: the last dot and the last comma are never at the same index.
+    "replace > with >= in parse_conversion_amount$",
 ]
