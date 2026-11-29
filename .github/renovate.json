@@ -6,5 +6,15 @@
   "minimumReleaseAge": "3 days",
   "minimumReleaseAgeBehaviour": "timestamp-optional",
   "groupSingleUpdates": true,
-  "semanticCommits": "enabled"
+  "semanticCommits": "enabled",
+  "packageRules": [
+    {
+      "description": "A new PostgreSQL major version cannot open the data folder of the old one, so production (quadlets/respondedorbot-postgres.container) needs a dump and restore first. CI must test the production version. A major update gets its own PR, which waits for approval on the Dependency Dashboard and moves CI and the quadlet together. The approval only holds this group: Renovate holds a whole branch when one of its updates needs approval.",
+      "matchDepNames": ["docker.io/library/postgres", "mirror.gcr.io/library/postgres"],
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true,
+      "groupName": "PostgreSQL major",
+      "groupSlug": "postgres-major"
+    }
+  ]
 }
