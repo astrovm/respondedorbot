@@ -4294,6 +4294,18 @@ mod tests {
             vec![unnamed("BTC", "btc"), unnamed("XYZ", "abc")],
         );
         assert_eq!(rows.len(), 4);
+        // Without ids, the same symbol on another slug is another asset.
+        let mut rows = vec![unnamed("ABC", "abc")];
+        merge_assets(
+            &mut rows,
+            vec![unnamed("ABC", "abc-two"), unnamed("ABC", "abc")],
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|asset| asset.slug.as_str())
+                .collect::<Vec<_>>(),
+            ["abc", "abc-two"]
+        );
     }
 
     #[test]

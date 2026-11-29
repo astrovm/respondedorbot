@@ -439,6 +439,9 @@ mod tests {
         let today = days_from_civil(2025, 1, 20);
         let half = snapshot(&["15/01/2025", "15/01/2025", "16/01/2025", "16/01/2025"]);
         assert!(render_bcra(&half, Locale::En, today).starts_with("BCRA indicators\n\n"));
+        // One dated variable is not a shared date.
+        let single = snapshot(&["15/01/2025"]);
+        assert!(render_bcra(&single, Locale::En, today).starts_with("BCRA indicators\n\n"));
         let most = snapshot(&["15/01/2025", "15/01/2025", "15/01/2025", "16/01/2025"]);
         assert!(
             render_bcra(&most, Locale::En, today).starts_with("BCRA indicators as of 15/01/25\n\n")
