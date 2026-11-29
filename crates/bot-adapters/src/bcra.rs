@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, io::Cursor, thread, time::Duration};
 use bot_core::{
     bcra::{BcraBands, BcraSnapshot, BcraVariable, CountryRisk, ItcrmDetails, render_bcra},
     cache_policy::request_cache_history_key,
-    calendar::{civil_from_days, days_from_civil},
+    calendar::{checked_days_from_civil, civil_from_days, days_from_civil},
     locale::Locale,
 };
 use calamine::{Data, Reader, Xlsx};
@@ -185,11 +185,7 @@ pub(crate) fn parse_date(value: &str) -> Option<i64> {
     let value = value.trim().split(['T', ' ']).next()?;
     if let Some((y, rest)) = value.split_once('-') {
         let (m, d) = rest.split_once('-')?;
-        return Some(days_from_civil(
-            y.parse().ok()?,
-            m.parse().ok()?,
-            d.parse().ok()?,
-        ));
+        return checked_days_from_civil(y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
     }
     let mut p = value.split('/');
     let (d, m, mut y) = (
@@ -200,7 +196,7 @@ pub(crate) fn parse_date(value: &str) -> Option<i64> {
     if y < 100 {
         y += 2_000;
     }
-    Some(days_from_civil(y, m, d))
+    checked_days_from_civil(y, m, d)
 }
 
 pub(crate) fn iso(day: i64) -> String {
@@ -2003,6 +1999,18 @@ mod tests {
     fn dates_rows_and_band_descriptions_tolerate_partial_provider_data() {
         assert_eq!(parse_date("19/09/2025"), parse_date("19/09/25"));
         assert_eq!(parse_date("2025-09-19"), parse_date("19/09/25"));
+        // Only years below 100 are short years.
+        assert_eq!(parse_date("01/01/99"), parse_date("2099-01-01"));
+        assert_eq!(parse_date("01/01/100"), parse_date("100-01-01"));
+        assert_ne!(parse_date("01/01/100"), parse_date("2100-01-01"));
+        for date in [
+            "31/02/2025",
+            "19/13/2025",
+            "2025-02-30",
+            "19/9223372036854775807/2025",
+        ] {
+            assert_eq!(parse_date(date), None, "{date}");
+        }
         let rows = json!({"results":[{"detalle":[
             {"fecha":"2025-09-18","valor":930},
             {"fecha":"2025-09-19"},

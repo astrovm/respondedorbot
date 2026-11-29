@@ -411,6 +411,9 @@ mod tests {
         assert_eq!(calculate_expression("2 + 3 * 4", Locale::En), "14");
         assert_eq!(calculate_expression("(2 + 3) * 4", Locale::En), "20");
         assert_eq!(calculate_expression("2 ** 10", Locale::En), "1024");
+        // Without spaces, the two-character operators start after index 1.
+        assert_eq!(calculate_expression("2**3", Locale::En), "8");
+        assert_eq!(calculate_expression("100//3", Locale::En), "33");
         assert_eq!(calculate_expression("2 ** -2", Locale::En), "0.25");
         assert_eq!(
             calculate_expression("100000000000000000000 + 1", Locale::En),

@@ -4,11 +4,10 @@ additional_cargo_args = ["--locked"]
 
 # Mutants no test can tell apart from the real code, or that only hang.
 exclude_re = [
-    # crates/bot-core/src/ai_calculator.rs: the tokenizer checks the limit after each token,
-    # and the list grows one token at a time, so `>` and `==` first fail at the same token.
-    "replace > with == in tokenize$",
-    # `index *= 1` never moves the tokenizer forward. A test then fails at the token limit or
-    # hangs until the timeout, which costs 2 minutes per mutant and finds nothing.
+    # crates/bot-core/src/ai_calculator.rs: `index *= 1` never moves the tokenizer forward, so a
+    # test hangs until the timeout, which costs 2 minutes per mutant and finds nothing. The
+    # mutant name does not say which `+=` it changes, so this also covers the two `index += 2`
+    # sites (`**` and `//`), which do not hang. The unspaced `2**3` and `100//3` tests check them.
     "replace \\+= with \\*= in tokenize$",
     # Moving the parser back makes it read the same operand again, forever.
     "replace \\+= with -= in Parser<'a>::parse_(additive|multiplicative|primary)$",
@@ -17,7 +16,8 @@ exclude_re = [
     "replace \\|\\| with && in power$",
     # crates/bot-core/src/base_conversion.rs: `value *= target` grows the number forever.
     "replace /= with \\*= in convert_base$",
-    # crates/bot-core/src/command_normalization.rs: `start *= length` stays at 0 forever.
+    # crates/bot-core/src/command_normalization.rs: `start *= length` stays at 0 forever, and
+    # `start *= 1` after an ASCII character stays where it is. Both hang the tests.
     "replace \\+= with \\*= in romanize_japanese$",
     # crates/bot-core/src/polymarket.rs: at exactly 10%, 1 and 2 decimals both print "10".
     "replace < with <= in render_elections$",

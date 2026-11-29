@@ -2,7 +2,7 @@
 
 use unicode_normalization::UnicodeNormalization;
 
-use crate::calendar::days_from_civil;
+use crate::calendar::{checked_days_from_civil, days_from_civil};
 use crate::locale::Locale;
 use crate::regex_cache::cached_regex;
 
@@ -229,7 +229,7 @@ fn parse_date(value: &str) -> Option<(i64, i64, i64)> {
     let first = value.split_whitespace().next()?;
     if let Some((year, rest)) = first.split_once('-') {
         let (month, day) = rest.split_once('-')?;
-        return Some((year.parse().ok()?, month.parse().ok()?, day.parse().ok()?));
+        return existing((year.parse().ok()?, month.parse().ok()?, day.parse().ok()?));
     }
     let mut parts = first.split('/');
     let day = parts.next()?.parse().ok()?;
@@ -240,7 +240,12 @@ fn parse_date(value: &str) -> Option<(i64, i64, i64)> {
     } else {
         raw_year
     };
-    Some((year, month, day))
+    existing((year, month, day))
+}
+
+/// Keeps only a date that exists, so a bad date from the API is skipped instead of counted.
+fn existing(date: (i64, i64, i64)) -> Option<(i64, i64, i64)> {
+    checked_days_from_civil(date.0, date.1, date.2).map(|_| date)
 }
 
 #[must_use]
@@ -755,6 +760,15 @@ mod tests {
         assert_eq!(super::parse_date("2025-01"), None);
         assert_eq!(super::parse_date("2025-01-15 10:00"), Some((2025, 1, 15)));
         assert_eq!(super::parse_date("15/01/25"), Some((2025, 1, 15)));
+        // Dates that do not exist are skipped.
+        for date in [
+            "31/02/2025",
+            "15/13/2025",
+            "2025-00-15",
+            "15/9223372036854775807/2025",
+        ] {
+            assert_eq!(super::parse_date(date), None, "{date}");
+        }
     }
 
     #[test]

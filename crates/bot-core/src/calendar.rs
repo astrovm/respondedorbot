@@ -3,8 +3,9 @@
 //! Howard Hinnant's `days_from_civil` and `civil_from_days`: plain integer math that gives an
 //! answer for every input, so dates from clocks and parsers need no error path.
 
-/// Days from 1970-01-01 to `year`-`month`-`day`, with `month` in 1..=12. Callers check that
-/// the day exists in the month; an out-of-range day counts on from the start of the month.
+/// Days from 1970-01-01 to `year`-`month`-`day`, for a date that exists. It does not check
+/// the date: a day past the end of the month counts on into the next month, and a month or
+/// year far out of range overflows. Use [`checked_days_from_civil`] for untrusted dates.
 #[must_use]
 pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     // The year starts in March, so February's leap day is the last day of the year.
@@ -15,6 +16,21 @@ pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+/// Days from 1970-01-01 to `year`-`month`-`day`, or `None` when the date does not exist or
+/// its year is outside -1,000,000..=1,000,000. The limits keep the math from overflowing.
+#[must_use]
+pub fn checked_days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(-1_000_000..=1_000_000).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    // A day past the end of its month gives a date in the next month.
+    (civil_from_days(days) == (year, month, day)).then_some(days)
 }
 
 /// The `(year, month, day)` of a day count from [`days_from_civil`].
@@ -37,7 +53,7 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
 mod tests {
     use chrono::{Datelike, NaiveDate};
 
-    use super::{civil_from_days, days_from_civil};
+    use super::{checked_days_from_civil, civil_from_days, days_from_civil};
 
     /// chrono counts 0001-01-01 as day 1, so 1970-01-01 is its day 719 163.
     const UNIX_EPOCH_FROM_CE: i64 = 719_163;
@@ -48,7 +64,7 @@ mod tests {
             let date = i32::try_from(days + UNIX_EPOCH_FROM_CE)
                 .ok()
                 .and_then(NaiveDate::from_num_days_from_ce_opt)
-                .ok_or(format!("day {days} is outside chrono's range"))?;
+                .ok_or_else(|| format!("day {days} is outside chrono's range"))?;
             let civil = (
                 i64::from(date.year()),
                 i64::from(date.month()),
@@ -58,6 +74,43 @@ mod tests {
             assert_eq!(days_from_civil(civil.0, civil.1, civil.2), days, "{date}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn checked_dates_must_exist_and_stay_in_range() {
+        assert_eq!(
+            checked_days_from_civil(2024, 2, 29),
+            Some(days_from_civil(2024, 2, 29))
+        );
+        assert_eq!(
+            checked_days_from_civil(1_000_000, 12, 31),
+            Some(days_from_civil(1_000_000, 12, 31))
+        );
+        assert_eq!(
+            checked_days_from_civil(-1_000_000, 1, 1),
+            Some(days_from_civil(-1_000_000, 1, 1))
+        );
+        for (year, month, day) in [
+            (2025, 2, 29),
+            (2025, 4, 31),
+            (2025, 0, 1),
+            (2025, 13, 1),
+            (2025, 1, 0),
+            (2025, 1, 32),
+            (1_000_001, 1, 1),
+            (-1_000_001, 1, 1),
+            // Values that would overflow the math if they got that far.
+            (i64::MAX, 1, 1),
+            (i64::MIN, 1, 1),
+            (2025, i64::MAX, 1),
+            (2025, 1, i64::MAX),
+        ] {
+            assert_eq!(
+                checked_days_from_civil(year, month, day),
+                None,
+                "{year}-{month}-{day}"
+            );
+        }
     }
 
     #[test]

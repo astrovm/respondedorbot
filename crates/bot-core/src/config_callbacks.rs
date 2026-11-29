@@ -632,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn a_creditless_limit_of_zero_moves_like_any_other_number() {
+    fn a_creditless_limit_of_zero_increases_to_1_and_does_not_go_below_0() {
         for (value, expected) in [("increase", 1), ("decrease", 0)] {
             let mut zero = input("creditless", value);
             zero.current_creditless_limit = Some(0);
