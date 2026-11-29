@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, io::Cursor, thread, time::Duration};
 use bot_core::{
     bcra::{BcraBands, BcraSnapshot, BcraVariable, CountryRisk, ItcrmDetails, render_bcra},
     cache_policy::request_cache_history_key,
+    calendar::{checked_days_from_civil, civil_from_days, days_from_civil},
     locale::Locale,
 };
 use calamine::{Data, Reader, Xlsx};
@@ -180,33 +181,11 @@ fn floor(value: i64, divisor: i64) -> i64 {
     if r < 0 { q - 1 } else { q }
 }
 
-fn civil(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = floor(z, 146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    (year, month, day)
-}
-
-fn days(year: i64, month: i64, day: i64) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = month + if month > 2 { -3 } else { 9 };
-    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1 - 719_468
-}
-
 pub(crate) fn parse_date(value: &str) -> Option<i64> {
     let value = value.trim().split(['T', ' ']).next()?;
     if let Some((y, rest)) = value.split_once('-') {
         let (m, d) = rest.split_once('-')?;
-        return Some(days(y.parse().ok()?, m.parse().ok()?, d.parse().ok()?));
+        return checked_days_from_civil(y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
     }
     let mut p = value.split('/');
     let (d, m, mut y) = (
@@ -217,22 +196,22 @@ pub(crate) fn parse_date(value: &str) -> Option<i64> {
     if y < 100 {
         y += 2_000;
     }
-    Some(days(y, m, d))
+    checked_days_from_civil(y, m, d)
 }
 
 pub(crate) fn iso(day: i64) -> String {
-    let (y, m, d) = civil(day);
+    let (y, m, d) = civil_from_days(day);
     format!("{y:04}-{m:02}-{d:02}")
 }
 fn display(day: i64) -> String {
-    let (y, m, d) = civil(day);
+    let (y, m, d) = civil_from_days(day);
     format!("{d:02}/{m:02}/{:02}", y.rem_euclid(100))
 }
 pub(crate) fn ba_day(now: i64) -> i64 {
     floor(now.saturating_sub(10_800), 86_400)
 }
 fn now_iso(now: i64) -> String {
-    let (y, m, d) = civil(floor(now, 86_400));
+    let (y, m, d) = civil_from_days(floor(now, 86_400));
     let s = now.rem_euclid(86_400);
     format!(
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}+00:00",
@@ -611,7 +590,7 @@ fn risk_label(value: &str) -> Option<String> {
     let (h, m) = time.split_once(':')?;
     let minutes = h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()? - 180;
     let adjusted = day + floor(minutes, 1440);
-    let (_, month, date) = civil(adjusted);
+    let (_, month, date) = civil_from_days(adjusted);
     Some(format!(
         "{date:02}/{month:02} {:02}:{:02}",
         minutes.rem_euclid(1440) / 60,
@@ -639,7 +618,7 @@ fn cell_date(value: &Data) -> Option<i64> {
     match value {
         Data::DateTime(v) => {
             let (y, m, d, _, _, _, _) = v.to_ymd_hms_milli();
-            Some(days(i64::from(y), i64::from(m), i64::from(d)))
+            Some(days_from_civil(i64::from(y), i64::from(m), i64::from(d)))
         }
         Data::String(v) | Data::DateTimeIso(v) => parse_date(v),
         _ => None,
@@ -1346,7 +1325,7 @@ mod tests {
 
     #[test]
     fn daily_tcrm_uses_only_observations_available_on_the_target_date() {
-        let now = days(2024, 9, 1) * 86_400 + 15 * 3_600;
+        let now = days_from_civil(2024, 9, 1) * 86_400 + 15 * 3_600;
         let variable = json!({"idVariable":5,"descripcion":"Tipo de cambio mayorista"});
         let variables = variable.as_object().into_iter().collect::<Vec<_>>();
         let request = BcraRequest::Series { id: 5, limit: 32 };
@@ -1550,7 +1529,7 @@ mod tests {
 
     #[test]
     fn current_itcrm_excludes_future_and_malformed_cached_details() {
-        let now = days(2024, 9, 1) * 86_400 + 15 * 3600;
+        let now = days_from_civil(2024, 9, 1) * 86_400 + 15 * 3600;
         for latest in [
             None,
             Some(json!({"date":"2024-09-02","value":250.0})),
@@ -1588,7 +1567,7 @@ mod tests {
 
     #[test]
     fn uncached_itcrm_response_supplies_daily_history_without_a_second_fetch() -> TestResult {
-        let now = days(2026, 9, 2) * 86_400 + 15 * 3600;
+        let now = days_from_civil(2026, 9, 2) * 86_400 + 15 * 3600;
         let bytes = base64::engine::general_purpose::STANDARD.decode(ITCRM_WORKBOOK)?;
         let transport = Transport {
             responses: RefCell::new(VecDeque::from([
@@ -2020,6 +1999,18 @@ mod tests {
     fn dates_rows_and_band_descriptions_tolerate_partial_provider_data() {
         assert_eq!(parse_date("19/09/2025"), parse_date("19/09/25"));
         assert_eq!(parse_date("2025-09-19"), parse_date("19/09/25"));
+        // Only years below 100 are short years.
+        assert_eq!(parse_date("01/01/99"), parse_date("2099-01-01"));
+        assert_eq!(parse_date("01/01/100"), parse_date("100-01-01"));
+        assert_ne!(parse_date("01/01/100"), parse_date("2100-01-01"));
+        for date in [
+            "31/02/2025",
+            "19/13/2025",
+            "2025-02-30",
+            "19/9223372036854775807/2025",
+        ] {
+            assert_eq!(parse_date(date), None, "{date}");
+        }
         let rows = json!({"results":[{"detalle":[
             {"fecha":"2025-09-18","valor":930},
             {"fecha":"2025-09-19"},

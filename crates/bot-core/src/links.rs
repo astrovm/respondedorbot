@@ -346,9 +346,7 @@ pub fn plan_link_actions(
 /// surrogate pairs in the same way as the legacy adapter's decoding policy.
 #[must_use]
 pub fn utf16_slice(text: &str, offset: i64, length: i64) -> String {
-    if text.is_empty() || length <= 0 {
-        return String::new();
-    }
+    // Empty text or a length of 0 or less gives an empty range below.
     let units = text.encode_utf16().collect::<Vec<_>>();
     let start = usize::try_from(offset.max(0))
         .unwrap_or(usize::MAX)
@@ -436,6 +434,7 @@ mod tests {
         assert_eq!(utf16_slice(text, 1, 1), "");
         assert_eq!(utf16_slice(text, -5, 1), "a");
         assert_eq!(utf16_slice(text, 0, 0), "");
+        assert_eq!(utf16_slice(text, 0, -1), "");
         assert_eq!(utf16_slice("", 0, 2), "");
     }
 

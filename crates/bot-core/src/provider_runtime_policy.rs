@@ -296,5 +296,8 @@ mod tests {
         assert!(!super::positive_float(Some(&json!("inf"))));
         assert!(!super::positive_float(Some(&json!("NaN"))));
         assert!(super::positive_integer(&json!(u64::MAX)));
+        assert!(!super::positive_float(Some(&json!(0.0))));
+        assert!(!super::positive_integer(&json!(0.5)));
+        assert!(!super::positive_integer(&json!("0")));
     }
 }

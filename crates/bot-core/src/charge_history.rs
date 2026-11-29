@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use num_bigint::BigInt;
 use serde_json::{Map, Value};
 
+use crate::calendar::{civil_from_days, days_from_civil};
 use crate::command_parsing::parse_command;
 use crate::credit_units::{CreditUnits, display_credit_units};
 use crate::locale::Locale;
@@ -386,15 +387,13 @@ fn raw_components(metadata: &Map<String, Value>, locale: Locale) -> Vec<(String,
             );
         }
     }
-    if web_micros > 0 {
-        let component_label = if web_count > 1 {
-            format!("{} ({web_count}x)", label(locale, "web"))
-        } else {
-            label(locale, "web").to_owned()
-        };
-        add(component_label, web_micros);
-    }
-    totals.retain(|(_, amount)| *amount > 0);
+    let web_label = if web_count > 1 {
+        format!("{} ({web_count}x)", label(locale, "web"))
+    } else {
+        label(locale, "web").to_owned()
+    };
+    add(web_label, web_micros);
+    // `allocate_components` drops the parts that cost nothing.
     totals
 }
 
@@ -554,30 +553,6 @@ fn payer_suffix(entries: &[ChargeHistoryEntry], locale: Locale) -> String {
             display_credit_units(CreditUnits::new(user))
         )
     }
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let adjusted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    (year + i64::from(month <= 2), month, day)
 }
 
 fn parse_number(raw: &str, start: usize, end: usize) -> Option<i64> {
@@ -761,6 +736,27 @@ pub fn render_charge_history_page(
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn credits_go_only_to_parts_that_cost_something() {
+        let parts = |raw: &[(&str, i64)]| {
+            raw.iter()
+                .map(|(name, amount)| ((*name).to_owned(), *amount))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            super::allocate_components(5, parts(&[("free", 0), ("paid", 3)])),
+            parts(&[("paid", 5)])
+        );
+        assert_eq!(
+            super::allocate_components(0, parts(&[("paid", 3)])),
+            Vec::new()
+        );
+        assert_eq!(
+            super::allocate_components(5, parts(&[("free", 0)])),
+            Vec::new()
+        );
+    }
 
     use super::{
         ChargeHistoryCallbackPlan, ChargeHistoryDirection, ChargeHistoryEntry, ChargeHistoryGroup,

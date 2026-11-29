@@ -136,6 +136,22 @@ mod tests {
     }
 
     #[test]
+    fn a_minute_and_an_hour_start_a_new_band() {
+        let member = |age: i64| KnownChatMember {
+            user_id: "1".to_owned(),
+            first_name: "A".to_owned(),
+            username: String::new(),
+            last_seen: 10_000 - age,
+            is_bot: false,
+        };
+        let seen = |age| render_chat_members(&[member(age)], 10_000, Locale::En);
+        assert!(seen(59).contains("a few seconds ago"), "{}", seen(59));
+        assert!(seen(60).contains("1 min ago"), "{}", seen(60));
+        assert!(seen(3_599).contains("59 min ago"), "{}", seen(3_599));
+        assert!(!seen(3_600).contains("min ago"), "{}", seen(3_600));
+    }
+
+    #[test]
     fn renders_all_relative_time_bands_and_empty_state() {
         let members = [
             KnownChatMember {

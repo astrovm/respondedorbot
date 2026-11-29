@@ -293,10 +293,8 @@ fn metadata_credit(metadata: &Map<String, Value>, keys: &[&str]) -> i64 {
 fn optional_id(metadata: &Map<String, Value>, key: &str, fallback: Option<i64>) -> String {
     metadata.get(key).map_or_else(
         || fallback.map_or_else(|| "None".to_owned(), |value| value.to_string()),
-        |value| match value {
-            Value::Null => "None".to_owned(),
-            _ => python_string(Some(value), "None"),
-        },
+        // `python_string` also turns a JSON null into "None".
+        |value| python_string(Some(value), "None"),
     )
 }
 

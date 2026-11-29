@@ -106,7 +106,9 @@ fn transliterate_remaining_scripts(input: &str) -> String {
             .to_string()
             .nfd()
             .any(|part| part.is_ascii_alphanumeric());
-        if character.is_ascii() || matches!(character, 'ñ' | 'Ñ') || latin_with_diacritic {
+        // ASCII stays as it is: deunicode drops control characters such as a new line. A Latin
+        // letter or digit keeps its accents (ñ is n plus a tilde). deunicode transliterates the rest.
+        if character.is_ascii() || latin_with_diacritic {
             result.push(character);
         } else if let Some(transliterated) = deunicode::deunicode_char(character) {
             result.push_str(transliterated);
@@ -372,6 +374,8 @@ mod tests {
         assert_eq!(super::replace_enye("Ñ_"), "NI_");
         assert_eq!(super::replace_enye("Ñ"), "ENIE");
         assert_eq!(super::transliterate_remaining_scripts("a\u{E000}b"), "ab");
+        let ascii = (0..=127_u8).map(char::from).collect::<String>();
+        assert_eq!(super::transliterate_remaining_scripts(&ascii), ascii);
         assert!(!super::is_word_character('-'));
     }
 }

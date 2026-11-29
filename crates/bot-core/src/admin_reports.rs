@@ -23,12 +23,10 @@ pub fn parse_creditlog_limit(message_text: &str) -> CreditLogLimit {
         return CreditLogLimit::UnsupportedNumericInput;
     }
     let bytes = normalized.as_bytes();
+    // An underscore must follow a digit and must not end the number. Any other character after
+    // it makes the parse below fail, so only those two checks are needed here.
     let underscores_are_valid = bytes.iter().enumerate().all(|(index, byte)| {
-        *byte != b'_'
-            || (index > 0
-                && index + 1 < bytes.len()
-                && bytes[index - 1].is_ascii_digit()
-                && bytes[index + 1].is_ascii_digit())
+        *byte != b'_' || (index > 0 && index + 1 < bytes.len() && bytes[index - 1].is_ascii_digit())
     });
     if !underscores_are_valid {
         return CreditLogLimit::Invalid;
@@ -37,18 +35,11 @@ pub fn parse_creditlog_limit(message_text: &str) -> CreditLogLimit {
     let Some(value) = BigInt::parse_bytes(compact.as_bytes(), 10) else {
         return CreditLogLimit::Invalid;
     };
-    let minimum = BigInt::from(1_u8);
-    let maximum = BigInt::from(25_u8);
-    if value < minimum {
-        CreditLogLimit::Valid(1)
-    } else if value > maximum {
-        CreditLogLimit::Valid(25)
-    } else {
-        value
-            .to_string()
-            .parse::<usize>()
-            .map_or(CreditLogLimit::Invalid, CreditLogLimit::Valid)
-    }
+    value
+        .clamp(BigInt::from(1_u8), BigInt::from(25_u8))
+        .to_string()
+        .parse::<usize>()
+        .map_or(CreditLogLimit::Invalid, CreditLogLimit::Valid)
 }
 
 /// Truncate a report by Unicode scalar count and append the localized marker.
@@ -85,6 +76,10 @@ mod tests {
             ("１", CreditLogLimit::Valid(1)),
             ("1_0", CreditLogLimit::Valid(10)),
             ("1__0", CreditLogLimit::Invalid),
+            ("1", CreditLogLimit::Valid(1)),
+            ("25", CreditLogLimit::Valid(25)),
+            ("26", CreditLogLimit::Valid(25)),
+            ("1_a", CreditLogLimit::Invalid),
         ] {
             assert_eq!(parse_creditlog_limit(input), expected, "{input}");
         }

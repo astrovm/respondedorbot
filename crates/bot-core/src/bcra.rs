@@ -2,6 +2,7 @@
 
 use unicode_normalization::UnicodeNormalization;
 
+use crate::calendar::{checked_days_from_civil, days_from_civil};
 use crate::locale::Locale;
 use crate::regex_cache::cached_regex;
 
@@ -70,6 +71,11 @@ fn trimmed(value: f64, decimals: usize) -> String {
         .trim_end_matches('0')
         .trim_end_matches('.')
         .to_owned()
+}
+
+/// Country risk shows one decimal below 100 bps and none from 100 up.
+fn risk_decimals(bps: f64) -> usize {
+    usize::from(bps.abs() < 100.0)
 }
 
 fn format_bcra_value(value: &str, percentage: bool) -> String {
@@ -228,7 +234,7 @@ fn parse_date(value: &str) -> Option<(i64, i64, i64)> {
     let first = value.split_whitespace().next()?;
     if let Some((year, rest)) = first.split_once('-') {
         let (month, day) = rest.split_once('-')?;
-        return Some((year.parse().ok()?, month.parse().ok()?, day.parse().ok()?));
+        return existing((year.parse().ok()?, month.parse().ok()?, day.parse().ok()?));
     }
     let mut parts = first.split('/');
     let day = parts.next()?.parse().ok()?;
@@ -239,17 +245,12 @@ fn parse_date(value: &str) -> Option<(i64, i64, i64)> {
     } else {
         raw_year
     };
-    Some((year, month, day))
+    existing((year, month, day))
 }
 
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month_prime = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
+/// Keeps only a date that exists, so a bad date from the API is skipped instead of counted.
+fn existing(date: (i64, i64, i64)) -> Option<(i64, i64, i64)> {
+    checked_days_from_civil(date.0, date.1, date.2).map(|_| date)
 }
 
 #[must_use]
@@ -335,12 +336,13 @@ pub fn render_bcra(snapshot: &BcraSnapshot, locale: Locale, today_days: i64) -> 
         }
     }
     if let Some(risk) = &snapshot.country_risk {
-        let decimals = usize::from(risk.value_bps.abs() < 100.0);
+        let decimals = risk_decimals(risk.value_bps);
         let value = trimmed(risk.value_bps, decimals);
         let mut details = risk.valuation_label.iter().cloned().collect::<Vec<_>>();
         if let Some(delta) = risk.delta_one_day.filter(|delta| delta.abs() >= 0.05) {
-            let decimals = usize::from(delta.abs() < 100.0);
-            let sign = if delta > 0.0 { "+" } else { "-" };
+            let decimals = risk_decimals(delta);
+            // The filter above keeps only nonzero changes.
+            let sign = if delta.is_sign_negative() { "-" } else { "+" };
             let change = format!("{sign}{}", trimmed(delta.abs(), decimals));
             details.push(match locale {
                 Locale::Es => format!("{change} bps vs ayer"),
@@ -410,9 +412,64 @@ pub fn render_bcra(snapshot: &BcraSnapshot, locale: Locale, today_days: i64) -> 
 mod tests {
     use super::{
         BcraBands, BcraSnapshot, BcraVariable, CountryRisk, ItcrmDetails, classify_bcra_command,
-        days_from_civil, render_bcra,
+        render_bcra,
     };
+    use crate::calendar::days_from_civil;
     use crate::locale::Locale;
+
+    #[test]
+    fn two_digit_years_are_in_this_century() {
+        assert_eq!(super::parse_date("15/01/99"), Some((2_099, 1, 15)));
+        assert_eq!(super::parse_date("15/01/100"), Some((100, 1, 15)));
+        assert_eq!(super::parse_date("2025-01-15"), Some((2_025, 1, 15)));
+    }
+
+    #[test]
+    fn the_title_date_needs_more_than_half_of_the_variables() {
+        let snapshot = |dates: &[&str]| BcraSnapshot {
+            variables: [
+                "Base monetaria",
+                "Tasa TAMAR",
+                "Tasa BADLAR",
+                "Reservas internacionales",
+                "Tipo de cambio mayorista",
+            ]
+            .iter()
+            .zip(dates)
+            .map(|(description, date)| BcraVariable {
+                description: (*description).to_owned(),
+                value: "1,0".to_owned(),
+                date: (*date).to_owned(),
+            })
+            .collect(),
+            bands: None,
+            itcrm: None,
+            country_risk: None,
+            stale: false,
+        };
+        let today = days_from_civil(2025, 1, 20);
+        let half = snapshot(&["15/01/2025", "15/01/2025", "16/01/2025", "16/01/2025"]);
+        assert!(render_bcra(&half, Locale::En, today).starts_with("BCRA indicators\n\n"));
+        // One dated variable is not a shared date.
+        let single = snapshot(&["15/01/2025"]);
+        assert!(render_bcra(&single, Locale::En, today).starts_with("BCRA indicators\n\n"));
+        let most = snapshot(&["15/01/2025", "15/01/2025", "15/01/2025", "16/01/2025"]);
+        assert!(
+            render_bcra(&most, Locale::En, today).starts_with("BCRA indicators as of 15/01/25\n\n")
+        );
+        // 3 of 5 is more than half.
+        let three_of_five = snapshot(&[
+            "15/01/2025",
+            "15/01/2025",
+            "15/01/2025",
+            "16/01/2025",
+            "17/01/2025",
+        ]);
+        assert!(
+            render_bcra(&three_of_five, Locale::En, today)
+                .starts_with("BCRA indicators as of 15/01/25\n\n")
+        );
+    }
 
     #[test]
     fn recognizes_public_aliases() {
@@ -721,6 +778,15 @@ mod tests {
         assert_eq!(super::parse_date("2025-01"), None);
         assert_eq!(super::parse_date("2025-01-15 10:00"), Some((2025, 1, 15)));
         assert_eq!(super::parse_date("15/01/25"), Some((2025, 1, 15)));
+        // Dates that do not exist are skipped.
+        for date in [
+            "31/02/2025",
+            "15/13/2025",
+            "2025-00-15",
+            "15/9223372036854775807/2025",
+        ] {
+            assert_eq!(super::parse_date(date), None, "{date}");
+        }
     }
 
     #[test]
@@ -762,13 +828,5 @@ mod tests {
     #[test]
     fn old_four_digit_years_stay_verbatim() {
         assert_eq!(super::short_year("15/01/1999"), "15/01/1999");
-    }
-
-    #[test]
-    fn civil_days_count_back_before_year_zero() {
-        assert_eq!(super::days_from_civil(1970, 1, 1), 0);
-        assert_eq!(super::days_from_civil(0, 3, 1), -719_468);
-        // January of year 0 is counted as part of year -1.
-        assert_eq!(super::days_from_civil(0, 1, 1), -719_528);
     }
 }

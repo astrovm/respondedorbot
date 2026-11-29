@@ -1,6 +1,7 @@
 //! Safe arithmetic evaluator shared by the AI `calculate` tool.
 
 use num_bigint::BigInt;
+use num_integer::Integer;
 
 use crate::locale::Locale;
 
@@ -134,8 +135,8 @@ fn tokenize(expression: &str) -> Result<Vec<Token>, CalculationError> {
         match chars[index] {
             value if value.is_whitespace() => index += 1,
             value if value.is_ascii_digit() || value == '.' => {
+                // The loop takes the first character too: it is a digit or '.'.
                 let start = index;
-                index += 1;
                 while index < chars.len()
                     && (chars[index].is_ascii_digit()
                         || matches!(chars[index], '.' | 'e' | 'E')
@@ -353,17 +354,9 @@ fn floor_divide(left: Number, right: Number) -> Result<Number, CalculationError>
         return Err(CalculationError::ZeroDivision);
     }
     match (left, right) {
+        // Python's `//` rounds toward negative infinity, like `div_floor`.
         (Number::Integer(left), Number::Integer(right)) => {
-            let quotient = &left / &right;
-            let remainder = &left % &right;
-            let opposite_signs = (left < BigInt::from(0)) != (right < BigInt::from(0));
-            Ok(Number::Integer(
-                if remainder != BigInt::from(0) && opposite_signs {
-                    quotient - 1
-                } else {
-                    quotient
-                },
-            ))
+            Ok(Number::Integer(left.div_floor(&right)))
         }
         (left, right) => Ok(Number::Float(
             (left.as_float()? / right.as_float()?).floor(),
@@ -376,16 +369,9 @@ fn modulo(left: Number, right: Number) -> Result<Number, CalculationError> {
         return Err(CalculationError::ZeroDivision);
     }
     match (left, right) {
+        // Python's `%` takes the sign of the divisor, like `mod_floor`.
         (Number::Integer(left), Number::Integer(right)) => {
-            let remainder = &left % &right;
-            let opposite_signs = (remainder < BigInt::from(0)) != (right < BigInt::from(0));
-            Ok(Number::Integer(
-                if remainder != BigInt::from(0) && opposite_signs {
-                    remainder + right
-                } else {
-                    remainder
-                },
-            ))
+            Ok(Number::Integer(left.mod_floor(&right)))
         }
         (left, right) => {
             let left = left.as_float()?;
@@ -425,6 +411,9 @@ mod tests {
         assert_eq!(calculate_expression("2 + 3 * 4", Locale::En), "14");
         assert_eq!(calculate_expression("(2 + 3) * 4", Locale::En), "20");
         assert_eq!(calculate_expression("2 ** 10", Locale::En), "1024");
+        // Without spaces, the two-character operators start after index 1.
+        assert_eq!(calculate_expression("2**3", Locale::En), "8");
+        assert_eq!(calculate_expression("100//3", Locale::En), "33");
         assert_eq!(calculate_expression("2 ** -2", Locale::En), "0.25");
         assert_eq!(
             calculate_expression("100000000000000000000 + 1", Locale::En),
@@ -501,6 +490,13 @@ mod tests {
         );
         assert_eq!(
             calculate_expression(&"1+".repeat(201), Locale::En),
+            "expression is too long"
+        );
+        // Exactly MAX_SYNTAX_NODES tokens: "-(", 98 times "1+", then "1)".
+        let longest = format!("-({}1)", "1+".repeat(98));
+        assert_eq!(calculate_expression(&longest, Locale::En), "-99");
+        assert_eq!(
+            calculate_expression(&format!("-{longest}"), Locale::En),
             "expression is too long"
         );
         for expression in ["2 ** 100001", "2 ** 4294967296"] {

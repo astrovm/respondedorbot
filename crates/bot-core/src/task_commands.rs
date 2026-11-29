@@ -552,6 +552,22 @@ mod tests {
     }
 
     #[test]
+    fn a_28_character_task_keeps_its_whole_text_on_one_page() -> Result<(), TaskStateError> {
+        let mut only = task("task0001", TaskSchedule::Once, NEXT)?;
+        only.text = "x".repeat(28);
+        let view = super::render_task_page(&[only], Locale::En, 0);
+        let rows = view.keyboard.map_or(Vec::new(), |k| k.inline_keyboard);
+        assert!(
+            rows[0][0].text.ends_with(&"x".repeat(28)),
+            "{}",
+            rows[0][0].text
+        );
+        // One task row and the close row: no page buttons.
+        assert_eq!(rows.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn task_pages_keep_ids_in_callbacks_and_require_explicit_cancel() -> Result<(), TaskStateError>
     {
         let tasks = one_shot_tasks("task", 7)?;

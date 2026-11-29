@@ -98,7 +98,9 @@ mod tests {
         assert_eq!(readable_number("-1234567"), "-1,234,567");
         assert_eq!(readable_number("+62.68"), "+62.68");
         assert_eq!(readable_number("150"), "150");
-        for raw in ["N/A", "nan", "", "1.", ".5", "1e-20", "+"] {
+        for raw in [
+            "N/A", "nan", "", "1.", "1234.", "1234.5a", ".5", "1e-20", "+",
+        ] {
             assert_eq!(readable_number(raw), raw);
         }
     }

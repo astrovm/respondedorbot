@@ -15,6 +15,7 @@ pub mod bcra;
 pub mod billing_commands;
 pub mod bitcoin_commands;
 pub mod cache_policy;
+pub mod calendar;
 pub mod charge_history;
 pub mod chart_layout;
 pub mod chat_bans;

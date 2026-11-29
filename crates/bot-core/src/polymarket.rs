@@ -876,6 +876,21 @@ mod tests {
     }
 
     #[test]
+    fn outcomes_under_ten_percent_get_two_decimals() {
+        let events = parse_election_events(&json!([
+            {"title": "Vote", "slug": "vote", "liquidity": 500, "markets": [
+                {"groupItemTitle": "Favorite", "outcomes": ["Yes"], "outcomePrices": [0.1234]},
+                {"groupItemTitle": "Long shot", "outcomes": ["Yes"], "outcomePrices": [0.05123]}
+            ]}
+        ]));
+        let text = render_elections(&events, &HashMap::new(), Locale::En);
+        assert!(
+            text.contains("\nFavorite 12.3% | Long shot 5.12%\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn events_without_a_slug_are_skipped() {
         let events = parse_election_events(&json!([
             {"title": "No link", "slug": "", "liquidity": 9_000, "markets": []},

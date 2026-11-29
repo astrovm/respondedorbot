@@ -233,6 +233,7 @@ dependencies = [
  "emojis",
  "ib-romaji",
  "num-bigint 0.5.1",
+ "num-integer",
  "proptest",
  "regex",
  "serde",

@@ -170,9 +170,8 @@ pub fn estimate_transcription_reserve_credit_units(
         return Ok(1);
     }
     let usd_micros = (seconds * usd_micros_per_hour as f64 / 3_600.0).ceil();
-    if usd_micros > i128::MAX as f64 {
-        return Err(ReserveEstimateError::Overflow);
-    }
+    // `as` saturates at i128::MAX, and a value that large overflows the i64 credit units, so
+    // `credit_units_from_usd_micros` already returns `Overflow` for it.
     Ok(credit_units_from_usd_micros(usd_micros as i128)?.max(1))
 }
 
