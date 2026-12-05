@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
-use ab_glyph::FontRef;
+use ab_glyph::{Font, FontRef, GlyphId};
 use bot_core::token_signals::{
     PumpMetadata, SIGNAL_STATE_TTL_SECONDS, SignalQuery, SignalState, TokenAddress, TokenPair,
     TokenSignal, TokenSignalCandidates, format_money, is_usable_chart_candle, normalize_token_name,
@@ -1099,6 +1099,7 @@ fn filter_chart_candles(candles: Vec<Vec<f64>>, reference_price: Option<f64>) ->
 
 const CHART_FONT_REGULAR_BYTES: &[u8] = include_bytes!("../fonts/DejaVuSans.ttf");
 const CHART_FONT_BOLD_BYTES: &[u8] = include_bytes!("../fonts/DejaVuSans-Bold.ttf");
+const REQUIRED_CHART_GLYPHS: &str = "0123456789+-.,%$:/()BTCUSD";
 
 #[derive(Clone)]
 struct ChartFonts {
@@ -1106,9 +1107,26 @@ struct ChartFonts {
     regular: FontRef<'static>,
 }
 
+fn validate_chart_font(
+    font: FontRef<'static>,
+    required_chars: &str,
+    weight: &str,
+) -> Result<FontRef<'static>, String> {
+    for character in required_chars.chars() {
+        let glyph_id = font.glyph_id(character);
+        if glyph_id == GlyphId(0) || font.outline_glyph(glyph_id.with_scale(24.0)).is_none() {
+            return Err(format!(
+                "bundled {weight} chart font cannot draw '{character}'"
+            ));
+        }
+    }
+    Ok(font)
+}
+
 fn parse_chart_font(bytes: &'static [u8], weight: &str) -> Result<FontRef<'static>, String> {
-    FontRef::try_from_slice(bytes)
-        .map_err(|error| format!("bundled {weight} chart font is invalid: {error}"))
+    let font = FontRef::try_from_slice(bytes)
+        .map_err(|error| format!("bundled {weight} chart font is invalid: {error}"))?;
+    validate_chart_font(font, REQUIRED_CHART_GLYPHS, weight)
 }
 
 fn load_chart_fonts(bold: &'static [u8], regular: &'static [u8]) -> Result<ChartFonts, String> {
@@ -2970,11 +2988,83 @@ mod tests {
             .err()
             .ok_or("corrupt regular font must fail")?;
         assert!(bad_regular.contains("bundled regular chart font is invalid"));
+
+        let missing_glyph = super::validate_chart_font(fonts.bold.clone(), "\u{E000}", "bold")
+            .err()
+            .ok_or("missing glyph must fail")?;
+        assert!(missing_glyph.contains("bundled bold chart font cannot draw"));
+
+        let blank_outline = super::validate_chart_font(fonts.regular.clone(), " ", "regular")
+            .err()
+            .ok_or("glyph without outline must fail")?;
+        assert!(blank_outline.contains("bundled regular chart font cannot draw"));
+        Ok(())
+    }
+
+    fn assert_chart_text_regions(
+        png: &[u8],
+        expected_size: (u32, u32),
+        positive_change: bool,
+    ) -> TestResult {
+        let image = image::load_from_memory(png)?.to_rgb8();
+        assert_eq!((image.width(), image.height()), expected_size);
+        let (width, height) = expected_size;
+        let left = 56_u32;
+        let right = width - 200;
+        let top = 130_u32;
+        let bottom = height - 82;
+        let background = image::Rgb([7, 9, 18]);
+        let count_matching =
+            |x0: u32, y0: u32, x1: u32, y1: u32, predicate: &dyn Fn(image::Rgb<u8>) -> bool| {
+                (y0..y1)
+                    .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                    .map(|(x, y)| *image.get_pixel(x, y))
+                    .filter(|pixel| *pixel != background && predicate(*pixel))
+                    .count()
+            };
+        let any_non_bg = |_: image::Rgb<u8>| true;
+        let muted_tick = |pixel: image::Rgb<u8>| pixel[2] > pixel[0].saturating_add(10);
+        let live_price = |pixel: image::Rgb<u8>| {
+            if positive_change {
+                pixel[1] > pixel[0].saturating_add(40)
+            } else {
+                pixel[0] > pixel[2].saturating_add(40)
+            }
+        };
+
+        assert!(
+            count_matching(0, 18, width / 2, 58, &any_non_bg) > 0,
+            "heading line 1 missing"
+        );
+        assert!(
+            count_matching(0, 62, width / 2, 105, &any_non_bg) > 0,
+            "heading line 2 missing"
+        );
+        assert!(
+            count_matching(width / 2, 0, width, top, &any_non_bg) > 0,
+            "change label missing"
+        );
+        assert!(
+            count_matching(right + 1, top, width, bottom, &muted_tick) > 0,
+            "y-axis price ticks missing"
+        );
+        assert!(
+            count_matching(right + 1, top, width, bottom, &live_price) > 0,
+            "current price label missing"
+        );
+        assert!(
+            count_matching(left, bottom + 1, right, height, &any_non_bg) > 0,
+            "x-axis time labels missing"
+        );
+        assert!(
+            count_matching(right + 1, bottom + 1, width, height, &any_non_bg) > 0,
+            "timezone label missing"
+        );
         Ok(())
     }
 
     #[test]
-    fn market_chart_draws_text_in_every_label_region() -> TestResult {
+    fn market_and_token_charts_draw_text_in_every_label_region() -> TestResult {
         let quote = bot_core::stocks::StockQuote {
             symbol: "BTC".into(),
             name: "Bitcoin".into(),
@@ -2996,21 +3086,40 @@ mod tests {
                 vec![t, open, high, low, close]
             })
             .collect::<Vec<_>>();
-        let png = super::render_market_chart_for_period(&quote, &candles, "1w", -3)?;
-        let image = image::load_from_memory(&png)?.to_rgb8();
-        assert_eq!((image.width(), image.height()), (1_280, 900));
-        let background = image::Rgb([7, 9, 18]);
-        let count_non_bg = |x0: u32, y0: u32, x1: u32, y1: u32| -> usize {
-            (y0..y1)
-                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-                .filter(|&(x, y)| *image.get_pixel(x, y) != background)
-                .count()
+        let market_png = super::render_market_chart_for_period(&quote, &candles, "1w", -3)?;
+        assert_chart_text_regions(&market_png, (1_280, 900), false)?;
+
+        let token_candles = (0..48)
+            .map(|index| {
+                let t = start + f64::from(index) * 3_600.0 * 3.5;
+                let open = 1.0 + f64::from(index) * 0.05;
+                let close = open + 0.04;
+                vec![t, open, close + 0.05, open - 0.04, close]
+            })
+            .collect::<Vec<_>>();
+        let signal = TokenSignal {
+            token: TokenAddress {
+                chain_id: "solana".into(),
+                network: "solana".into(),
+                tag: "SOL".into(),
+                address: "So11111111111111111111111111111111111111112".into(),
+            },
+            pair: bot_core::token_signals::TokenPair {
+                price_usd: json!("3.39"),
+                base_token: bot_core::token_signals::PairToken {
+                    symbol: "SYN".into(),
+                    ..bot_core::token_signals::PairToken::default()
+                },
+                ..bot_core::token_signals::TokenPair::default()
+            },
+            candles: token_candles,
+            supply: None,
+            token_image_url: None,
+            socials: BTreeMap::new(),
+            pump: None,
         };
-        assert!(count_non_bg(0, 0, 640, 130) > 0, "heading missing");
-        assert!(count_non_bg(640, 0, 1_280, 130) > 0, "change missing");
-        assert!(count_non_bg(1_081, 130, 1_280, 818) > 0, "y-axis missing");
-        assert!(count_non_bg(56, 819, 1_080, 900) > 0, "x-axis missing");
-        assert!(count_non_bg(1_081, 819, 1_280, 900) > 0, "timezone missing");
+        let token_png = render_signal_chart(&signal, 1_280, 900)?;
+        assert_chart_text_regions(&token_png, (1_280, 900), true)?;
         Ok(())
     }
 
