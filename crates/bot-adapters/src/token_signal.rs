@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
-use ab_glyph::FontArc;
+use ab_glyph::FontRef;
 use bot_core::token_signals::{
     PumpMetadata, SIGNAL_STATE_TTL_SECONDS, SignalQuery, SignalState, TokenAddress, TokenPair,
     TokenSignal, TokenSignalCandidates, format_money, is_usable_chart_candle, normalize_token_name,
@@ -1097,35 +1097,39 @@ fn filter_chart_candles(candles: Vec<Vec<f64>>, reference_price: Option<f64>) ->
         .collect()
 }
 
-/// Fonts are read and parsed once per process; `FontArc` clones are cheap.
-static CHART_FONT_REGULAR: LazyLock<Option<FontArc>> = LazyLock::new(|| load_chart_font(false));
-static CHART_FONT_BOLD: LazyLock<Option<FontArc>> = LazyLock::new(|| load_chart_font(true));
+const CHART_FONT_REGULAR_BYTES: &[u8] = include_bytes!("../fonts/DejaVuSans.ttf");
+const CHART_FONT_BOLD_BYTES: &[u8] = include_bytes!("../fonts/DejaVuSans-Bold.ttf");
 
-fn chart_font(bold: bool) -> Option<FontArc> {
-    if bold {
-        CHART_FONT_BOLD.clone()
-    } else {
-        CHART_FONT_REGULAR.clone()
-    }
+#[derive(Clone)]
+struct ChartFonts {
+    bold: FontRef<'static>,
+    regular: FontRef<'static>,
 }
 
-fn load_chart_font(bold: bool) -> Option<FontArc> {
-    let paths = if bold {
-        [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-        ]
-    } else {
-        [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
-        ]
-    };
-    paths.into_iter().find_map(|path| {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| FontArc::try_from_vec(bytes).ok())
+fn parse_chart_font(bytes: &'static [u8], weight: &str) -> Result<FontRef<'static>, String> {
+    FontRef::try_from_slice(bytes)
+        .map_err(|error| format!("bundled {weight} chart font is invalid: {error}"))
+}
+
+fn load_chart_fonts(bold: &'static [u8], regular: &'static [u8]) -> Result<ChartFonts, String> {
+    Ok(ChartFonts {
+        bold: parse_chart_font(bold, "bold")?,
+        regular: parse_chart_font(regular, "regular")?,
     })
+}
+
+/// Bundled chart fonts are parsed once per process from static bytes so chart
+/// labels never depend on host or container font packages.
+fn chart_fonts() -> Result<ChartFonts, String> {
+    static FONTS: LazyLock<Result<ChartFonts, String>> =
+        LazyLock::new(|| load_chart_fonts(CHART_FONT_BOLD_BYTES, CHART_FONT_REGULAR_BYTES));
+    FONTS.clone()
+}
+
+/// Verify that the bundled chart fonts load so startup checks can fail loudly
+/// if the embedded assets are ever broken.
+pub fn verify_chart_fonts() -> Result<(), String> {
+    chart_fonts().map(|_| ())
 }
 
 fn fill_rectangle(
@@ -1256,7 +1260,7 @@ pub fn render_market_chart_for_period(
 }
 
 // Fit the complete numeric value and currency inside the right margin.
-fn chart_label_size(font: &FontArc, text: &str, preferred: f32, available: u32) -> f32 {
+fn chart_label_size(font: &FontRef<'_>, text: &str, preferred: f32, available: u32) -> f32 {
     let mut size = preferred;
     while imageproc::drawing::text_size(size, font, text).0 > available {
         size *= 0.95;
@@ -1276,34 +1280,6 @@ struct ChartText<'a> {
 fn render_price_chart(
     pair: &TokenPair,
     candles: &[Vec<f64>],
-    text: ChartText<'_>,
-    (width, height): (u32, u32),
-    utc_offset_hours: i64,
-) -> Result<Vec<u8>, String> {
-    let fonts = ChartFonts {
-        bold: chart_font(true),
-        regular: chart_font(false),
-    };
-    render_price_chart_with_fonts(
-        pair,
-        candles,
-        text,
-        (width, height),
-        utc_offset_hours,
-        &fonts,
-    )
-}
-
-/// Fonts are optional: without system fonts the chart still renders, only
-/// without text labels.
-struct ChartFonts {
-    bold: Option<FontArc>,
-    regular: Option<FontArc>,
-}
-
-fn render_price_chart_with_fonts(
-    pair: &TokenPair,
-    candles: &[Vec<f64>],
     ChartText {
         heading,
         currency,
@@ -1311,9 +1287,10 @@ fn render_price_chart_with_fonts(
     }: ChartText<'_>,
     (width, height): (u32, u32),
     utc_offset_hours: i64,
-    fonts: &ChartFonts,
 ) -> Result<Vec<u8>, String> {
     use bot_core::chart_layout::{merge_candles, price_ticks, time_ticks};
+
+    let fonts = chart_fonts()?;
 
     if width < 320 || height < 240 {
         return Err("token chart dimensions are too small".to_owned());
@@ -1385,37 +1362,43 @@ fn render_price_chart_with_fonts(
     };
 
     // Heading, with the change over the whole chart on the right.
-    if let Some(font) = &fonts.bold {
-        let text = bot_core::output_format::change(Some(change));
-        let text_width = imageproc::drawing::text_size(34.0, &font, &text).0;
-        let color = if change >= 0.0 {
-            Rgb([18, 184, 166])
-        } else {
-            Rgb([255, 67, 86])
-        };
-        let x = i32::try_from(width.saturating_sub(24 + text_width)).unwrap_or(0);
-        draw_text_mut(&mut image, color, x, 20, 34.0, &font, &text);
-        let reserved = text_width + 32;
-        let title = format!("{symbol}\n{price_text}");
-        for (index, line) in heading.unwrap_or(&title).lines().take(2).enumerate() {
-            let font_size = if index == 0 { 38.0 } else { 28.0 };
-            let mut label = line.to_owned();
-            while imageproc::drawing::text_size(font_size, &font, &label).0
-                > width.saturating_sub(48 + reserved)
-                && label.chars().count() > 1
-            {
-                label.pop();
-            }
-            draw_text_mut(
-                &mut image,
-                Rgb([220, 231, 244]),
-                24,
-                18 + index as i32 * 46,
-                font_size,
-                &font,
-                &label,
-            );
+    let change_text = bot_core::output_format::change(Some(change));
+    let text_width = imageproc::drawing::text_size(34.0, &fonts.bold, &change_text).0;
+    let change_color = if change >= 0.0 {
+        Rgb([18, 184, 166])
+    } else {
+        Rgb([255, 67, 86])
+    };
+    let change_x = i32::try_from(width.saturating_sub(24 + text_width)).unwrap_or(0);
+    draw_text_mut(
+        &mut image,
+        change_color,
+        change_x,
+        20,
+        34.0,
+        &fonts.bold,
+        &change_text,
+    );
+    let reserved = text_width + 32;
+    let title = format!("{symbol}\n{price_text}");
+    for (index, line) in heading.unwrap_or(&title).lines().take(2).enumerate() {
+        let font_size = if index == 0 { 38.0 } else { 28.0 };
+        let mut label = line.to_owned();
+        while imageproc::drawing::text_size(font_size, &fonts.bold, &label).0
+            > width.saturating_sub(48 + reserved)
+            && label.chars().count() > 1
+        {
+            label.pop();
         }
+        draw_text_mut(
+            &mut image,
+            Rgb([220, 231, 244]),
+            24,
+            18 + index as i32 * 46,
+            font_size,
+            &fonts.bold,
+            &label,
+        );
     }
 
     // Price scale with round steps.
@@ -1488,57 +1471,71 @@ fn render_price_chart_with_fonts(
     let current_y = y_for(current).clamp(top, bottom);
     draw_line(&mut image, left, current_y, right, current_y, price_line);
 
-    if let Some(font) = &fonts.regular {
-        let label_space = width.saturating_sub((right + 24) as u32);
-        for value in &ticks.values {
-            let y = y_for(*value);
-            if (y - current_y).abs() > 32 {
-                let text = tick_label(*value, ticks.decimals);
-                let size = chart_label_size(font, &text, 24.0, label_space);
-                draw_text_mut(&mut image, muted, right + 12, y - 12, size, &font, &text);
-            }
+    let label_space = width.saturating_sub((right + 24) as u32);
+    for value in &ticks.values {
+        let y = y_for(*value);
+        if (y - current_y).abs() > 32 {
+            let text = tick_label(*value, ticks.decimals);
+            let size = chart_label_size(&fonts.regular, &text, 24.0, label_space);
+            draw_text_mut(
+                &mut image,
+                muted,
+                right + 12,
+                y - 12,
+                size,
+                &fonts.regular,
+                &text,
+            );
         }
+    }
+    draw_text_mut(
+        &mut image,
+        price_label_color,
+        right + 12,
+        current_y - 12,
+        chart_label_size(&fonts.regular, &price_text, 26.0, label_space),
+        &fonts.regular,
+        &price_text,
+    );
+    // Time labels, skipped when they would touch the previous one.
+    let mut free_from = left;
+    for tick in &time_marks {
+        let Some(text) = &tick.label else {
+            continue;
+        };
+        let text_width = i32::try_from(imageproc::drawing::text_size(22.0, &fonts.regular, text).0)
+            .unwrap_or(i32::MAX);
+        let x = (boundary_x(tick.index) - text_width / 2)
+            .max(left)
+            .min(right - text_width);
+        if x < free_from {
+            continue;
+        }
+        let color = if tick.day_start || tick.index == 0 {
+            Rgb([220, 231, 244])
+        } else {
+            muted
+        };
         draw_text_mut(
             &mut image,
-            price_label_color,
-            right + 12,
-            current_y - 12,
-            chart_label_size(font, &price_text, 26.0, label_space),
-            &font,
-            &price_text,
-        );
-        // Time labels, skipped when they would touch the previous one.
-        let mut free_from = left;
-        for tick in &time_marks {
-            let Some(text) = &tick.label else {
-                continue;
-            };
-            let text_width = i32::try_from(imageproc::drawing::text_size(22.0, &font, text).0)
-                .unwrap_or(i32::MAX);
-            let x = (boundary_x(tick.index) - text_width / 2)
-                .max(left)
-                .min(right - text_width);
-            if x < free_from {
-                continue;
-            }
-            let color = if tick.day_start || tick.index == 0 {
-                Rgb([220, 231, 244])
-            } else {
-                muted
-            };
-            draw_text_mut(&mut image, color, x, bottom + 22, 22.0, &font, text);
-            free_from = x + text_width + 18;
-        }
-        draw_text_mut(
-            &mut image,
-            muted,
-            right + 12,
+            color,
+            x,
             bottom + 22,
             22.0,
-            &font,
-            &bot_core::config_command::offset_text(utc_offset_hours),
+            &fonts.regular,
+            text,
         );
+        free_from = x + text_width + 18;
     }
+    draw_text_mut(
+        &mut image,
+        muted,
+        right + 12,
+        bottom + 22,
+        22.0,
+        &fonts.regular,
+        &bot_core::config_command::offset_text(utc_offset_hours),
+    );
     let border = Rgb([42, 52, 66]);
     draw_line(&mut image, left, top, right, top, border);
     draw_line(&mut image, right, top, right, bottom, border);
@@ -1576,18 +1573,20 @@ mod tests {
     }
 
     #[test]
-    fn chart_price_labels_fit_without_losing_currency_or_precision() {
-        // Label sizing only applies when a system font is installed.
-        super::chart_font(false).into_iter().for_each(|font| {
-            for label in ["123456.789 USD", "1500000.123 ARS", "0.00000679 USD"] {
-                for preferred in [24.0, 26.0] {
-                    let size = super::chart_label_size(&font, label, preferred, 176);
-                    assert!(imageproc::drawing::text_size(size, &font, label).0 <= 176);
-                    assert!(size <= preferred);
-                }
+    fn chart_price_labels_fit_without_losing_currency_or_precision() -> TestResult {
+        let fonts = super::chart_fonts()?;
+        for label in ["123456.789 USD", "1500000.123 ARS", "0.00000679 USD"] {
+            for preferred in [24.0, 26.0] {
+                let size = super::chart_label_size(&fonts.regular, label, preferred, 176);
+                assert!(imageproc::drawing::text_size(size, &fonts.regular, label).0 <= 176);
+                assert!(size <= preferred);
             }
-            assert_eq!(super::chart_label_size(&font, "$1", 26.0, 176), 26.0);
-        });
+        }
+        assert_eq!(
+            super::chart_label_size(&fonts.regular, "$1", 26.0, 176),
+            26.0
+        );
+        Ok(())
     }
 
     #[test]
@@ -2955,35 +2954,64 @@ mod tests {
     }
 
     #[test]
-    fn charts_render_without_text_when_no_system_font_is_available() {
-        let pair = bot_core::token_signals::TokenPair {
-            price_usd: json!("1.5"),
-            ..bot_core::token_signals::TokenPair::default()
+    fn bundled_chart_fonts_load_distinct_weights_and_reject_corrupt_bytes() -> TestResult {
+        super::verify_chart_fonts()?;
+        let fonts = super::chart_fonts()?;
+        let bold_width = imageproc::drawing::text_size(38.0, &fonts.bold, "BTC (1w)").0;
+        let regular_width = imageproc::drawing::text_size(38.0, &fonts.regular, "BTC (1w)").0;
+        assert_ne!(bold_width, regular_width);
+
+        let bad_bold = super::load_chart_fonts(b"not a font", super::CHART_FONT_REGULAR_BYTES)
+            .err()
+            .ok_or("corrupt bold font must fail")?;
+        assert!(bad_bold.contains("bundled bold chart font is invalid"));
+
+        let bad_regular = super::load_chart_fonts(super::CHART_FONT_BOLD_BYTES, b"not a font")
+            .err()
+            .ok_or("corrupt regular font must fail")?;
+        assert!(bad_regular.contains("bundled regular chart font is invalid"));
+        Ok(())
+    }
+
+    #[test]
+    fn market_chart_draws_text_in_every_label_region() -> TestResult {
+        let quote = bot_core::stocks::StockQuote {
+            symbol: "BTC".into(),
+            name: "Bitcoin".into(),
+            price: 42_342.031_2,
+            currency: "USD".into(),
+            exchange: String::new(),
+            asset_type: String::new(),
+            variation: -28.77,
+            change_window: bot_core::stocks::ChangeWindow::PreviousClose,
         };
-        let candles = vec![vec![1.0, 1.0, 2.0, 0.8, 1.5], vec![2.0, 1.5, 2.5, 1.2, 1.3]];
-        let no_fonts = super::ChartFonts {
-            bold: None,
-            regular: None,
+        let start = 1_763_251_200.0; // 2025-11-16 00:00:00 UTC
+        let candles = (0..48)
+            .map(|index| {
+                let t = start + f64::from(index) * 3_600.0 * 3.5;
+                let open = 59_000.0 - f64::from(index) * 350.0;
+                let close = open - 250.0 + if index % 3 == 0 { 600.0 } else { -200.0 };
+                let high = open.max(close) + 450.0;
+                let low = open.min(close) - 450.0;
+                vec![t, open, high, low, close]
+            })
+            .collect::<Vec<_>>();
+        let png = super::render_market_chart_for_period(&quote, &candles, "1w", -3)?;
+        let image = image::load_from_memory(&png)?.to_rgb8();
+        assert_eq!((image.width(), image.height()), (1_280, 900));
+        let background = image::Rgb([7, 9, 18]);
+        let count_non_bg = |x0: u32, y0: u32, x1: u32, y1: u32| -> usize {
+            (y0..y1)
+                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                .filter(|&(x, y)| *image.get_pixel(x, y) != background)
+                .count()
         };
-        let plain = super::render_price_chart_with_fonts(
-            &pair,
-            &candles,
-            super::ChartText {
-                heading: Some("SYN (1d)"),
-                currency: Some("USD"),
-                change: None,
-            },
-            (640, 480),
-            0,
-            &no_fonts,
-        );
-        assert!(plain.as_ref().is_ok_and(|png| png.starts_with(b"\x89PNG")));
-        let decoded = plain
-            .as_deref()
-            .ok()
-            .and_then(|png| image::load_from_memory(png).ok())
-            .map(|image| (image.width(), image.height()));
-        assert_eq!(decoded, Some((640, 480)));
+        assert!(count_non_bg(0, 0, 640, 130) > 0, "heading missing");
+        assert!(count_non_bg(640, 0, 1_280, 130) > 0, "change missing");
+        assert!(count_non_bg(1_081, 130, 1_280, 818) > 0, "y-axis missing");
+        assert!(count_non_bg(56, 819, 1_080, 900) > 0, "x-axis missing");
+        assert!(count_non_bg(1_081, 819, 1_280, 900) > 0, "timezone missing");
+        Ok(())
     }
 
     #[test]
