@@ -3023,7 +3023,8 @@ mod tests {
                     .count()
             };
         let any_non_bg = |_: image::Rgb<u8>| true;
-        let muted_tick = |pixel: image::Rgb<u8>| pixel[2] > pixel[0].saturating_add(10);
+        let muted_tick =
+            |pixel: image::Rgb<u8>| pixel[0] > 40 && pixel[2] > pixel[1] && pixel[1] > pixel[0];
         let live_price = |pixel: image::Rgb<u8>| {
             if positive_change {
                 pixel[1] > pixel[0].saturating_add(40)
