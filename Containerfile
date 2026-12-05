@@ -44,6 +44,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=rust-builder /app/target/release/botd /usr/local/bin/botd
+COPY crates/bot-adapters/fonts/LICENSE.txt /usr/share/doc/botd/DejaVu-LICENSE.txt
 
 RUN useradd -m -u 1000 botuser && chown -R botuser:botuser /app
 USER botuser

@@ -48,21 +48,34 @@ pub fn run(arguments: impl IntoIterator<Item = impl AsRef<str>>) -> ExitCode {
 }
 
 fn check_config() -> ExitCode {
-    match ProductionConfig::from_env() {
-        Ok(config) => {
-            println!(
-                "configuration valid: bot={} long_poll_seconds={} trigger_words={}",
-                config.bot_name,
-                config.runtime.long_poll_timeout.as_secs(),
-                config.trigger_words.len(),
-            );
-            ExitCode::SUCCESS
-        }
+    check_config_exit_code(
+        ProductionConfig::from_env(),
+        bot_adapters::token_signal::verify_chart_fonts,
+    )
+}
+
+fn check_config_exit_code(
+    config: Result<ProductionConfig, ConfigError>,
+    verify_chart_fonts: fn() -> Result<(), String>,
+) -> ExitCode {
+    let config = match config {
+        Ok(config) => config,
         Err(error) => {
             eprintln!("FATAL: {error}");
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
+    };
+    if let Err(error) = verify_chart_fonts() {
+        eprintln!("FATAL: {error}");
+        return ExitCode::FAILURE;
     }
+    println!(
+        "configuration valid: bot={} long_poll_seconds={} trigger_words={}",
+        config.bot_name,
+        config.runtime.long_poll_timeout.as_secs(),
+        config.trigger_words.len(),
+    );
+    ExitCode::SUCCESS
 }
 
 fn native_runtime() -> ExitCode {
@@ -147,7 +160,7 @@ fn verify_tasks() -> ExitCode {
 mod tests {
     use std::process::ExitCode;
 
-    use super::{Mode, mode, runtime_exit_code};
+    use super::{Mode, check_config_exit_code, mode, runtime_exit_code};
     use crate::config::{ConfigError, ProductionConfig};
 
     fn production_config() -> Result<ProductionConfig, ConfigError> {
@@ -167,6 +180,26 @@ mod tests {
 
     fn failing_runtime(_config: &ProductionConfig) -> Result<(), String> {
         Err("synthetic polling failure".to_owned())
+    }
+
+    fn failing_chart_fonts() -> Result<(), String> {
+        Err("synthetic missing chart font".to_owned())
+    }
+
+    #[test]
+    fn check_config_exit_code_verifies_configuration_and_chart_fonts() {
+        assert_eq!(
+            check_config_exit_code(production_config(), || Ok(())),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            check_config_exit_code(production_config(), failing_chart_fonts),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            check_config_exit_code(Err(ConfigError::MissingTelegramToken), || Ok(())),
+            ExitCode::FAILURE
+        );
     }
 
     #[test]
