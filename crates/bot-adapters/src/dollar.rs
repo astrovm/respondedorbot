@@ -351,20 +351,25 @@ pub(crate) fn tcrm_history<C: RequestCache>(
 
 fn tcrm<C: DollarCache>(
     cache: &mut C,
-    fresh: Option<f64>,
-    daily_history: Option<f64>,
+    references: Option<&crate::bcra::DollarReferencesLoad>,
     long_baseline: Option<f64>,
     hours_ago: i64,
     now_unix: i64,
     diagnostics: &mut Vec<String>,
 ) -> Option<DollarRate> {
-    let current = fresh
+    let allow_cached =
+        !references.is_some_and(|value| value.itcrm.is_some() && value.tcrm_100.is_none());
+    let current = references
+        .and_then(|value| value.tcrm_100)
         .or_else(|| {
-            cached_value(cache, crate::bcra::TCRM_100_KEY, diagnostics)
+            allow_cached
+                .then(|| cached_value(cache, crate::bcra::TCRM_100_KEY, diagnostics))
+                .flatten()
                 .as_ref()
                 .and_then(|value| number(value.get("data")))
         })
         .filter(|value| value.is_finite() && *value > 0.0)?;
+    let daily_history = references.and_then(|value| value.tcrm_100_previous_day);
     let historical = tcrm_history(
         cache,
         now_unix.saturating_sub(hours_ago.saturating_mul(3_600)),
@@ -625,8 +630,7 @@ pub fn load_dollar_market_with_history<T: DollarTransport, C: DollarCache>(
     let has_dollar_quotes = !rates.is_empty();
     if let Some(tcrm) = tcrm(
         cache,
-        references.and_then(|value| value.tcrm_100),
-        references.and_then(|value| value.tcrm_100_previous_day),
+        references,
         baselines.and_then(|value| value.tcrm_100),
         hours_ago,
         now_unix,
@@ -902,6 +906,19 @@ mod tests {
         assert!(rates.iter().all(|rate| rate.change.is_none()));
     }
 
+    fn tcrm_references(
+        tcrm_100: Option<f64>,
+        tcrm_100_previous_day: Option<f64>,
+    ) -> crate::bcra::DollarReferencesLoad {
+        crate::bcra::DollarReferencesLoad {
+            tcrm_100,
+            tcrm_100_previous_day,
+            bands: None,
+            itcrm: None,
+            diagnostics: Vec::new(),
+        }
+    }
+
     #[test]
     fn tcrm_changes_use_the_cached_hourly_history_and_ignore_zero_baselines() {
         let now = 1_725_000_000;
@@ -909,6 +926,7 @@ mod tests {
             &hour_key(now - 24 * 3_600),
             crate::bcra::TCRM_100_KEY,
         );
+        let references = tcrm_references(Some(1_100.0), None);
         for (historical, expected) in [(1_000.0, Some(10.0)), (0.0, None)] {
             let mut cache = Cache::default();
             cache.values.insert(
@@ -917,8 +935,7 @@ mod tests {
             );
             let rate = super::tcrm(
                 &mut cache,
-                Some(1_100.0),
-                None,
+                Some(&references),
                 None,
                 24,
                 now,
@@ -948,10 +965,10 @@ mod tests {
             })
             .to_string(),
         );
+        let references = tcrm_references(Some(1100.0), None);
         let rate = super::tcrm(
             &mut cache,
-            Some(1100.0),
-            None,
+            Some(&references),
             None,
             24,
             now,
@@ -984,11 +1001,11 @@ mod tests {
                     serde_json::json!({"timestamp":timestamp,"data":value}).to_string(),
                 );
             }
+            let references = tcrm_references(Some(1100.0), daily);
             let mut diagnostics = Vec::new();
             let rate = super::tcrm(
                 &mut cache,
-                Some(1100.0),
-                daily,
+                Some(&references),
                 None,
                 hours,
                 now,
@@ -1723,6 +1740,43 @@ mod tests {
                 .iter()
                 .any(|item| item.contains("could not read dollar cache key"))
         );
+    }
+
+    #[test]
+    fn stale_itcrm_references_do_not_fall_back_to_cached_tcrm_100() {
+        let now = 1_725_000_000;
+        let transport = Transport {
+            responses: RefCell::new(VecDeque::from([Ok(HttpResponse {
+                status_code: 200,
+                body: body(),
+            })])),
+            calls: RefCell::new(0),
+        };
+        let mut cache = Cache::default();
+        cache.values.insert(
+            crate::bcra::TCRM_100_KEY.to_owned(),
+            serde_json::json!({"timestamp": now - 86_400, "data": 1410.0}).to_string(),
+        );
+        let stale_references = crate::bcra::DollarReferencesLoad {
+            tcrm_100: None,
+            tcrm_100_previous_day: None,
+            bands: None,
+            itcrm: Some(bot_core::bcra::ItcrmDetails {
+                value: 85.42,
+                date: "01/07/24".to_owned(),
+            }),
+            diagnostics: vec!["ITCRM data is 60 days old (latest 01/07/24)".to_owned()],
+        };
+        let load = super::load_dollar_market_with_references(
+            &transport,
+            &mut cache,
+            24,
+            Locale::Es,
+            now,
+            Some(&stale_references),
+        );
+        let text = load.text.unwrap_or_default();
+        assert!(!text.contains("TCRM 100"), "{text}");
     }
 
     #[test]

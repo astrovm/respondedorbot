@@ -589,7 +589,7 @@ pub fn load_dollar_references<T: BcraTransport, C: RequestCache>(
     let mut indices = None;
     let itcrm = itcrm(transport, cache, now, &mut indices, &mut diagnostics);
     persist_market(cache, &variables, itcrm.as_ref(), now, &mut diagnostics);
-    let tcrm_100 = calculate_tcrm(&variables, itcrm.as_ref());
+    let tcrm_100 = calculate_tcrm(&variables, itcrm.as_ref(), ba_day(now));
     let tcrm_100_previous_day = if tcrm_100.is_some()
         && tcrm_history(cache, now.saturating_sub(86_400), &mut diagnostics).is_none()
     {
@@ -943,7 +943,9 @@ fn tcrm_daily_baseline<T: BcraTransport, C: RequestCache>(
     let day = ba_day(now.saturating_sub(86_400));
     let (wholesale_day, wholesale) = wholesale.range(..=day).next_back()?;
     let (index_day, index) = indices.range(..=day).next_back()?;
-    if (wholesale_day - index_day).abs() > ITCRM_MAX_GAP_DAYS {
+    if day - index_day > ITCRM_MAX_GAP_DAYS
+        || (wholesale_day - index_day).abs() > ITCRM_MAX_GAP_DAYS
+    {
         return None;
     }
     tcrm_value(*wholesale, *index)
@@ -957,15 +959,20 @@ fn tcrm_value(wholesale: f64, index: f64) -> Option<f64> {
     (result.is_finite() && result > 0.0).then_some(result)
 }
 
-fn calculate_tcrm(variables: &[BcraVariable], itcrm: Option<&ItcrmDetails>) -> Option<f64> {
+fn calculate_tcrm(
+    variables: &[BcraVariable],
+    itcrm: Option<&ItcrmDetails>,
+    today: i64,
+) -> Option<f64> {
     let wholesale = variables
         .iter()
         .find(|value| norm(&value.description).contains("tipo de cambio mayorista"))?;
     let wholesale_value = number(Some(&Value::String(wholesale.value.clone())))?;
     let itcrm = itcrm?;
-    if let (Some(wholesale_day), Some(itcrm_day)) =
-        (parse_date(&wholesale.date), parse_date(&itcrm.date))
-        && (wholesale_day - itcrm_day).abs() > ITCRM_MAX_GAP_DAYS
+    let wholesale_day = parse_date(&wholesale.date)?;
+    let itcrm_day = parse_date(&itcrm.date)?;
+    if today - itcrm_day > ITCRM_MAX_GAP_DAYS
+        || (wholesale_day - itcrm_day).abs() > ITCRM_MAX_GAP_DAYS
     {
         return None;
     }
@@ -994,7 +1001,13 @@ fn persist_market<C: RequestCache>(
             d.push(format!("could not write {key}: {e}"));
         }
     }
-    let Some(tcrm) = calculate_tcrm(variables, itcrm) else {
+    let Some(tcrm) = calculate_tcrm(variables, itcrm, ba_day(now)) else {
+        if wholesale.is_some()
+            && itcrm.is_some()
+            && let Err(e) = cache.take(TCRM_100_KEY)
+        {
+            d.push(format!("could not clear {TCRM_100_KEY}: {e}"));
+        }
         return;
     };
     let payload = json!({"timestamp":now,"data":tcrm}).to_string();
@@ -1106,7 +1119,11 @@ mod tests {
         }
 
         fn take(&mut self, k: &str) -> Result<Option<String>, Self::Error> {
-            Ok(self.values.remove(k))
+            if self.fail_sets {
+                Err("synthetic cache delete failure")
+            } else {
+                Ok(self.values.remove(k))
+            }
         }
 
         fn claim(&mut self, k: &str, v: &str, _: i64) -> Result<bool, Self::Error> {
@@ -2150,6 +2167,7 @@ mod tests {
 
     #[test]
     fn tcrm_requires_a_positive_itcrm_index() {
+        let today = days_from_civil(2026, 9, 2);
         let variables = [BcraVariable {
             description: "Tipo de cambio mayorista".to_owned(),
             value: "1450.0".to_owned(),
@@ -2160,14 +2178,17 @@ mod tests {
                 value,
                 date: "02/09/26".to_owned(),
             };
-            assert_eq!(calculate_tcrm(&variables, Some(&itcrm)), None);
+            assert_eq!(calculate_tcrm(&variables, Some(&itcrm), today), None);
         }
         let itcrm = ItcrmDetails {
             value: 145.0,
             date: "02/09/26".to_owned(),
         };
-        assert_eq!(calculate_tcrm(&variables, Some(&itcrm)), Some(1000.0));
-        assert_eq!(calculate_tcrm(&variables, None), None);
+        assert_eq!(
+            calculate_tcrm(&variables, Some(&itcrm), today),
+            Some(1000.0)
+        );
+        assert_eq!(calculate_tcrm(&variables, None, today), None);
     }
 
     #[test]
@@ -2219,39 +2240,107 @@ mod tests {
             );
         }
 
-        // calculate_tcrm allows up to 14 days between wholesale and ITCRM dates.
+        // calculate_tcrm requires parseable dates, ITCRM within 14 days of today,
+        // and wholesale/ITCRM within 14 days of each other.
+        let today = ba_day(now);
         let wholesale = [BcraVariable {
             description: "Tipo de cambio mayorista".to_owned(),
             value: "1600.0".to_owned(),
             date: "04/12/26".to_owned(),
         }];
         for (date, expected) in [
-            ("20/11/26", Some(2000.0)),
-            ("19/11/26", None),
+            ("24/11/26", Some(2000.0)),
+            ("23/11/26", None),
             ("18/12/26", Some(2000.0)),
             ("19/12/26", None),
+            ("invalid", None),
         ] {
             let details = ItcrmDetails {
                 value: 80.0,
                 date: date.to_owned(),
             };
             assert_eq!(
-                calculate_tcrm(&wholesale, Some(&details)),
+                calculate_tcrm(&wholesale, Some(&details), today),
                 expected,
                 "{date}"
             );
         }
+        // Both series matching on a date > 14 days before today is still rejected,
+        // and an unparseable wholesale date cannot bypass the freshness check.
+        for (wholesale_date, itcrm_date) in [("15/11/26", "15/11/26"), ("", "04/12/26")] {
+            let stale_wholesale = [BcraVariable {
+                description: "Tipo de cambio mayorista".to_owned(),
+                value: "1600.0".to_owned(),
+                date: wholesale_date.to_owned(),
+            }];
+            let details = ItcrmDetails {
+                value: 80.0,
+                date: itcrm_date.to_owned(),
+            };
+            assert_eq!(
+                calculate_tcrm(&stale_wholesale, Some(&details), today),
+                None,
+                "{wholesale_date} / {itcrm_date}"
+            );
+        }
 
-        // tcrm_daily_baseline also rejects a wholesale/ITCRM gap wider than 14 days.
+        // persist_market clears any previously cached TCRM 100 when ITCRM turns stale,
+        // and reports cache delete failures.
+        let stale_itcrm = ItcrmDetails {
+            value: 85.42,
+            date: "16/10/26".to_owned(),
+        };
+        let mut cache = Cache::default();
+        cache.values.insert(
+            TCRM_100_KEY.to_owned(),
+            json!({"timestamp": now - 86_400, "data": 1895.4}).to_string(),
+        );
+        let mut diagnostics = Vec::new();
+        persist_market(
+            &mut cache,
+            &wholesale,
+            Some(&stale_itcrm),
+            now,
+            &mut diagnostics,
+        );
+        assert!(!cache.values.contains_key(TCRM_100_KEY));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        let mut failing_cache = Cache {
+            fail_sets: true,
+            ..Cache::default()
+        };
+        let mut diagnostics = Vec::new();
+        persist_market(
+            &mut failing_cache,
+            &wholesale,
+            Some(&stale_itcrm),
+            now,
+            &mut diagnostics,
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|entry| entry.contains("could not clear tcrm_100:v2")),
+            "{diagnostics:?}"
+        );
+
+        // tcrm_daily_baseline rejects both ITCRM > 14 days older than target day
+        // and a wholesale/ITCRM gap wider than 14 days.
         let variable = json!({"idVariable":5,"descripcion":"Tipo de cambio mayorista"});
         let variables = variable.as_object().into_iter().collect::<Vec<_>>();
         let request = BcraRequest::Series { id: 5, limit: 32 };
         let key = python_request_cache_key(&arguments(&request).unwrap_or_default());
-        for (itcrm_date, expected) in [("2026-11-20", Some(2000.0)), ("2026-11-19", None)] {
+        for (wholesale_date, itcrm_date, expected) in [
+            ("2026-12-04", "2026-11-23", Some(2000.0)),
+            ("2026-12-04", "2026-11-22", None),
+            ("2026-11-26", "2026-11-18", None),
+            ("2026-11-10", "2026-11-25", None),
+        ] {
             let mut cache = Cache::default();
             cache.values.insert(
                 key.clone(),
-                json!({"timestamp":now,"data":{"results":[{"detalle":[{"fecha":"2026-12-04","valor":1600.0}]}]}}).to_string(),
+                json!({"timestamp":now,"data":{"results":[{"detalle":[{"fecha":wholesale_date,"valor":1600.0}]}]}}).to_string(),
             );
             cache.values.insert(
                 ITCRM_DAILY_HISTORY_KEY.to_owned(),
@@ -2271,7 +2360,7 @@ mod tests {
                     &mut diagnostics
                 ),
                 expected,
-                "{itcrm_date}"
+                "{wholesale_date} / {itcrm_date}"
             );
             assert!(diagnostics.is_empty(), "{diagnostics:?}");
         }
