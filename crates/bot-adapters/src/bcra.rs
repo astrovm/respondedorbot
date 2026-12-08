@@ -964,15 +964,20 @@ fn tcrm_value(wholesale: f64, index: f64) -> Option<f64> {
     (result.is_finite() && result > 0.0).then_some(result)
 }
 
-fn itcrm_is_stale(itcrm: &ItcrmDetails, today: i64) -> bool {
-    parse_date(&itcrm.date).is_none_or(|day| today - day > ITCRM_MAX_GAP_DAYS)
+fn date_is_stale(date: &str, today: i64) -> bool {
+    parse_date(date).is_none_or(|day| today - day > ITCRM_MAX_GAP_DAYS)
 }
 
 fn tcrm_rejected(variables: &[BcraVariable], itcrm: Option<&ItcrmDetails>, today: i64) -> bool {
-    let has_wholesale = variables
+    let wholesale = variables
         .iter()
-        .any(|value| norm(&value.description).contains("tipo de cambio mayorista"));
-    itcrm.is_some_and(|details| has_wholesale || itcrm_is_stale(details, today))
+        .find(|value| norm(&value.description).contains("tipo de cambio mayorista"));
+    match (wholesale, itcrm) {
+        (Some(_), Some(_)) => true,
+        (Some(wholesale), None) => date_is_stale(&wholesale.date, today),
+        (None, Some(itcrm)) => date_is_stale(&itcrm.date, today),
+        (None, None) => false,
+    }
 }
 
 fn calculate_tcrm(
@@ -2349,6 +2354,27 @@ mod tests {
         assert_eq!(load.tcrm_100, None);
         assert!(!load.tcrm_100_rejected);
         assert!(cache.values.contains_key(TCRM_100_KEY));
+
+        // Symmetric ITCRM outage: stale wholesale clears cached TCRM 100, fresh keeps it.
+        let stale_wholesale = [BcraVariable {
+            description: "Tipo de cambio mayorista".to_owned(),
+            value: "1600.0".to_owned(),
+            date: "23/11/26".to_owned(),
+        }];
+        for (vars, should_clear) in [
+            (stale_wholesale.as_slice(), true),
+            (wholesale.as_slice(), false),
+        ] {
+            let mut cache = Cache::default();
+            cache.values.insert(
+                TCRM_100_KEY.to_owned(),
+                json!({"timestamp": now - 300, "data": 1971.61}).to_string(),
+            );
+            let mut diagnostics = Vec::new();
+            persist_market(&mut cache, vars, None, now, &mut diagnostics);
+            assert_eq!(!cache.values.contains_key(TCRM_100_KEY), should_clear);
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        }
 
         let mut failing_cache = Cache {
             fail_sets: true,
