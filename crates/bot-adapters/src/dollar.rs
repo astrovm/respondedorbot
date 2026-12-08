@@ -357,8 +357,7 @@ fn tcrm<C: DollarCache>(
     now_unix: i64,
     diagnostics: &mut Vec<String>,
 ) -> Option<DollarRate> {
-    let allow_cached =
-        !references.is_some_and(|value| value.itcrm.is_some() && value.tcrm_100.is_none());
+    let allow_cached = !references.is_some_and(|value| value.tcrm_100_rejected);
     let current = references
         .and_then(|value| value.tcrm_100)
         .or_else(|| {
@@ -749,6 +748,7 @@ mod tests {
         let references = crate::bcra::DollarReferencesLoad {
             tcrm_100: Some(1410.0),
             tcrm_100_previous_day: None,
+            tcrm_100_rejected: false,
             itcrm: None,
             diagnostics: Vec::new(),
             bands: Some(bot_core::bcra::BcraBands {
@@ -786,6 +786,7 @@ mod tests {
             let references = crate::bcra::DollarReferencesLoad {
                 tcrm_100,
                 tcrm_100_previous_day: None,
+                tcrm_100_rejected: false,
                 itcrm: None,
                 diagnostics: Vec::new(),
                 bands: Some(bot_core::bcra::BcraBands {
@@ -913,6 +914,7 @@ mod tests {
         crate::bcra::DollarReferencesLoad {
             tcrm_100,
             tcrm_100_previous_day,
+            tcrm_100_rejected: false,
             bands: None,
             itcrm: None,
             diagnostics: Vec::new(),
@@ -1745,7 +1747,7 @@ mod tests {
     #[test]
     fn stale_itcrm_references_do_not_fall_back_to_cached_tcrm_100() {
         let now = 1_725_000_000;
-        let transport = Transport {
+        let transport = || Transport {
             responses: RefCell::new(VecDeque::from([Ok(HttpResponse {
                 status_code: 200,
                 body: body(),
@@ -1760,6 +1762,7 @@ mod tests {
         let stale_references = crate::bcra::DollarReferencesLoad {
             tcrm_100: None,
             tcrm_100_previous_day: None,
+            tcrm_100_rejected: true,
             bands: None,
             itcrm: Some(bot_core::bcra::ItcrmDetails {
                 value: 85.42,
@@ -1768,7 +1771,7 @@ mod tests {
             diagnostics: vec!["ITCRM data is 60 days old (latest 01/07/24)".to_owned()],
         };
         let load = super::load_dollar_market_with_references(
-            &transport,
+            &transport(),
             &mut cache,
             24,
             Locale::Es,
@@ -1777,6 +1780,30 @@ mod tests {
         );
         let text = load.text.unwrap_or_default();
         assert!(!text.contains("TCRM 100"), "{text}");
+
+        // A transient /monetarias outage with fresh ITCRM still uses cached TCRM 100.
+        cache.values.remove("market:dolar:formatted:v4:es:24");
+        let outage_references = crate::bcra::DollarReferencesLoad {
+            tcrm_100: None,
+            tcrm_100_previous_day: None,
+            tcrm_100_rejected: false,
+            bands: None,
+            itcrm: Some(bot_core::bcra::ItcrmDetails {
+                value: 82.12,
+                date: "30/08/24".to_owned(),
+            }),
+            diagnostics: vec!["BCRA Variables transport Timeout".to_owned()],
+        };
+        let load = super::load_dollar_market_with_references(
+            &transport(),
+            &mut cache,
+            24,
+            Locale::Es,
+            now,
+            Some(&outage_references),
+        );
+        let text = load.text.unwrap_or_default();
+        assert!(text.contains("TCRM 100: $1,410"), "{text}");
     }
 
     #[test]
