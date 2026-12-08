@@ -339,7 +339,7 @@ pub(crate) fn tcrm_history<C: RequestCache>(
     timestamp: i64,
     diagnostics: &mut Vec<String>,
 ) -> Option<f64> {
-    let key = request_cache_history_key(&hour_key(timestamp), "tcrm_100");
+    let key = request_cache_history_key(&hour_key(timestamp), crate::bcra::TCRM_100_KEY);
     let value = cached_value(cache, &key, diagnostics)?;
     let recorded_at = value.get("timestamp")?.as_i64()?;
     // Old BCRA keys used local time. Their payload timestamp identifies them.
@@ -360,7 +360,7 @@ fn tcrm<C: DollarCache>(
 ) -> Option<DollarRate> {
     let current = fresh
         .or_else(|| {
-            cached_value(cache, "tcrm_100", diagnostics)
+            cached_value(cache, crate::bcra::TCRM_100_KEY, diagnostics)
                 .as_ref()
                 .and_then(|value| number(value.get("data")))
         })
@@ -438,7 +438,7 @@ fn formatted_snapshot<C: DollarCache>(
         Locale::Es => "es",
         Locale::En => "en",
     };
-    let key = format!("market:dolar:formatted:v3:{language}:{hours_ago}");
+    let key = format!("market:dolar:formatted:v4:{language}:{hours_ago}");
     let cached = cached_value(cache, &key, diagnostics)?;
     let timestamp = cached.get("timestamp").and_then(Value::as_i64)?;
     if matches!(
@@ -471,7 +471,7 @@ fn store_formatted<C: DollarCache>(
         Locale::Es => "es",
         Locale::En => "en",
     };
-    let key = format!("market:dolar:formatted:v3:{language}:{hours_ago}");
+    let key = format!("market:dolar:formatted:v4:{language}:{hours_ago}");
     let value = json!({"timestamp": now_unix, "value": text}).to_string();
     if let Err(error) = cache.set(
         &key,
@@ -805,7 +805,7 @@ mod tests {
             assert!(text.contains("Banda techo: $1,550"), "{text}");
             assert_eq!(text.contains("TCRM 100: $1,410"), tcrm_100.is_some());
             assert!(!text.contains("sin datos"));
-            assert!(!cache.values.contains_key("market:dolar:formatted:v3:es:24"));
+            assert!(!cache.values.contains_key("market:dolar:formatted:v4:es:24"));
             let recovered = Transport {
                 responses: RefCell::new(VecDeque::from([Ok(HttpResponse {
                     status_code: 200,
@@ -907,7 +907,7 @@ mod tests {
         let now = 1_725_000_000;
         let history_key = bot_core::cache_policy::request_cache_history_key(
             &hour_key(now - 24 * 3_600),
-            "tcrm_100",
+            crate::bcra::TCRM_100_KEY,
         );
         for (historical, expected) in [(1_000.0, Some(10.0)), (0.0, None)] {
             let mut cache = Cache::default();
@@ -938,7 +938,7 @@ mod tests {
         let now = 1_725_000_000;
         let key = bot_core::cache_policy::request_cache_history_key(
             &hour_key(now - 24 * 3_600),
-            "tcrm_100",
+            crate::bcra::TCRM_100_KEY,
         );
         let mut cache = Cache::default();
         cache.values.insert(
@@ -979,7 +979,7 @@ mod tests {
                 cache.values.insert(
                     bot_core::cache_policy::request_cache_history_key(
                         &hour_key(timestamp),
-                        "tcrm_100",
+                        crate::bcra::TCRM_100_KEY,
                     ),
                     serde_json::json!({"timestamp":timestamp,"data":value}).to_string(),
                 );
@@ -1066,11 +1066,11 @@ mod tests {
             .to_string(),
         );
         cache.values.insert(
-            "latest_itcrm_details".to_owned(),
+            "latest_itcrm_details:v2".to_owned(),
             serde_json::json!({"value":100.0,"date":"30/08/24"}).to_string(),
         );
         cache.values.insert(
-            "itcrm_daily_history".to_owned(),
+            "itcrm_daily_history:v2".to_owned(),
             serde_json::json!({"results":[{"detalle":[
                 {"fecha":"2024-08-29","valor":100.0},
                 {"fecha":"2024-08-30","valor":100.0}
@@ -1111,7 +1111,7 @@ mod tests {
         cache
             .values
             .remove(&crate::request_cache::python_request_cache_key(arguments));
-        cache.values.remove("market:dolar:formatted:v3:es:24");
+        cache.values.remove("market:dolar:formatted:v4:es:24");
         let references = crate::bcra::load_dollar_references(&OfflineBcra, &mut cache, now);
         let load = super::load_dollar_market_with_references(
             &transport,
@@ -1318,7 +1318,7 @@ mod tests {
         };
         let mut cache = Cache::default();
         cache.values.insert(
-            "tcrm_100".to_owned(),
+            crate::bcra::TCRM_100_KEY.to_owned(),
             r#"{"timestamp":1725000000,"data":1410}"#.to_owned(),
         );
         cache.values.insert(
@@ -1353,7 +1353,7 @@ mod tests {
             cache
                 .writes
                 .iter()
-                .any(|write| write.0 == "market:dolar:formatted:v3:es:24")
+                .any(|write| write.0 == "market:dolar:formatted:v4:es:24")
         );
     }
 
@@ -1375,7 +1375,7 @@ mod tests {
         };
         let mut cache = Cache::default();
         cache.values.insert(
-            "tcrm_100".to_owned(),
+            crate::bcra::TCRM_100_KEY.to_owned(),
             r#"{"timestamp":1725000000,"data":1410}"#.to_owned(),
         );
         cache.values.insert(
@@ -1438,7 +1438,7 @@ mod tests {
         // 48h without hourly snapshots uses the same daily baselines.
         let mut cache = Cache::default();
         cache.values.insert(
-            "tcrm_100".to_owned(),
+            crate::bcra::TCRM_100_KEY.to_owned(),
             r#"{"timestamp":1725000000,"data":1410}"#.to_owned(),
         );
         cache.values.insert(
@@ -1508,14 +1508,14 @@ mod tests {
                 .as_deref()
                 .is_some_and(|text| text.starts_with("Dólar"))
         );
-        assert!(cache.values.contains_key("market:dolar:formatted:v3:es:6"));
+        assert!(cache.values.contains_key("market:dolar:formatted:v4:es:6"));
         let second = load_dollar_market(&transport, &mut cache, 6, Locale::En, now + 301);
         assert_eq!(*transport.calls.borrow(), 1);
         assert_eq!(
             second.text,
             cache
                 .values
-                .get("market:dolar:formatted:v3:en:6")
+                .get("market:dolar:formatted:v4:en:6")
                 .and_then(|raw| {
                     serde_json::from_str::<serde_json::Value>(raw)
                         .ok()?
@@ -1654,7 +1654,7 @@ mod tests {
         };
         let mut cache = Cache::default();
         cache.values.insert(
-            "market:dolar:formatted:v3:en:6".to_owned(),
+            "market:dolar:formatted:v4:en:6".to_owned(),
             serde_json::json!({"timestamp": now - 100_000, "value": "stale"}).to_string(),
         );
         cache.values.insert(
@@ -1667,7 +1667,7 @@ mod tests {
         );
         cache
             .values
-            .insert("tcrm_100".to_owned(), "not-json".to_owned());
+            .insert(crate::bcra::TCRM_100_KEY.to_owned(), "not-json".to_owned());
         cache.values.insert(
             "bcra_currency_band_limits".to_owned(),
             serde_json::json!({"data":{"lower":"invalid","upper":1500}}).to_string(),

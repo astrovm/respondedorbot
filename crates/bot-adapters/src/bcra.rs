@@ -21,19 +21,23 @@ use crate::request_cache::{
 
 const BCRA_URL: &str = "https://api.bcra.gob.ar/estadisticas/v4.0";
 const RISK_URL: &str = "https://bondterminal.com/api/riesgo-pais";
-const ITCRM_URL: &str = "https://www.bcra.gob.ar/Pdfs/PublicacionesEstadisticas/ITCRMSerie.xlsx";
+const ITCRM_URL: &str =
+    "https://www.bcra.gob.ar/archivos/Pdfs/PublicacionesEstadisticas/itcrm-serie.xlsx";
 const TTL: i64 = 300;
 const ITCRM_CACHE_TTL_SECONDS: i64 = 1_800;
+const ITCRM_LATEST_KEY: &str = "latest_itcrm_details:v2";
+const ITCRM_DAILY_HISTORY_KEY: &str = "itcrm_daily_history:v2";
 /// The whole ITCRM series, for long `/dolar` periods. BCRA adds a day at a
 /// time, so a day-old copy is fresh enough; a week-old one still serves.
-const ITCRM_FULL_HISTORY_KEY: &str = "itcrm_full_history:v1";
+const ITCRM_FULL_HISTORY_KEY: &str = "itcrm_full_history:v2";
+pub(crate) const TCRM_100_KEY: &str = "tcrm_100:v2";
 const ITCRM_FULL_HISTORY_FRESH_SECONDS: i64 = 86_400;
 const ITCRM_FULL_HISTORY_TTL_SECONDS: i64 = 7 * 86_400;
 /// Past days do not change, so a looked-up past value keeps for a day.
 const BASELINE_TTL_SECONDS: i64 = 86_400;
-/// BCRA publishes the ITCRM about a month late, and daily series skip
-/// weekends and holidays. Older values stand in up to these gaps.
-const ITCRM_MAX_GAP_DAYS: i64 = 45;
+/// BCRA updates ITCRM on business days, and daily series skip weekends and
+/// holidays. Older values stand in up to these gaps.
+const ITCRM_MAX_GAP_DAYS: i64 = 14;
 const BASELINE_LOOKBACK_DAYS: i64 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,28 +335,46 @@ fn items(value: &Value) -> Vec<&Map<String, Value>> {
         .collect()
 }
 
+fn is_nominal_rate(item: &Map<String, Value>) -> bool {
+    item.get("unidadExpresion")
+        .and_then(Value::as_str)
+        .is_some_and(|unit| norm(unit).contains("nominal"))
+}
+
 fn latest(items: &[&Map<String, Value>]) -> Vec<BcraVariable> {
-    let mut variables = Vec::<BcraVariable>::new();
-    for variable in items.iter().filter_map(|v| {
+    let mut variables = Vec::<(BcraVariable, bool)>::new();
+    for (variable, nominal) in items.iter().filter_map(|v| {
         let description = v.get("descripcion")?.as_str()?.trim();
         let raw_date = v.get("ultFechaInformada")?.as_str()?.trim();
         let value = number(v.get("ultValorInformado"))?;
-        (!description.is_empty() && !raw_date.is_empty()).then(|| BcraVariable {
-            description: description.to_owned(),
-            value: spanish(value),
-            date: parse_date(raw_date).map_or_else(|| raw_date.to_owned(), display),
+        (!description.is_empty() && !raw_date.is_empty()).then(|| {
+            (
+                BcraVariable {
+                    description: description.to_owned(),
+                    value: spanish(value),
+                    date: parse_date(raw_date).map_or_else(|| raw_date.to_owned(), display),
+                },
+                is_nominal_rate(v),
+            )
         })
     }) {
-        if let Some(existing) = variables
+        let key = norm(&variable.description);
+        if let Some((existing, existing_nominal)) = variables
             .iter_mut()
-            .find(|existing| existing.description == variable.description)
+            .find(|(existing, _)| norm(&existing.description) == key)
         {
-            *existing = variable;
+            if !*existing_nominal || nominal {
+                *existing = variable;
+                *existing_nominal = nominal;
+            }
         } else {
-            variables.push(variable);
+            variables.push((variable, nominal));
         }
     }
     variables
+        .into_iter()
+        .map(|(variable, _)| variable)
+        .collect()
 }
 
 fn variables_value(variables: &[BcraVariable]) -> Value {
@@ -664,33 +686,44 @@ fn itcrm<T: BcraTransport, C: RequestCache>(
     history: &mut Option<BTreeMap<i64, f64>>,
     d: &mut Vec<String>,
 ) -> Option<ItcrmDetails> {
-    if let Some(v) = read(cache, "latest_itcrm_details", d)
+    let today = ba_day(now);
+    let result = if let Some(v) = read(cache, ITCRM_LATEST_KEY, d)
         && let Some(value) = number(v.get("value")).filter(|value| *value > 0.0)
         && let Some(date) = v.get("date").and_then(Value::as_str)
-        && parse_date(date).is_some_and(|date| date <= ba_day(now))
+        && parse_date(date).is_some_and(|date| date <= today)
     {
-        return Some(ItcrmDetails {
+        ItcrmDetails {
             value,
             date: date.to_owned(),
-        });
-    }
-    let values = itcrm_series(transport, cache, now, d)?;
-    let result = values
-        .range(..=ba_day(now))
-        .next_back()
-        .map(|(day, value)| ItcrmDetails {
-            value: *value,
-            date: display(*day),
-        });
-    *history = Some(values);
-    let result = result?;
-    if let Err(error) = cache.set(
-        "latest_itcrm_details",
-        &json!({"value":result.value,"date":result.date}).to_string(),
-        ITCRM_CACHE_TTL_SECONDS,
-    ) {
+        }
+    } else {
+        let values = itcrm_series(transport, cache, now, d)?;
+        let result = values
+            .range(..=today)
+            .next_back()
+            .map(|(day, value)| ItcrmDetails {
+                value: *value,
+                date: display(*day),
+            });
+        *history = Some(values);
+        let result = result?;
+        if let Err(error) = cache.set(
+            ITCRM_LATEST_KEY,
+            &json!({"value":result.value,"date":result.date}).to_string(),
+            ITCRM_CACHE_TTL_SECONDS,
+        ) {
+            d.push(format!(
+                "could not write BCRA cache {ITCRM_LATEST_KEY}: {error}"
+            ));
+        }
+        result
+    };
+    if let Some(age) = parse_date(&result.date).map(|day| today - day)
+        && age > ITCRM_MAX_GAP_DAYS
+    {
         d.push(format!(
-            "could not write BCRA cache latest_itcrm_details: {error}"
+            "ITCRM data is {age} days old (latest {})",
+            result.date
         ));
     }
     Some(result)
@@ -702,7 +735,7 @@ fn itcrm_series<T: BcraTransport, C: RequestCache>(
     now: i64,
     d: &mut Vec<String>,
 ) -> Option<BTreeMap<i64, f64>> {
-    if let Some(cached) = read(cache, "itcrm_daily_history", d) {
+    if let Some(cached) = read(cache, ITCRM_DAILY_HISTORY_KEY, d) {
         let values = series(&cached);
         if !values.is_empty() {
             return Some(values);
@@ -744,12 +777,12 @@ fn download_itcrm<T: BcraTransport, C: RequestCache>(
         .map(|(day, value)| json!({"fecha":iso(*day),"valor":value}))
         .collect::<Vec<_>>();
     if let Err(error) = cache.set(
-        "itcrm_daily_history",
+        ITCRM_DAILY_HISTORY_KEY,
         &json!({"results":[{"detalle":rows}]}).to_string(),
         ITCRM_CACHE_TTL_SECONDS,
     ) {
         d.push(format!(
-            "could not write BCRA cache itcrm_daily_history: {error}"
+            "could not write BCRA cache {ITCRM_DAILY_HISTORY_KEY}: {error}"
         ));
     }
     let pairs = values
@@ -908,8 +941,11 @@ fn tcrm_daily_baseline<T: BcraTransport, C: RequestCache>(
     let indices = indices.or_else(|| itcrm_series(transport, cache, now, d))?;
     // Daily observations carry forward across weekends and holidays.
     let day = ba_day(now.saturating_sub(86_400));
-    let (_, wholesale) = wholesale.range(..=day).next_back()?;
-    let (_, index) = indices.range(..=day).next_back()?;
+    let (wholesale_day, wholesale) = wholesale.range(..=day).next_back()?;
+    let (index_day, index) = indices.range(..=day).next_back()?;
+    if (wholesale_day - index_day).abs() > ITCRM_MAX_GAP_DAYS {
+        return None;
+    }
     tcrm_value(*wholesale, *index)
 }
 
@@ -924,10 +960,16 @@ fn tcrm_value(wholesale: f64, index: f64) -> Option<f64> {
 fn calculate_tcrm(variables: &[BcraVariable], itcrm: Option<&ItcrmDetails>) -> Option<f64> {
     let wholesale = variables
         .iter()
-        .find(|value| norm(&value.description).contains("tipo de cambio mayorista"))
-        .and_then(|value| number(Some(&Value::String(value.value.clone()))))?;
-    let index = itcrm?.value;
-    tcrm_value(wholesale, index)
+        .find(|value| norm(&value.description).contains("tipo de cambio mayorista"))?;
+    let wholesale_value = number(Some(&Value::String(wholesale.value.clone())))?;
+    let itcrm = itcrm?;
+    if let (Some(wholesale_day), Some(itcrm_day)) =
+        (parse_date(&wholesale.date), parse_date(&itcrm.date))
+        && (wholesale_day - itcrm_day).abs() > ITCRM_MAX_GAP_DAYS
+    {
+        return None;
+    }
+    tcrm_value(wholesale_value, itcrm.value)
 }
 
 fn persist_market<C: RequestCache>(
@@ -957,8 +999,8 @@ fn persist_market<C: RequestCache>(
     };
     let payload = json!({"timestamp":now,"data":tcrm}).to_string();
     for key in [
-        "tcrm_100".to_owned(),
-        request_cache_history_key(&hour_key(now), "tcrm_100"),
+        TCRM_100_KEY.to_owned(),
+        request_cache_history_key(&hour_key(now), TCRM_100_KEY),
     ] {
         if let Err(e) = cache.set(&key, &payload, 259200) {
             d.push(format!("could not write {key}: {e}"));
@@ -1145,7 +1187,7 @@ mod tests {
         let mut cache = Cache::default();
         cache
             .values
-            .insert(ITCRM_FULL_HISTORY_KEY.to_owned(), itcrm("2016-11-01", now));
+            .insert(ITCRM_FULL_HISTORY_KEY.to_owned(), itcrm("2016-11-06", now));
         let baselines = load_dollar_baselines(&transport, &mut cache, target, now);
         assert_eq!(baselines.wholesale, Some(15.4817));
         assert_eq!(
@@ -1166,7 +1208,7 @@ mod tests {
             }
         );
 
-        // An ITCRM more than 45 days older gives no TCRM, and no wholesale
+        // An ITCRM more than 14 days older gives no TCRM, and no wholesale
         // rate (like before 2002) gives neither.
         let transport = Recorded {
             requests: RefCell::new(Vec::new()),
@@ -1178,7 +1220,7 @@ mod tests {
         let mut cache = Cache::default();
         cache
             .values
-            .insert(ITCRM_FULL_HISTORY_KEY.to_owned(), itcrm("2016-09-01", now));
+            .insert(ITCRM_FULL_HISTORY_KEY.to_owned(), itcrm("2016-11-05", now));
         let baselines = load_dollar_baselines(&transport, &mut cache, target, now);
         assert_eq!(
             (baselines.wholesale.is_some(), baselines.tcrm_100),
@@ -1319,7 +1361,7 @@ mod tests {
             &mut diagnostics,
         );
         assert!(diagnostics.is_empty());
-        let key = request_cache_history_key("2024-08-30-06", "tcrm_100");
+        let key = request_cache_history_key("2024-08-30-06", TCRM_100_KEY);
         assert!(cache.values.contains_key(&key), "{:?}", cache.values.keys());
     }
 
@@ -1347,7 +1389,7 @@ mod tests {
                 .to_string(),
             );
             cache.values.insert(
-                "itcrm_daily_history".to_owned(),
+                ITCRM_DAILY_HISTORY_KEY.to_owned(),
                 json!({"results":[{"detalle":[
                     {"fecha":date,"valor":index},
                     {"fecha":"2024-09-02","valor":250.0}
@@ -1422,7 +1464,7 @@ mod tests {
                 ..Cache::default()
             };
             cache.values.insert(
-                "itcrm_daily_history".to_owned(),
+                ITCRM_DAILY_HISTORY_KEY.to_owned(),
                 json!({"results":[]}).to_string(),
             );
             let load = load_dollar_references(&transport, &mut cache, 1_788_321_600);
@@ -1430,7 +1472,7 @@ mod tests {
                 load.itcrm.as_ref().map(|details| details.value),
                 Some(1250.75)
             );
-            assert_eq!(cache.values.contains_key("latest_itcrm_details"), !offline);
+            assert_eq!(cache.values.contains_key(ITCRM_LATEST_KEY), !offline);
             assert_eq!(load.tcrm_100, Some(1450.0 * 100.0 / 1250.75));
             assert_eq!(load.diagnostics.is_empty(), !offline);
             latest_itcrm = load.itcrm;
@@ -1452,7 +1494,7 @@ mod tests {
             1_788_321_600,
             &mut diagnostics,
         );
-        assert!(diagnostics.iter().any(|entry| entry.contains("tcrm_100")));
+        assert!(diagnostics.iter().any(|entry| entry.contains(TCRM_100_KEY)));
         Ok(())
     }
 
@@ -1507,7 +1549,7 @@ mod tests {
         };
         let mut cache = Cache::default();
         cache.values.insert(
-            "latest_itcrm_details".to_owned(),
+            ITCRM_LATEST_KEY.to_owned(),
             json!({"value": 1250.75, "date": "02/09/26"}).to_string(),
         );
         let mut diagnostics = Vec::new();
@@ -1544,10 +1586,10 @@ mod tests {
             if let Some(latest) = latest {
                 cache
                     .values
-                    .insert("latest_itcrm_details".to_owned(), latest.to_string());
+                    .insert(ITCRM_LATEST_KEY.to_owned(), latest.to_string());
             }
             cache.values.insert(
-                "itcrm_daily_history".to_owned(),
+                ITCRM_DAILY_HISTORY_KEY.to_owned(),
                 json!({"results":[{"detalle":[
                     {"fecha":"2024-08-30","valor":125.0}, {"fecha":"2024-09-02","valor":250.0}
                 ]}]})
@@ -1669,7 +1711,7 @@ mod tests {
         );
         assert_eq!(
             itcrm_diagnostics.first().map(String::as_str),
-            Some("could not read BCRA cache itcrm_full_history:v1: synthetic cache read failure")
+            Some("could not read BCRA cache itcrm_full_history:v2: synthetic cache read failure")
         );
 
         let mut invalid = Cache::default();
@@ -1700,7 +1742,7 @@ mod tests {
     }
     #[test]
     fn loads_all_json_sources_and_writes_compatible_values() {
-        let variables = json!({"results":[{"categoria":"Principales Variables","idVariable":1,"descripcion":"Tipo de cambio mayorista de referencia","ultFechaInformada":"2025-09-19","ultValorInformado":1180.25},{"categoria":"Principales Variables","idVariable":2,"descripcion":"Reservas internacionales","ultFechaInformada":"2025-09-19","ultValorInformado":25000},{"categoria":"Principales Variables","idVariable":7,"descripcion":"Tasa de interés BADLAR de bancos privados","ultFechaInformada":"2025-09-19","ultValorInformado":23.94},{"categoria":"Principales Variables","idVariable":35,"descripcion":"Tasa de interés BADLAR de bancos privados","ultFechaInformada":"2025-09-19","ultValorInformado":26.73},{"categoria":"Principales Variables","idVariable":29,"descripcion":"Mediana de la variación interanual próximos 12 meses del índice de precios al consumidor del relevamiento de expectativas de mercado","ultFechaInformada":"2025-09-19","ultValorInformado":21.8},{"categoria":"Principales Variables","idVariable":1187,"descripcion":"Régimen de bandas cambiarias Límite inferior","ultFechaInformada":"2025-09-19","ultValorInformado":944.32},{"categoria":"Principales Variables","idVariable":1188,"descripcion":"Régimen de bandas cambiarias Límite superior","ultFechaInformada":"2025-09-19","ultValorInformado":1481.7}]});
+        let variables = json!({"results":[{"categoria":"Principales Variables","idVariable":1,"descripcion":"Tipo de cambio mayorista de referencia","ultFechaInformada":"2025-09-19","ultValorInformado":1180.25},{"categoria":"Principales Variables","idVariable":2,"descripcion":"Reservas internacionales","ultFechaInformada":"2025-09-19","ultValorInformado":25000},{"categoria":"Principales Variables","idVariable":7,"descripcion":"Tasa de interés BADLAR de bancos privados","unidadExpresion":"En porcentaje nominal anual","ultFechaInformada":"2025-09-19","ultValorInformado":23.94},{"categoria":"Principales Variables","idVariable":35,"descripcion":"Tasa de interés BADLAR de bancos privados","unidadExpresion":"En porcentaje efectivo anual","ultFechaInformada":"2025-09-19","ultValorInformado":26.73},{"categoria":"Principales Variables","idVariable":44,"descripcion":"Tasa de interes TAMAR de bancos privados ","unidadExpresion":"En porcentaje nominal anual","ultFechaInformada":"2025-09-19","ultValorInformado":24.75},{"categoria":"Principales Variables","idVariable":45,"descripcion":"Tasa de interés TAMAR de bancos privados","unidadExpresion":"En porcentaje efectivo anual","ultFechaInformada":"2025-09-19","ultValorInformado":27.74},{"categoria":"Principales Variables","idVariable":29,"descripcion":"Mediana de la variación interanual próximos 12 meses del índice de precios al consumidor del relevamiento de expectativas de mercado","ultFechaInformada":"2025-09-19","ultValorInformado":21.8},{"categoria":"Principales Variables","idVariable":1187,"descripcion":"Régimen de bandas cambiarias Límite inferior","ultFechaInformada":"2025-09-19","ultValorInformado":944.32},{"categoria":"Principales Variables","idVariable":1188,"descripcion":"Régimen de bandas cambiarias Límite superior","ultFechaInformada":"2025-09-19","ultValorInformado":1481.7}]});
         let lower = json!({"results":[{"detalle":[{"fecha":"2025-09-18","valor":930},{"fecha":"2025-09-19","valor":944.32}]}]});
         let upper = json!({"results":[{"detalle":[{"fecha":"2025-09-18","valor":1470},{"fecha":"2025-09-19","valor":1481.7}]}]});
         let risk = json!({"weightedSpreadBps":"685.21","deltas":{"oneDay":"-12.3"},"valuationDate":"2025-10-29T15:34:00Z"});
@@ -1720,7 +1762,8 @@ mod tests {
             "Dólar mayorista: $1,180.25",
             "Reservas: USD 25,000 millones",
             "Inflación esperada: 21.8%",
-            "BADLAR: 26.7%",
+            "TAMAR: 24.8%",
+            "BADLAR: 23.9%",
             "Bandas cambiarias: piso $944.32 / techo $1,481.7",
             "Riesgo país: 685 bps",
         ] {
@@ -1776,7 +1819,7 @@ mod tests {
         };
         let mut cache = Cache::default();
         cache.values.insert(
-            "latest_itcrm_details".to_owned(),
+            ITCRM_LATEST_KEY.to_owned(),
             json!({"value":100.0,"date":"19/09/25"}).to_string(),
         );
 
@@ -1792,7 +1835,7 @@ mod tests {
         assert_eq!(load.itcrm.as_ref().map(|itcrm| itcrm.value), Some(100.0));
         assert_eq!(load.tcrm_100, Some(1450.0));
         assert!(cache.values.contains_key("bcra_currency_band_limits"));
-        assert!(cache.values.contains_key("tcrm_100"));
+        assert!(cache.values.contains_key(TCRM_100_KEY));
     }
     #[test]
     fn stale_survives_failures() {
@@ -1973,7 +2016,7 @@ mod tests {
                 None
             );
             assert_eq!(diagnostics.len(), 1);
-            assert!(!cache.values.contains_key("latest_itcrm_details"));
+            assert!(!cache.values.contains_key(ITCRM_LATEST_KEY));
         }
         Ok(())
     }
@@ -2143,6 +2186,113 @@ mod tests {
         assert!(text.contains("Reserves: USD 25,000 million"), "{text}");
         assert!(!text.contains("There is no new BCRA update"), "{text}");
         assert!(!text.contains("ignored"), "{text}");
+    }
+
+    #[test]
+    fn stale_itcrm_reports_a_diagnostic_and_refuses_to_mix_distant_dates_for_tcrm_100() {
+        let now = days_from_civil(2026, 12, 8) * 86_400 + 15 * 3_600;
+        // Boundary: 14 days old is accepted without diagnostics; 15 days old is stale.
+        for (date, expect_diagnostic) in [("24/11/26", false), ("23/11/26", true)] {
+            let mut cache = Cache::default();
+            cache.values.insert(
+                ITCRM_LATEST_KEY.to_owned(),
+                json!({"value": 85.42, "date": date}).to_string(),
+            );
+            let transport = Transport {
+                responses: RefCell::new(VecDeque::new()),
+            };
+            let mut diagnostics = Vec::new();
+            let details = itcrm(&transport, &mut cache, now, &mut None, &mut diagnostics);
+            assert_eq!(
+                details,
+                Some(ItcrmDetails {
+                    value: 85.42,
+                    date: date.to_owned(),
+                })
+            );
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .any(|entry| entry.contains("ITCRM data is")),
+                expect_diagnostic,
+                "date={date} diagnostics={diagnostics:?}"
+            );
+        }
+
+        // calculate_tcrm allows up to 14 days between wholesale and ITCRM dates.
+        let wholesale = [BcraVariable {
+            description: "Tipo de cambio mayorista".to_owned(),
+            value: "1600.0".to_owned(),
+            date: "04/12/26".to_owned(),
+        }];
+        for (date, expected) in [
+            ("20/11/26", Some(2000.0)),
+            ("19/11/26", None),
+            ("18/12/26", Some(2000.0)),
+            ("19/12/26", None),
+        ] {
+            let details = ItcrmDetails {
+                value: 80.0,
+                date: date.to_owned(),
+            };
+            assert_eq!(
+                calculate_tcrm(&wholesale, Some(&details)),
+                expected,
+                "{date}"
+            );
+        }
+
+        // tcrm_daily_baseline also rejects a wholesale/ITCRM gap wider than 14 days.
+        let variable = json!({"idVariable":5,"descripcion":"Tipo de cambio mayorista"});
+        let variables = variable.as_object().into_iter().collect::<Vec<_>>();
+        let request = BcraRequest::Series { id: 5, limit: 32 };
+        let key = python_request_cache_key(&arguments(&request).unwrap_or_default());
+        for (itcrm_date, expected) in [("2026-11-20", Some(2000.0)), ("2026-11-19", None)] {
+            let mut cache = Cache::default();
+            cache.values.insert(
+                key.clone(),
+                json!({"timestamp":now,"data":{"results":[{"detalle":[{"fecha":"2026-12-04","valor":1600.0}]}]}}).to_string(),
+            );
+            cache.values.insert(
+                ITCRM_DAILY_HISTORY_KEY.to_owned(),
+                json!({"results":[{"detalle":[{"fecha":itcrm_date,"valor":80.0}]}]}).to_string(),
+            );
+            let transport = Transport {
+                responses: RefCell::new(VecDeque::new()),
+            };
+            let mut diagnostics = Vec::new();
+            assert_eq!(
+                tcrm_daily_baseline(
+                    &transport,
+                    &mut cache,
+                    &variables,
+                    None,
+                    now,
+                    &mut diagnostics
+                ),
+                expected,
+                "{itcrm_date}"
+            );
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        }
+    }
+
+    #[test]
+    fn latest_prefers_nominal_rates_over_effective_duplicates_in_any_order() {
+        let payload = json!({"results":[
+            {"categoria":"Principales Variables","idVariable":35,"descripcion":"Tasa de interés BADLAR de bancos privados","unidadExpresion":"En porcentaje efectivo anual","ultFechaInformada":"2026-12-03","ultValorInformado":26.27},
+            {"categoria":"Principales Variables","idVariable":7,"descripcion":"Tasa de interés BADLAR de bancos privados","unidadExpresion":"En porcentaje nominal anual","ultFechaInformada":"2026-12-03","ultValorInformado":23.5625},
+            {"categoria":"Principales Variables","idVariable":44,"descripcion":"Tasa de interes TAMAR de bancos privados ","unidadExpresion":"En porcentaje nominal anual","ultFechaInformada":"2026-12-03","ultValorInformado":24.75},
+            {"categoria":"Principales Variables","idVariable":45,"descripcion":"Tasa de interés TAMAR de bancos privados","unidadExpresion":"En porcentaje efectivo anual","ultFechaInformada":"2026-12-03","ultValorInformado":27.74},
+            {"categoria":"Principales Variables","idVariable":99,"descripcion":"Serie repetida","ultFechaInformada":"2026-12-03","ultValorInformado":1.0},
+            {"categoria":"Principales Variables","idVariable":100,"descripcion":"Serie repetida","ultFechaInformada":"2026-12-03","ultValorInformado":2.0}
+        ]});
+        let vars = latest(&items(&payload));
+        assert_eq!(vars.len(), 3);
+        assert_eq!(vars[0].value, "23,56");
+        assert_eq!(vars[1].value, "24,75");
+        assert_eq!(vars[2].value, "2,00");
+        assert!(ITCRM_URL.ends_with("/archivos/Pdfs/PublicacionesEstadisticas/itcrm-serie.xlsx"));
     }
 
     #[test]
