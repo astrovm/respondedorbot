@@ -395,8 +395,8 @@ mod tests {
         let mut cache = MemoryCache::default();
         let details = r#"{"value":100.0,"date":"19/09/25"}"#;
         let history = r#"{"results":[{"detalle":[{"fecha":"2025-09-18","valor":100.0}]}]}"#;
-        cache.set("latest_itcrm_details", details, 1800)?;
-        cache.set("itcrm_daily_history", history, 1800)?;
+        cache.set("latest_itcrm_details:v2", details, 1800)?;
+        cache.set("itcrm_daily_history:v2", history, 1800)?;
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut worker = PriceCacheRefreshWorker::new(vec![
             NamedJob {
@@ -431,14 +431,14 @@ mod tests {
         assert_eq!(cache.take("synthetic-lease")?, Some("first".to_owned()));
         let values = cache.0.lock().map_err(|_| "cache lock")?;
         let current: serde_json::Value =
-            serde_json::from_str(values.get("tcrm_100").ok_or("missing current TCRM")?)?;
+            serde_json::from_str(values.get("tcrm_100:v2").ok_or("missing current TCRM")?)?;
         assert_eq!(
             current,
             serde_json::json!({"timestamp": first + 3600, "data": 1450.0})
         );
         let history = values
             .iter()
-            .filter(|(key, _)| key.ends_with(":tcrm_100"))
+            .filter(|(key, _)| key.ends_with(":tcrm_100:v2"))
             .collect::<Vec<_>>();
         assert_eq!(history.len(), 2);
         for timestamp in [first, first + 3600] {
