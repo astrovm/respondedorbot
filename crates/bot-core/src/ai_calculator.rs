@@ -407,7 +407,8 @@ mod tests {
     use super::*;
 
     /// How long an input written to exhaust the calculator may take. The real
-    /// answer takes microseconds, and a number of billions of bits takes hours.
+    /// answer takes well under a second, and a number of billions of bits
+    /// takes hours.
     const HOSTILE_INPUT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// The answer, or `None` when it did not arrive before the deadline. The
@@ -534,7 +535,7 @@ mod tests {
             "(2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999)",
             &format!("{} + 1", "9".repeat(400_000)),
         ] {
-            // `None` means that no answer came before the deadline.
+            // `None` means that no answer came: the deadline passed.
             let start = expression.chars().take(60).collect::<String>();
             assert_eq!(
                 calculate_before_deadline(expression).as_deref(),

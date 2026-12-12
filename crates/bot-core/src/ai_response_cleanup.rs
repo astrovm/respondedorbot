@@ -41,8 +41,9 @@ static_regex!(
 /// Passes over the text for each kind of emphasis marker. One pass is not
 /// enough when two spans share the character between them (`*a* *b*`), and
 /// each level of a span inside a span of the same kind takes one more pass.
-/// Deeper levels keep their markers: without a limit, a response written to
-/// nest them asks for one pass over the whole text per six characters.
+/// Deeper levels keep their markers (for `**`, the passes for `*` strip four
+/// more levels first): without a limit, a response written to nest them asks
+/// for one pass over the whole text per six characters.
 const MAX_EMPHASIS_PASSES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -366,11 +367,16 @@ mod tests {
         let nested = |open: &str, close: &str, depth: usize| {
             format!("{}x{}", open.repeat(depth), close.repeat(depth))
         };
+        // The passes for `*` also strip what is left of `**`, two passes for
+        // each level, so its markers stay from the thirteenth level on.
         assert_eq!(
-            strip_markdown_formatting(&nested("**a ", " a**", 8)),
-            nested("a ", " a", 8)
+            strip_markdown_formatting(&nested("**a ", " a**", 12)),
+            nested("a ", " a", 12)
         );
-        // `**` is left out below: the passes for `*` also strip what is left of it.
+        assert_eq!(
+            strip_markdown_formatting(&nested("**a ", " a**", 13)),
+            format!("{}**a x{} a**", "a ".repeat(12), " a".repeat(12))
+        );
         for (open, close) in [("*a ", " a*"), ("_a ", " a_"), ("__a ", " a__")] {
             assert_eq!(
                 strip_markdown_formatting(&nested(open, close, 8)),
