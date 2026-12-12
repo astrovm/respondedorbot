@@ -18,21 +18,24 @@ static_regex!(MARKDOWN_HEADER, r"(?m)^\s{0,3}#{2,6}\s+");
 static_regex!(MARKDOWN_HRULE, r"(?m)^\s{0,3}(?:-{3,}|\*{3,})\s*$");
 static_regex!(MARKDOWN_BLOCKQUOTE, r"(?m)^\s{0,3}>\s?");
 static_regex!(MARKDOWN_BULLET, r"(?m)^\s{0,3}[-*]\s+");
+// In the emphasis patterns the rest of the span is optional and lazy (`??`), so a
+// span of one character ends at its own closing marker. A greedy `?` takes the
+// longer match first and runs on to the closing marker of a later span.
 static_regex!(
     MARKDOWN_BOLD_STAR,
-    r"(^|[^\w])\*\*(\S(?:.*?\S)?)\*\*([^\w]|$)"
+    r"(^|[^\w])\*\*(\S(?:.*?\S)??)\*\*([^\w]|$)"
 );
 static_regex!(
     MARKDOWN_BOLD_UNDERSCORE,
-    r"(^|[^\w])__(\S(?:.*?\S)?)__([^\w]|$)"
+    r"(^|[^\w])__(\S(?:.*?\S)??)__([^\w]|$)"
 );
 static_regex!(
     MARKDOWN_ITALIC_STAR,
-    r"(^|[^\w:/])\*([^\s*_](?:.*?[^\s*_])?)\*([^\w]|$)"
+    r"(^|[^\w:/])\*([^\s*_](?:.*?[^\s*_])??)\*([^\w]|$)"
 );
 static_regex!(
     MARKDOWN_ITALIC_UNDERSCORE,
-    r"(^|[^\w:/])_([^\s*_](?:.*?[^\s*_])?)_([^\w]|$)"
+    r"(^|[^\w:/])_([^\s*_](?:.*?[^\s*_])??)_([^\w]|$)"
 );
 
 /// Passes over the text for each kind of emphasis marker. One pass is not
@@ -338,6 +341,23 @@ mod tests {
             "a b c, d e f"
         );
         assert_eq!(strip_markdown_formatting("***both***"), "both");
+    }
+
+    #[test]
+    fn a_span_of_one_character_ends_at_its_own_marker() {
+        assert_eq!(
+            strip_markdown_formatting("**A** o **B**, __C__ o __D__"),
+            "A o B, C o D"
+        );
+        assert_eq!(
+            strip_markdown_formatting("*x* + *y* = 5, _i_ y _j_"),
+            "x + y = 5, i y j"
+        );
+        // Longer spans on one line were already kept apart.
+        assert_eq!(
+            strip_markdown_formatting("**uno** y **dos**, *tres* y *cuatro*"),
+            "uno y dos, tres y cuatro"
+        );
     }
 
     #[test]
