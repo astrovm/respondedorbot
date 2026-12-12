@@ -14,9 +14,6 @@ exclude_re = [
     "replace < with <= in risk_decimals$",
     # Moving the parser back makes it read the same operand again, forever.
     "replace \\+= with -= in Parser<'a>::parse_(additive|multiplicative|primary)$",
-    # Without the exponent cap, the tests' large powers run until the timeout: the slow work the
-    # cap exists to refuse. The tests check the cap's error text where the result is too big.
-    "replace \\|\\| with && in power$",
     # crates/bot-core/src/base_conversion.rs: `value *= target` grows the number forever.
     "replace /= with \\*= in convert_base$",
     # crates/bot-core/src/command_normalization.rs: `start *= length` stays at 0 forever, and

@@ -35,6 +35,13 @@ static_regex!(
     r"(^|[^\w:/])_([^\s*_](?:.*?[^\s*_])?)_([^\w]|$)"
 );
 
+/// Passes over the text for each kind of emphasis marker. One pass is not
+/// enough when two spans share the character between them (`*a* *b*`), and
+/// each level of a span inside a span of the same kind takes one more pass.
+/// Deeper levels keep their markers: without a limit, a response written to
+/// nest them asks for one pass over the whole text per six characters.
+const MAX_EMPHASIS_PASSES: usize = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanupStages {
     pub raw: String,
@@ -223,15 +230,17 @@ fn regex_replace_all(pattern: &Option<Regex>, text: &str, replacement: &str) -> 
         .into_owned()
 }
 
+/// Strips one kind of emphasis marker, in at most `MAX_EMPHASIS_PASSES` passes.
 fn replace_until_stable(pattern: &Option<Regex>, text: &str, replacement: &str) -> String {
     let mut current = text.to_owned();
-    loop {
+    for _ in 0..MAX_EMPHASIS_PASSES {
         let next = regex_replace_all(pattern, &current, replacement);
         if next == current {
-            return current;
+            break;
         }
         current = next;
     }
+    current
 }
 
 fn starts_with_case_insensitive(value: &str, prefix: &str) -> bool {
@@ -315,6 +324,46 @@ mod tests {
                 "let x = 1;"
             )
         );
+    }
+
+    #[test]
+    fn emphasis_spans_that_share_a_separator_are_all_stripped() {
+        // The first pass takes the space after a span, so the next span waits for a second pass.
+        assert_eq!(
+            strip_markdown_formatting("*a* *b* *c* *d*, _e_ _f_ _g_"),
+            "a b c d, e f g"
+        );
+        assert_eq!(
+            strip_markdown_formatting("**a** **b** **c**, __d__ __e__ __f__"),
+            "a b c, d e f"
+        );
+        assert_eq!(strip_markdown_formatting("***both***"), "both");
+    }
+
+    #[test]
+    fn nested_emphasis_is_stripped_down_to_the_pass_limit() {
+        // Each pass strips one level: `depth` opening markers, then as many closing ones.
+        let nested = |open: &str, close: &str, depth: usize| {
+            format!("{}x{}", open.repeat(depth), close.repeat(depth))
+        };
+        assert_eq!(
+            strip_markdown_formatting(&nested("**a ", " a**", 8)),
+            nested("a ", " a", 8)
+        );
+        // `**` is left out below: the passes for `*` also strip what is left of it.
+        for (open, close) in [("*a ", " a*"), ("_a ", " a_"), ("__a ", " a__")] {
+            assert_eq!(
+                strip_markdown_formatting(&nested(open, close, 8)),
+                nested("a ", " a", 8),
+                "{open}"
+            );
+            // The ninth level keeps its markers: the innermost opening one and the last closing one.
+            assert_eq!(
+                strip_markdown_formatting(&nested(open, close, 9)),
+                format!("{}{open}x{}{close}", "a ".repeat(8), " a".repeat(8)),
+                "{open}"
+            );
+        }
     }
 
     #[test]

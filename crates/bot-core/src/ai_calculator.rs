@@ -406,6 +406,19 @@ mod tests {
 
     use super::*;
 
+    /// How long an input written to exhaust the calculator may take. The real
+    /// answer takes microseconds, and a number of billions of bits takes hours.
+    const HOSTILE_INPUT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// The answer, or `None` when it did not arrive before the deadline. The
+    /// calculation runs on its own thread, which ends with the test program.
+    fn calculate_before_deadline(expression: &str) -> Option<String> {
+        let (answer, received) = std::sync::mpsc::channel();
+        let expression = expression.to_owned();
+        std::thread::spawn(move || answer.send(calculate_expression(&expression, Locale::En)));
+        received.recv_timeout(HOSTILE_INPUT_DEADLINE).ok()
+    }
+
     #[test]
     fn evaluates_precedence_parentheses_powers_and_exact_large_integers() {
         assert_eq!(calculate_expression("2 + 3 * 4", Locale::En), "14");
@@ -512,15 +525,21 @@ mod tests {
     fn huge_integer_results_are_rejected_before_they_are_built() {
         // Found by fuzzing: only the exponent was capped, so a power of a power
         // asked for billions of digits and exhausted memory.
+        // The first one would have 31.7 billion bits. Its answer must come from
+        // the size check and not from the number: a test that waited for the
+        // number would never end, so it fails after a deadline instead.
         for expression in [
             "(9 ** 99999) ** 99999",
             "17689273422521900000100000000000000000000000010**90367",
             "(2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999) * (2 ** 99999)",
             &format!("{} + 1", "9".repeat(400_000)),
         ] {
+            // `None` means that no answer came before the deadline.
+            let start = expression.chars().take(60).collect::<String>();
             assert_eq!(
-                calculate_expression(expression, Locale::En),
-                "expression is too long"
+                calculate_before_deadline(expression).as_deref(),
+                Some("expression is too long"),
+                "{start}"
             );
         }
         // The largest results still fit.
