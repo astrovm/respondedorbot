@@ -1289,6 +1289,48 @@ mod tests {
     }
 
     #[test]
+    fn memory_compaction_is_listed_after_tools_and_transcripts() {
+        // The compaction entry comes first in the group, so only its rank can move it last.
+        let page = ChargeHistoryPage {
+            groups: vec![ChargeHistoryGroup {
+                cursor_id: 8,
+                created_at: "2026-08-26T17:00:00+00:00".to_owned(),
+                entries: vec![
+                    ChargeHistoryEntry {
+                        id: 8,
+                        event_type: "memory_compaction_settlement".to_owned(),
+                        metadata: json!({"actual_credit_units": 2}),
+                    },
+                    ChargeHistoryEntry {
+                        id: 7,
+                        event_type: "ai_settlement_result".to_owned(),
+                        metadata: json!({
+                            "charged_credit_units_total": 9,
+                            "model_breakdown": [{"kind": "chat", "usd_micros": 10}],
+                            "tool_breakdown": [
+                                {"tool": "calculator", "count": 1, "usd_micros": 10},
+                                {"tool": "youtube_transcript", "count": 1, "usd_micros": 10}
+                            ]
+                        }),
+                    },
+                ],
+            }],
+            has_newer: false,
+            has_older: false,
+            newer_cursor: None,
+            older_cursor: None,
+        };
+        assert_eq!(
+            render_charge_history_page(&page, 55, 10, 0, Locale::En).0,
+            "AI spending\n\n26/08 17:00 | 0.11 cr\n  response 0.03 cr\n  tool 0.03 cr\n  transcript 0.03 cr\n  memory 0.02 cr"
+        );
+        assert_eq!(
+            render_charge_history_page(&page, 55, 10, 0, Locale::Es).0,
+            "Gastos de IA\n\n26/08 17:00 | 0.11 cr\n  respuesta 0.03 cr\n  herramienta 0.03 cr\n  transcripción 0.03 cr\n  memoria 0.02 cr"
+        );
+    }
+
+    #[test]
     fn invalid_or_missing_timestamps_render_without_a_date() {
         for (created_at, expected) in [
             ("short", None),

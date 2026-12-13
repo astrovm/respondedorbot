@@ -4309,6 +4309,50 @@ mod tests {
     }
 
     #[test]
+    fn a_namesake_of_a_canonical_coin_is_dropped_from_the_listings() {
+        let impostor = || {
+            let mut impostor = coin("BTC", 1.0);
+            impostor.id = "999".to_owned();
+            impostor
+        };
+        // A list of coins takes every listed row with a requested symbol, so
+        // only the canonical id tells Bitcoin from a token that copies its ticker.
+        let mut crypto = Scripted::ok(
+            vec![vec![
+                impostor(),
+                coin("BTC", 50_000.0),
+                coin("ETH", 2_500.0),
+            ]],
+            Vec::new(),
+        );
+        let result = run(
+            "btc, eth",
+            MarketPriceCommand::CryptoOnly,
+            Locale::En,
+            &mut crypto,
+            &mut Stocks::default(),
+        );
+        assert_eq!(
+            result.text,
+            "BTC: 50000 USD (+2.5% 24h)\nETH: 2500 USD (+2.5% 24h)"
+        );
+        assert_eq!(crypto.calls, vec!["listings USD"]);
+
+        // With only the namesake listed, the canonical coin is fetched by id
+        // and replaces it.
+        let mut crypto = Scripted::ok(vec![vec![impostor()]], vec![vec![coin("BTC", 50_000.0)]]);
+        let result = run(
+            "btc",
+            MarketPriceCommand::CryptoOnly,
+            Locale::En,
+            &mut crypto,
+            &mut Stocks::default(),
+        );
+        assert_eq!(result.text, "BTC: 50000 USD (+2.5% 24h)");
+        assert_eq!(crypto.calls, vec!["listings USD", "quotes 1 USD false"]);
+    }
+
+    #[test]
     fn canonical_requests_are_missing_until_their_own_id_has_a_usable_quote() {
         assert_eq!(
             missing_usable_tokens(&[coin("ETH", 1.0)], &["BTC".to_owned()], "USD"),

@@ -18,22 +18,33 @@ static_regex!(MARKDOWN_HEADER, r"(?m)^\s{0,3}#{2,6}\s+");
 static_regex!(MARKDOWN_HRULE, r"(?m)^\s{0,3}(?:-{3,}|\*{3,})\s*$");
 static_regex!(MARKDOWN_BLOCKQUOTE, r"(?m)^\s{0,3}>\s?");
 static_regex!(MARKDOWN_BULLET, r"(?m)^\s{0,3}[-*]\s+");
+// In the emphasis patterns the rest of the span is optional and lazy (`??`), so a
+// span of one character ends at its own closing marker. A greedy `?` takes the
+// longer match first and runs on to the closing marker of a later span.
 static_regex!(
     MARKDOWN_BOLD_STAR,
-    r"(^|[^\w])\*\*(\S(?:.*?\S)?)\*\*([^\w]|$)"
+    r"(^|[^\w])\*\*(\S(?:.*?\S)??)\*\*([^\w]|$)"
 );
 static_regex!(
     MARKDOWN_BOLD_UNDERSCORE,
-    r"(^|[^\w])__(\S(?:.*?\S)?)__([^\w]|$)"
+    r"(^|[^\w])__(\S(?:.*?\S)??)__([^\w]|$)"
 );
 static_regex!(
     MARKDOWN_ITALIC_STAR,
-    r"(^|[^\w:/])\*([^\s*_](?:.*?[^\s*_])?)\*([^\w]|$)"
+    r"(^|[^\w:/])\*([^\s*_](?:.*?[^\s*_])??)\*([^\w]|$)"
 );
 static_regex!(
     MARKDOWN_ITALIC_UNDERSCORE,
-    r"(^|[^\w:/])_([^\s*_](?:.*?[^\s*_])?)_([^\w]|$)"
+    r"(^|[^\w:/])_([^\s*_](?:.*?[^\s*_])??)_([^\w]|$)"
 );
+
+/// Passes over the text for each kind of emphasis marker. One pass is not
+/// enough when two spans share the character between them (`*a* *b*`), and
+/// each level of a span inside a span of the same kind takes one more pass.
+/// Deeper levels keep their markers (for `**`, the passes for `*` strip four
+/// more levels first): without a limit, a response written to nest them asks
+/// for one pass over the whole text per six characters.
+const MAX_EMPHASIS_PASSES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanupStages {
@@ -223,15 +234,17 @@ fn regex_replace_all(pattern: &Option<Regex>, text: &str, replacement: &str) -> 
         .into_owned()
 }
 
+/// Strips one kind of emphasis marker, in at most `MAX_EMPHASIS_PASSES` passes.
 fn replace_until_stable(pattern: &Option<Regex>, text: &str, replacement: &str) -> String {
     let mut current = text.to_owned();
-    loop {
+    for _ in 0..MAX_EMPHASIS_PASSES {
         let next = regex_replace_all(pattern, &current, replacement);
         if next == current {
-            return current;
+            break;
         }
         current = next;
     }
+    current
 }
 
 fn starts_with_case_insensitive(value: &str, prefix: &str) -> bool {
@@ -315,6 +328,68 @@ mod tests {
                 "let x = 1;"
             )
         );
+    }
+
+    #[test]
+    fn emphasis_spans_that_share_a_separator_are_all_stripped() {
+        // The first pass takes the space after a span, so the next span waits for a second pass.
+        assert_eq!(
+            strip_markdown_formatting("*a* *b* *c* *d*, _e_ _f_ _g_"),
+            "a b c d, e f g"
+        );
+        assert_eq!(
+            strip_markdown_formatting("**a** **b** **c**, __d__ __e__ __f__"),
+            "a b c, d e f"
+        );
+        assert_eq!(strip_markdown_formatting("***both***"), "both");
+    }
+
+    #[test]
+    fn a_span_of_one_character_ends_at_its_own_marker() {
+        assert_eq!(
+            strip_markdown_formatting("**A** o **B**, __C__ o __D__"),
+            "A o B, C o D"
+        );
+        assert_eq!(
+            strip_markdown_formatting("*x* + *y* = 5, _i_ y _j_"),
+            "x + y = 5, i y j"
+        );
+        // Longer spans on one line were already kept apart.
+        assert_eq!(
+            strip_markdown_formatting("**uno** y **dos**, *tres* y *cuatro*"),
+            "uno y dos, tres y cuatro"
+        );
+    }
+
+    #[test]
+    fn nested_emphasis_is_stripped_down_to_the_pass_limit() {
+        // Each pass strips one level: `depth` opening markers, then as many closing ones.
+        let nested = |open: &str, close: &str, depth: usize| {
+            format!("{}x{}", open.repeat(depth), close.repeat(depth))
+        };
+        // The passes for `*` also strip what is left of `**`, two passes for
+        // each level, so its markers stay from the thirteenth level on.
+        assert_eq!(
+            strip_markdown_formatting(&nested("**a ", " a**", 12)),
+            nested("a ", " a", 12)
+        );
+        assert_eq!(
+            strip_markdown_formatting(&nested("**a ", " a**", 13)),
+            format!("{}**a x{} a**", "a ".repeat(12), " a".repeat(12))
+        );
+        for (open, close) in [("*a ", " a*"), ("_a ", " a_"), ("__a ", " a__")] {
+            assert_eq!(
+                strip_markdown_formatting(&nested(open, close, 8)),
+                nested("a ", " a", 8),
+                "{open}"
+            );
+            // The ninth level keeps its markers: the innermost opening one and the last closing one.
+            assert_eq!(
+                strip_markdown_formatting(&nested(open, close, 9)),
+                format!("{}{open}x{}{close}", "a ".repeat(8), " a".repeat(8)),
+                "{open}"
+            );
+        }
     }
 
     #[test]
