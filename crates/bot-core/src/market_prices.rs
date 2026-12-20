@@ -4540,6 +4540,26 @@ mod tests {
     }
 
     #[test]
+    fn a_list_of_missing_tokens_never_triggers_a_single_slug_lookup() {
+        for query in ["firstcoin,secondcoin", "firstcoin secondcoin"] {
+            let mut crypto = Scripted::ok(vec![Vec::new()], Vec::new());
+            let result = run(
+                query,
+                MarketPriceCommand::CryptoOnly,
+                Locale::En,
+                &mut crypto,
+                &mut Stocks::default(),
+            );
+            assert!(result.no_assets_found, "{query}");
+            assert_eq!(
+                crypto.calls,
+                ["listings USD", "quotes FIRSTCOIN,SECONDCOIN USD false"],
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
     fn short_or_canonical_missing_tickers_are_not_looked_up_as_slugs() {
         for query in ["zzz", "bitcoin"] {
             let mut crypto = Scripted::ok(vec![vec![coin("ETH", 1.0)]], Vec::new());
