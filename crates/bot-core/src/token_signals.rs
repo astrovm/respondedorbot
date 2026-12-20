@@ -1409,7 +1409,13 @@ mod tests {
             detect_signal_query("F3A1baCgv4TF79TSjdMTvpMDtNv8DJvHZwNc9DG8pump"),
             Some(SignalQuery::Address(TokenAddress { chain_id, .. })) if chain_id == "solana"
         ));
+        // Exactly eight distinct letters are enough for a 32-byte address.
+        assert!(matches!(
+            detect_signal_query("ABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCD"),
+            Some(SignalQuery::Address(TokenAddress { chain_id, .. })) if chain_id == "solana"
+        ));
         for laugh in [
+            "ABCDEFGABCDEFGABCDEFGABCDEFGABCDEFGABCDEFGAB",
             "JAKAJAJJAJAJAJAJAJAJJAJAJAJAJAJAJJAJA",
             "jajajajajajajajajajajajajajajajajajajaja",
             "JAJAJAJAJAJAJAJAJAJAJAJAJAJAJAJAJAJAJAJAJAJA",
@@ -2175,6 +2181,7 @@ mod tests {
             (2_500_000_000.0, "Supply <b>2.5B</b>"),
             (1_500.0, "Supply <b>1.5K</b>"),
             (999.6, "Supply <b>1,000</b>"),
+            (999.0, "Supply <b>999</b>"),
             (42.0, "Supply <b>42</b>"),
         ] {
             let mut signal = signal();
@@ -2381,12 +2388,16 @@ mod tests {
         // Without a market cap, the ATH is the highest candle price itself.
         signal.pair.fdv = json!(null);
         let caption = format_signal_caption(&signal, 1_720_000_000);
+        assert!(!caption.contains("MC <b>"), "{caption}");
         assert!(caption.contains("ATH <b>$2.5 ("), "{caption}");
     }
 
     #[test]
     fn candle_limits_accept_values_exactly_on_the_bounds() {
         let usable = super::is_usable_chart_candle;
+        // The high/low cap also applies without a live price.
+        assert!(usable(&[1.0, 1.0, 1_000_000.0, 1.0, 1.0], None));
+        assert!(!usable(&[1.0, 1.0, 1_000_001.0, 1.0, 1.0], None));
         // A candle exactly a million times the live price, either way, still counts.
         assert!(usable(&[1.0, 1e6, 1e6, 1e6, 1e6], Some(1.0)));
         assert!(usable(&[1.0, 1.0, 1.0, 1.0, 1.0], Some(1e6)));

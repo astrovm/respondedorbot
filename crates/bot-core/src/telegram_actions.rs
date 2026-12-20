@@ -233,6 +233,14 @@ mod tests {
         let text = format!("{prefix}\n{}", "b".repeat(1000));
         assert_eq!(truncate_text(&text), format!("{prefix}..."));
 
+        // A newline exactly four fifths of the way through is kept.
+        let boundary = "á".repeat(3276);
+        let text = format!("{boundary}\n{}", "b".repeat(1000));
+        assert_eq!(
+            truncate_text(&text),
+            format!("{boundary}\n{}...", "b".repeat(816))
+        );
+
         let middle = format!(
             "{}\n{}",
             "a".repeat(100),

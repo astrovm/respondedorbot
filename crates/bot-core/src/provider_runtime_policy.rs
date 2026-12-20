@@ -101,11 +101,9 @@ fn positive_float(value: Option<&Value>) -> bool {
 fn positive_integer(value: &Value) -> bool {
     match value {
         Value::Bool(value) => *value,
-        Value::Number(value) => {
-            value.as_i64().is_some_and(|value| value > 0)
-                || value.as_u64().is_some_and(|value| value > 0)
-                || value.as_f64().is_some_and(|value| value.trunc() > 0.0)
-        }
+        // Truncation yields a positive count exactly at one and above.
+        // Even integers too large for i64 keep their sign when converted.
+        Value::Number(value) => value.as_f64().is_some_and(|value| value >= 1.0),
         Value::String(value) => value.parse::<i64>().is_ok_and(|value| value > 0),
         _ => false,
     }
@@ -277,6 +275,9 @@ mod tests {
         for (requests, expected) in [
             (json!(true), true),
             (json!(false), false),
+            (json!(-1), false),
+            (json!(0.999), false),
+            (json!(1), true),
             (json!(2), true),
             (json!(0), false),
             (json!(1.5), true),
