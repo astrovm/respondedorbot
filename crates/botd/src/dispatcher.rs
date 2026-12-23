@@ -1,8 +1,5 @@
 //! Update dispatch for commands, callbacks, payments, media, and AI messages.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
-
 use bot_adapters::telegram_polling::{IncomingEvent, IncomingMessage, IncomingUpdate};
 use bot_core::admin_commands::{
     CreditLogEntry, CreditLogPlan, PrintCreditsContext, PrintCreditsPlan, plan_creditlog_command,
@@ -76,7 +73,7 @@ use bot_core::mention_targets::{
 use bot_core::polymarket::{ElectionEvent, classify_election_command, render_elections};
 use bot_core::random_selection::{RandomSelection, parse_random_selection};
 use bot_core::routing::{
-    ResponseRoutingEvaluation, ResponseRoutingInput, evaluate_response_routing,
+    ResponseRoutingEvaluation, ResponseRoutingInput, evaluate_response_routing, random_sample,
 };
 use bot_core::rulo::{RuloInput, evaluate_rulo, render_rulo};
 use bot_core::scheduled_tasks::{ScheduledTask, TaskId};
@@ -249,11 +246,6 @@ pub trait RandomSource {
     fn choice_index(&mut self, upper_exclusive: usize) -> Result<usize, Self::Error>;
 
     fn inclusive_integer(&mut self, start: &BigInt, end: &BigInt) -> Result<BigInt, Self::Error>;
-
-    fn unit_interval(&mut self) -> Result<f64, Self::Error> {
-        self.choice_index(10_000)
-            .map(|sample| sample.min(9_999) as f64 / 10_000.0)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1459,18 +1451,7 @@ pub struct NativeDispatcher<Config, Actions, State, Values, Random, Authorizatio
     /// Why parts of the current update failed or degraded.
     state_diagnostics: Vec<String>,
     diagnostic_log: Option<DiagnosticLog>,
-    recent_reply_draws: RecentReplyDraws,
 }
-
-/// How many random reply draws are kept for retries.
-const RECENT_REPLY_DRAWS: usize = 512;
-
-/// The random reply draws of recent messages, by chat and message id. A
-/// failed update is retried within seconds, and the retry must make the same
-/// choice, or a paid reply that Telegram failed to take is never resent. Any
-/// worker can get the retry, so they all share one of these.
-#[derive(Debug, Clone, Default)]
-pub struct RecentReplyDraws(Arc<Mutex<VecDeque<((i64, i64), f64)>>>);
 
 impl<Config, Actions, State, Values, Random, Authorization>
     NativeDispatcher<Config, Actions, State, Values, Random, Authorization>
@@ -1535,18 +1516,11 @@ where
             last_outcome: None,
             state_diagnostics: Vec::new(),
             diagnostic_log: None,
-            recent_reply_draws: RecentReplyDraws::default(),
         }
     }
 
     /// Where [`UpdateHandler::handle`] writes each update's diagnostics.
     /// Without one they are only kept until the next update.
-    #[must_use]
-    pub fn with_recent_reply_draws(mut self, draws: RecentReplyDraws) -> Self {
-        self.recent_reply_draws = draws;
-        self
-    }
-
     #[must_use]
     pub fn with_diagnostic_log(mut self, log: Option<DiagnosticLog>) -> Self {
         self.diagnostic_log = log;
@@ -1842,30 +1816,6 @@ where
             (known, read) => known.or(read),
         };
         context
-    }
-
-    /// Draws whether to reply on its own to a message once, so a retry of
-    /// the same message makes the same choice.
-    pub(crate) fn reply_draw(
-        &mut self,
-        chat_id: i64,
-        message_id: i64,
-    ) -> Result<f64, Random::Error> {
-        let key = (chat_id, message_id);
-        let mut draws = self
-            .recent_reply_draws
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, draw)) = draws.iter().find(|(seen, _)| *seen == key) {
-            return Ok(*draw);
-        }
-        let draw = self.random.unit_interval()?;
-        if draws.len() == RECENT_REPLY_DRAWS {
-            draws.pop_front();
-        }
-        draws.push_back((key, draw));
-        Ok(draw)
     }
 
     fn replied_bot_metadata(
@@ -6010,10 +5960,7 @@ where
             // them.
             match evaluate_response_routing(&routing) {
                 ResponseRoutingEvaluation::NeedsRandomSample => {
-                    routing.random_sample = Some(
-                        self.reply_draw(chat_id.0, message_id.0)
-                            .map_err(DispatchError::Random)?,
-                    );
+                    routing.random_sample = Some(random_sample(chat_id.0, message_id.0));
                 }
                 resolved => break resolved,
             }
@@ -7676,6 +7623,7 @@ mod tests {
     use bot_core::lightning_topup::{LightningInvoice, lightning_invoice_failed};
     use bot_core::links::LinkReplacement;
     use bot_core::polymarket::parse_election_events;
+    use bot_core::routing::random_sample;
     use bot_core::rulo::{ExchangeQuote, RuloInput};
     use bot_core::scheduled_tasks::{ScheduledTask, TaskId, TaskSchedule, TaskStateError};
     use bot_core::stocks::StockQuote;
@@ -22262,6 +22210,16 @@ mod tests {
         wrap_message(group_link_message(text))
     }
 
+    /// The same message with an id whose random sample gets a reply or not.
+    fn sampled_group_message(text: &str, answered: bool) -> IncomingMessage {
+        let mut message = group_link_message(text);
+        let chat_id = message.chat_id.map_or(0, |chat_id| chat_id.0);
+        message.message_id = (1..)
+            .find(|id| (random_sample(chat_id, *id) < 0.1) == answered)
+            .map(MessageId);
+        message
+    }
+
     fn group_link_message(text: &str) -> IncomingMessage {
         let mut message = incoming_message(text, None);
         message.chat_type = Some("group".to_owned());
@@ -22711,14 +22669,7 @@ mod tests {
     }
 
     #[test]
-    fn public_handler_and_default_random_boundary_are_usable() {
-        let mut samples = Samples {
-            choice_index: usize::MAX,
-            integer: BigInt::from(0_u8),
-            failing: false,
-        };
-        assert_eq!(samples.unit_interval(), Ok(0.9999));
-
+    fn public_handler_boundary_is_usable() {
         let mut native_dispatcher = dispatcher();
         let mut unsupported = update("synthetic message", None);
         unsupported.event = IncomingEvent::Unsupported;
@@ -23256,9 +23207,9 @@ mod tests {
         .with_trigger_words(vec!["gordo".to_owned()])
         .with_link_replacement_source(Box::new(links))
         .with_ai_conversation_source(Box::new(source));
-        dispatcher.random.choice_index = 0;
+        let message = sampled_group_message("che gordo mirá https://example.com/nota", true);
         assert_eq!(
-            dispatcher.dispatch(group_link_update("che gordo mirá https://example.com/nota")),
+            dispatcher.dispatch(wrap_message(message)),
             Ok(DispatchOutcome::Handled)
         );
         assert_eq!(requests.borrow().len(), 1);
@@ -24469,52 +24420,37 @@ mod tests {
         callback_update_with_context(data, chat_id, chat_type, 7, Some(88), Some("en"), None)
     }
 
+    /// Any worker can get the retry of a failed update, even one of the next
+    /// process. If it chose again, it would usually ignore the message, and
+    /// a paid reply that Telegram failed to take would never be resent.
     #[test]
-    fn trigger_words_sample_random_replies_and_propagate_random_failures() {
-        let random_replies = ChatConfig {
-            ai_random_replies: true,
-            ..ChatConfig::default()
-        };
-        let (source, (prepared, ignored, _deliveries)) =
-            ai_source(Ok(AiPreparation::reply("respuesta", None)));
-        let mut dispatcher = configured(random_replies.clone(), Actions::default())
-            .with_trigger_words(vec!["gordo".to_owned()])
-            .with_ai_conversation_source(Box::new(source));
-        dispatcher.random.choice_index = 0;
-        assert_eq!(
-            dispatcher.dispatch(group_link_update("che gordo, qué hacés")),
-            Ok(DispatchOutcome::Handled)
-        );
-        assert_eq!(prepared.borrow().len(), 1);
-        assert!(prepared.borrow()[0].spontaneous);
-        assert!(ignored.borrow().is_empty());
-        // A retry of the same message makes the same choice, so a reply that
-        // Telegram failed to take is resent instead of dropped.
-        dispatcher.random.choice_index = 9_000;
-        assert_eq!(
-            dispatcher.dispatch(group_link_update("che gordo, qué hacés")),
-            Ok(DispatchOutcome::Handled)
-        );
-        assert_eq!(prepared.borrow().len(), 2);
-        // Only the latest 512 draws are kept: 513 more push out the group
-        // message and the first of them.
-        for message_id in 0..=512 {
-            assert_eq!(dispatcher.reply_draw(-1, message_id), Ok(0.9));
+    fn every_worker_makes_the_same_random_reply_choice_for_a_message() {
+        for answered in [true, false] {
+            let message = sampled_group_message("che gordo, qué hacés", answered);
+            for choice_index in [0, 9_000] {
+                let (source, (prepared, ignored, _deliveries)) =
+                    ai_source(Ok(AiPreparation::reply("respuesta", None)));
+                let random_replies = ChatConfig {
+                    ai_random_replies: true,
+                    ..ChatConfig::default()
+                };
+                let mut worker = configured(random_replies, Actions::default())
+                    .with_trigger_words(vec!["gordo".to_owned()])
+                    .with_ai_conversation_source(Box::new(source));
+                worker.random.choice_index = choice_index;
+                assert_eq!(
+                    worker.dispatch(wrap_message(message.clone())),
+                    Ok(DispatchOutcome::Handled)
+                );
+                let spontaneous = prepared
+                    .borrow()
+                    .iter()
+                    .map(|input| input.spontaneous)
+                    .collect::<Vec<_>>();
+                assert_eq!(spontaneous, vec![true; usize::from(answered)]);
+                assert_eq!(ignored.borrow().len(), usize::from(!answered));
+            }
         }
-        dispatcher.random.choice_index = 0;
-        assert_eq!(dispatcher.reply_draw(-1, 512), Ok(0.9));
-        assert_eq!(dispatcher.reply_draw(-1, 0), Ok(0.0));
-
-        let (source, _observations) = ai_source(Ok(AiPreparation::silent()));
-        let mut failing = configured(random_replies, Actions::default())
-            .with_trigger_words(vec!["gordo".to_owned()])
-            .with_ai_conversation_source(Box::new(source));
-        failing.random.failing = true;
-        assert_eq!(
-            failing.dispatch(group_link_update("che gordo")),
-            Err(DispatchError::Random("synthetic random failure"))
-        );
-        assert!(failing.actions.0.is_empty());
     }
 
     #[test]

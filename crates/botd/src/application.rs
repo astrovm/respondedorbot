@@ -338,7 +338,7 @@ fn stop_polling<Source, Handler>(
         report_failed_update(reports, failed);
     });
     if let Some(error) = failures.fatal {
-        let report = format!("Telegram updates could not finish before the shutdown: {error}");
+        let report = format!("Telegram update queue failed during the shutdown: {error}");
         log_and_queue(reports, OperationalReport::new(report));
     }
 }
@@ -880,9 +880,11 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct ScriptedHandler {
         failing: Vec<i64>,
         handled: Rc<RefCell<Vec<i64>>>,
+        background: BackgroundUpdateFailures,
     }
 
     impl UpdateHandler for ScriptedHandler {
@@ -893,6 +895,9 @@ mod tests {
             }
             self.handled.borrow_mut().push(update.update_id);
             Ok(())
+        }
+        fn take_background_failures(&mut self) -> BackgroundUpdateFailures {
+            std::mem::take(&mut self.background)
         }
     }
 
@@ -914,6 +919,7 @@ mod tests {
             ScriptedHandler {
                 failing,
                 handled: Rc::clone(&handled),
+                ..ScriptedHandler::default()
             },
         );
         (runtime, offsets, handled)
@@ -1454,40 +1460,29 @@ mod tests {
                 Ok(())
             }
         }
-        struct Handler(BackgroundUpdateFailures);
-        impl UpdateHandler for Handler {
-            type Error = &'static str;
-            fn handle(&mut self, _: IncomingUpdate) -> Result<(), Self::Error> {
-                Ok(())
-            }
-            fn take_background_failures(&mut self) -> BackgroundUpdateFailures {
-                std::mem::take(&mut self.0)
-            }
-        }
 
         let source = ScriptedSource {
             outcomes: VecDeque::new(),
             offsets: SharedOffsets::default(),
         };
-        let failures = BackgroundUpdateFailures {
-            retrying: vec![handler_failure(1)],
-            quarantined: vec![handler_failure(2)],
-            fatal: Some("synthetic queue failure".to_owned()),
+        let handler = ScriptedHandler {
+            background: BackgroundUpdateFailures {
+                retrying: vec![handler_failure(1)],
+                quarantined: vec![handler_failure(2)],
+                fatal: Some("synthetic queue failure".to_owned()),
+            },
+            ..ScriptedHandler::default()
         };
         let recorder = std::sync::Arc::new(Recorder::default());
         let mut reports = BackgroundReports::start(recorder.clone(), 4);
-        stop_polling(
-            &mut PollingRuntime::new(source, Handler(failures)),
-            &reports,
-        );
+        stop_polling(&mut PollingRuntime::new(source, handler), &reports);
         reports.shutdown();
         assert!(recorder.0.lock().is_ok_and(|delivered| {
             *delivered
                 == [
                     "Telegram update 2 failed: quarantined without further retries: \
                      synthetic handler failure",
-                    "Telegram updates could not finish before the shutdown: \
-                     synthetic queue failure",
+                    "Telegram update queue failed during the shutdown: synthetic queue failure",
                 ]
         }));
     }

@@ -1487,6 +1487,18 @@ mod tests {
     }
 
     #[test]
+    fn the_full_itcrm_series_is_downloaded_again_when_its_copy_is_a_day_old() {
+        let now = days_from_civil(2026, 12, 23) * 86_400 + 15 * 3_600;
+        for (age, downloads) in [(3_600, 0), (86_399, 0), (86_400, 1)] {
+            let mut cache = cache_with_itcrm_copy(now, age);
+            let transport = ItcrmOutage::default();
+            let values = full_itcrm_series(&transport, &mut cache, now, &mut Vec::new());
+            assert_eq!(values.map(|values| values.len()), Some(2));
+            assert_eq!(transport.downloads.get(), downloads, "{age}");
+        }
+    }
+
+    #[test]
     fn commands_during_a_long_outage_do_not_hide_it_from_the_refresh_worker() {
         let now = days_from_civil(2026, 12, 23) * 86_400 + 15 * 3_600;
         let mut cache = cache_with_itcrm_copy(now, 49 * 3_600);

@@ -126,9 +126,9 @@ use crate::dispatcher::{
     GreetingPoolLoad, GreetingPoolSource, GroupAuthorizationDecision, GroupAuthorizer,
     GroupSpendingSource, LinkContext, LinkContextRequest, LinkReplacementLoad,
     LinkReplacementSource, MarketPriceLoad, MarketPriceSource, MessageStateSink, NativeDispatcher,
-    OilPriceSource, OilQuoteLoad, RandomSource, RecentReplyDraws, RuloInputLoad, RuloSource,
-    RuntimeValues, ScheduledTaskSource, StarPaymentReceipt, StarPaymentSink, StockPriceSource,
-    StockQuotesLoad, TokenSignalLoad, TokenSignalSource, WeatherObservationLoad, WeatherSource,
+    OilPriceSource, OilQuoteLoad, RandomSource, RuloInputLoad, RuloSource, RuntimeValues,
+    ScheduledTaskSource, StarPaymentReceipt, StarPaymentSink, StockPriceSource, StockQuotesLoad,
+    TokenSignalLoad, TokenSignalSource, WeatherObservationLoad, WeatherSource,
 };
 use crate::error_text;
 use crate::firecrawl_tool::FirecrawlTool;
@@ -3286,6 +3286,7 @@ pub struct NativeRuntimeOptions<'a> {
     pub diagnostic_log: Option<DiagnosticLog>,
 }
 
+#[derive(Clone)]
 struct OwnedNativeRuntimeOptions {
     token: String,
     database_url: String,
@@ -4208,19 +4209,6 @@ fn build_native_dispatcher_with_stream_delivery(
     Ok(dispatcher)
 }
 
-/// Builds one dispatcher per update worker. They share what a retry on
-/// another worker needs.
-fn update_worker_factory(
-    options: OwnedNativeRuntimeOptions,
-    stream_delivery: Option<TelegramStreamDelivery>,
-) -> impl Fn() -> Result<ConcreteNativeDispatcher, CompositionError> + Send + Sync + 'static {
-    let reply_draws = RecentReplyDraws::default();
-    move || {
-        build_native_dispatcher_with_stream_delivery(options.borrowed(), stream_delivery.clone())
-            .map(|dispatcher| dispatcher.with_recent_reply_draws(reply_draws.clone()))
-    }
-}
-
 pub fn build_native_runtime(
     options: NativeRuntimeOptions<'_>,
 ) -> Result<ConcreteNativeRuntime, CompositionError> {
@@ -4250,6 +4238,7 @@ pub fn build_native_runtime(
         ReqwestTelegramTransport::new().map_err(CompositionError::PollingTransport)?;
     let source =
         TelegramUpdateSource::new(polling_transport, &options.token, options.long_poll_timeout);
+    let worker_options = options.clone();
     let update_queue = RedisUpdateQueue::new(&options.redis_endpoint)
         .map_err(error_text)
         .map_err(CompositionError::UpdateWorkers)?;
@@ -4257,7 +4246,12 @@ pub fn build_native_runtime(
         UPDATE_WORKER_COUNT,
         UPDATE_QUEUE_CAPACITY,
         update_queue,
-        update_worker_factory(options, stream_delivery),
+        move || {
+            build_native_dispatcher_with_stream_delivery(
+                worker_options.borrowed(),
+                stream_delivery.clone(),
+            )
+        },
     )
     .map_err(error_text)
     .map_err(CompositionError::UpdateWorkers)?;
@@ -8029,47 +8023,6 @@ mod tests {
         assert_eq!(ChatBanStore::unban(&mut store, chat_id, 2), Ok(true));
         assert_eq!(ChatBanStore::is_banned(&mut store, chat_id, 2), Ok(false));
         assert_eq!(ChatBanStore::unban(&mut store, chat_id, 2), Ok(false));
-    }
-
-    /// A failed update is retried by whichever worker is free. If it drew
-    /// again, it would usually ignore the message and never resend its reply.
-    #[test]
-    fn a_retry_on_another_worker_makes_the_same_random_reply_choice() {
-        let Some(endpoint) = redis_env() else { return };
-        let options = super::OwnedNativeRuntimeOptions::new(NativeRuntimeOptions {
-            token: "synthetic-token",
-            database_url: "postgresql://synthetic.invalid/database",
-            bot_name: "@synthetic_bot",
-            instance_name: None,
-            redis_endpoint: &endpoint,
-            long_poll_timeout: Duration::from_secs(30),
-            admin_user_id: None,
-            coinmarketcap_key: None,
-            giphy_api_key: None,
-            openrouter_api_key: None,
-            openrouter_base_url: None,
-            openrouter_pricing: None,
-            firecrawl_api_key: None,
-            supadata_api_key: None,
-            apify_api_key: None,
-            opennode: None,
-            system_prompt: None,
-            trigger_words: None,
-            active_operations: ActiveOperationRegistry::default(),
-            telegram_delivery: TelegramDeliveryCoordinator::default(),
-            ai_ledger_retention_days: 30,
-            diagnostic_log: None,
-        });
-        let build = super::update_worker_factory(options, None);
-        let (Ok(mut first), Ok(mut second)) = (build(), build()) else {
-            unreachable!()
-        };
-        // Ten draws, because one could match by chance.
-        for message_id in 0..10 {
-            let failed = first.reply_draw(-7, message_id).ok();
-            assert!(failed.is_some());
-            assert_eq!(second.reply_draw(-7, message_id).ok(), failed);
-        }
     }
 
     #[test]
