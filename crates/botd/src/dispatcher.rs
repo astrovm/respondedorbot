@@ -452,8 +452,9 @@ fn personal_topup_action(
 /// Tells `user_id` about their payment without showing it to the group.
 /// Telegram lets a bot that is not an admin there do that only within 15
 /// seconds of the person's own tap or hidden command, so a refused notice
-/// goes to their private chat. They may never have opened one. When their
-/// credits are already recorded, that is only logged.
+/// goes to their private chat. They may never have opened one. That is only
+/// logged when they were `credited`. When they were not, the refusal is
+/// returned either way, so the admin hears about the payment.
 pub(crate) fn send_group_payment_notice<Actions: ActionSink>(
     actions: &mut Actions,
     mut message: SendMessage,
@@ -471,8 +472,12 @@ pub(crate) fn send_group_payment_notice<Actions: ActionSink>(
         result => return result.map(|_receipt| ()),
     };
     message.chat_id = ChatId(user_id);
-    match actions.execute(TelegramAction::SendMessage(message)) {
-        Err(error) if credited && actions.is_permanent_failure(&error) => {
+    let private = actions.execute(TelegramAction::SendMessage(message));
+    if !credited {
+        return Err(group_error);
+    }
+    match private {
+        Err(error) if actions.is_permanent_failure(&error) => {
             eprintln!(
                 "payment notice not delivered: the group: {group_error}; the private chat: {error}"
             );
@@ -5389,9 +5394,15 @@ where
                 .execute(context.personal_action(TelegramAction::SendMessage(message)))
         };
         let receipt = match sent {
-            Ok(receipt) => receipt,
+            Ok(receipt) => {
+                if !claimed {
+                    self.save_invoice_claim(&claim_key, &invoice.charge_id, "1");
+                }
+                receipt
+            }
             Err(error) => {
-                self.keep_unsent_invoice(&claim_key, &invoice);
+                let unsent = serde_json::json!(invoice).to_string();
+                self.save_invoice_claim(&claim_key, &invoice.charge_id, &unsent);
                 if private || !self.actions.is_permanent_failure(&error) {
                     return Err(DispatchError::Action(error));
                 }
@@ -5462,15 +5473,14 @@ where
         )
     }
 
-    fn keep_unsent_invoice(&mut self, claim_key: &str, invoice: &LightningInvoice) {
-        let kept = self.market_price_source.as_mut().map_or(Ok(()), |source| {
-            let saved = serde_json::to_string(invoice).map_err(crate::error_text)?;
-            source.save_selection(claim_key, &saved, TOPUP_INVOICE_CLAIM_TTL_SECONDS)
+    /// Keeps under a claim the invoice that still has to be sent, or "1".
+    fn save_invoice_claim(&mut self, claim_key: &str, charge_id: &str, value: &str) {
+        let saved = self.market_price_source.as_mut().map_or(Ok(()), |source| {
+            source.save_selection(claim_key, value, TOPUP_INVOICE_CLAIM_TTL_SECONDS)
         });
-        if let Err(error) = kept {
+        if let Err(error) = saved {
             self.state_diagnostics.push(format!(
-                "unsent lightning invoice charge_id={}: {error}",
-                invoice.charge_id
+                "lightning invoice claim charge_id={charge_id}: {error}"
             ));
         }
     }
@@ -27054,18 +27064,27 @@ mod tests {
         ));
     }
 
-    /// This person paid and got nothing, so the admin must hear about it.
+    /// This person paid and got nothing, so the admin must hear about it even
+    /// when the person was told in private.
     #[test]
-    fn a_refused_notice_about_an_unrecorded_payment_still_fails_the_update() {
-        let mut bot = dispatcher();
-        bot.billing_available = false;
-        bot.actions = failing_actions(ActionKind::Any, 2, "synthetic permanent failure", true);
-        let update = successful_payment_update_in_chat("p50", 42, 25, Some("en"), "supergroup");
-        assert_eq!(
-            bot.dispatch(update),
-            Err(DispatchError::Action("synthetic permanent failure"))
-        );
-        assert_eq!(bot.actions.0.len(), 2);
+    fn a_payment_that_was_not_credited_fails_the_update_when_the_group_refuses_the_notice() {
+        for (kind, refusals) in [(ActionKind::Ephemeral, 1), (ActionKind::Any, 2)] {
+            let mut bot = dispatcher();
+            bot.actions = failing_actions(kind, refusals, "synthetic permanent failure", true);
+            // The pack costs 25 Stars.
+            let update = successful_payment_update_in_chat("p50", 42, 24, Some("en"), "supergroup");
+            assert_eq!(
+                bot.dispatch(update),
+                Err(DispatchError::Action("synthetic permanent failure"))
+            );
+            assert!(matches!(
+                bot.actions.0.as_slice(),
+                [
+                    TelegramAction::Ephemeral { .. },
+                    TelegramAction::SendMessage(message)
+                ] if message.chat_id == ChatId(42) && message.text.contains("invalid payment")
+            ));
+        }
     }
 
     #[test]
@@ -27086,7 +27105,7 @@ mod tests {
         );
         assert!(
             bot.state_diagnostics()
-                .contains(&"unsent lightning invoice charge_id=charge-1: redis down".to_owned()),
+                .contains(&"lightning invoice claim charge_id=charge-1: redis down".to_owned()),
             "{:?}",
             bot.state_diagnostics()
         );
@@ -27095,19 +27114,30 @@ mod tests {
     /// The retry of a send that timed out must not add a second invoice.
     #[test]
     fn an_invoice_that_may_not_have_arrived_is_sent_again_instead_of_a_new_one() {
-        for (update, kind) in [
+        let private = || callback_update("topup:ln:p50", "private", Some("en"));
+        for (update, kind, photo, error) in [
             (
                 ephemeral_topup_callback("topup:ln:p50", 88, 88),
                 ActionKind::Ephemeral,
+                Attempt::Skip,
+                "synthetic timeout",
             ),
             (
-                callback_update("topup:ln:p50", "private", Some("en")),
+                private(),
                 ActionKind::SendMessage,
+                Attempt::Skip,
+                "synthetic timeout",
+            ),
+            (
+                private(),
+                ActionKind::DeleteMessage,
+                Attempt::Fail,
+                "synthetic photo failure",
             ),
         ] {
             let log = Rc::new(RefCell::new(Vec::new()));
             let mut actions = failing_actions(kind, 1, "synthetic timeout", false);
-            actions.1.photo = Attempt::Skip;
+            actions.1.photo = photo;
             let mut bot = lightning_dispatcher(
                 actions,
                 Some(FakeLightningCheckout {
@@ -27123,9 +27153,16 @@ mod tests {
             }));
             assert_eq!(
                 bot.dispatch(update.clone()),
-                Err(DispatchError::Action("synthetic timeout"))
+                Err(DispatchError::Action(error))
             );
+            bot.actions.1.photo = Attempt::Skip;
+            assert_eq!(bot.dispatch(update.clone()), Ok(DispatchOutcome::Handled));
+            // It is on screen now, so one more tap shows nothing new.
             assert_eq!(bot.dispatch(update), Ok(DispatchOutcome::Handled));
+            assert_eq!(
+                callback_alerts(&bot.actions.0).last(),
+                Some(&("The invoice is already above".to_owned(), true))
+            );
             let created = log
                 .borrow()
                 .iter()

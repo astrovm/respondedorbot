@@ -203,19 +203,25 @@ fn reconciliation_outcomes_cross_the_background_boundary() {
             batches: VecDeque::from([
                 Vec::new(),
                 vec![stale_operation("ai:1"), stale_operation("ai:2")],
+                vec![stale_operation("ai:1"), stale_operation("ai:2")],
+                vec![stale_operation("ai:1"), stale_operation("ai:2")],
             ]),
         },
         NoGenerations,
         ActiveOperationRegistry::default(),
         ReconciliationSettings::default(),
     );
+    for _ in 0..3 {
+        assert_eq!(
+            BackgroundWorker::run_once(&mut reconciler, 1_700_000_000),
+            Ok(())
+        );
+    }
     assert_eq!(
         BackgroundWorker::run_once(&mut reconciler, 1_700_000_000),
-        Ok(())
-    );
-    assert_eq!(
-        BackgroundWorker::run_once(&mut reconciler, 1_700_000_000),
-        Err("operation ai:1: synthetic settle failure for ai:1; \
+        Err("3 consecutive reconciliation cycles failed: \
+             operation ai:1: synthetic settle failure for ai:1; \
+             3 consecutive reconciliation cycles failed: \
              operation ai:2: synthetic settle failure for ai:2"
             .to_owned())
     );

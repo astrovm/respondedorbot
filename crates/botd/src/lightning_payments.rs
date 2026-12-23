@@ -19,7 +19,7 @@ use bot_core::telegram_payments::BillingPackTerms;
 
 use crate::background::BackgroundWorker;
 use crate::dispatcher::{ActionSink, LightningCheckout, send_group_payment_notice};
-use crate::failure_streak::FailureStreaks;
+use crate::failure_streak::{Failure, FailureStreaks};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenNodeOptions {
@@ -178,11 +178,13 @@ where
     L: LightningLedger,
     A: ActionSink + Send,
 {
-    fn poll(&mut self, charge: &PendingLightningCharge) -> Result<(), String> {
+    fn poll(&mut self, charge: &PendingLightningCharge) -> Result<(), Failure> {
         let id = &charge.charge_id;
-        match self.provider.status(id)? {
+        let lookup = |error| (id.clone(), error);
+        let credit = |error| (format!("{id} credit"), error);
+        match self.provider.status(id).map_err(lookup)? {
             ChargeStatus::Paid => {
-                let Some(settlement) = self.ledger.settle(id)? else {
+                let Some(settlement) = self.ledger.settle(id).map_err(credit)? else {
                     return Ok(());
                 };
                 let locale = if charge.locale == "en" {
@@ -207,10 +209,10 @@ where
                         .execute(TelegramAction::SendMessage(message))
                         .map(|_receipt| ())
                 }
-                .map_err(|error| format!("payment notice: {error}"))
+                .map_err(|error| credit(format!("payment notice: {error}")))
             }
-            ChargeStatus::Closed => self.ledger.close(id),
-            ChargeStatus::Pending if charge.overdue => self.ledger.close(id),
+            ChargeStatus::Closed => self.ledger.close(id).map_err(lookup),
+            ChargeStatus::Pending if charge.overdue => self.ledger.close(id).map_err(lookup),
             ChargeStatus::Pending => Ok(()),
         }
     }
@@ -234,10 +236,7 @@ where
         };
         let failures = pending
             .iter()
-            .filter_map(|charge| {
-                let error = self.poll(charge).err()?;
-                Some((charge.charge_id.clone(), error))
-            })
+            .filter_map(|charge| self.poll(charge).err())
             .collect::<Vec<_>>();
         self.failures.record(CYCLES, now_epoch_seconds, &failures)
     }
@@ -620,9 +619,9 @@ mod tests {
             worker.run_once(3),
             Err(
                 "3 consecutive Lightning poll cycles failed: lookup: provider down; \
-                 3 consecutive Lightning poll cycles failed: unsettled: settle failed; \
+                 3 consecutive Lightning poll cycles failed: unsettled credit: settle failed; \
                  3 consecutive Lightning poll cycles failed: \
-                 notice: payment notice: telegram down"
+                 notice credit: payment notice: telegram down"
                     .to_owned()
             )
         );
@@ -855,9 +854,41 @@ mod tests {
             reported,
             [
                 report(3, "lookup: provider down"),
-                report(9, "unsettled: settle failed"),
+                report(9, "unsettled credit: settle failed"),
             ]
         );
+    }
+
+    /// OpenNode was down for hours while this charge was paid. The credit that
+    /// then fails is a new problem, and lookups that fail in between keep it.
+    #[test]
+    fn a_failed_credit_is_reported_apart_from_the_lookups_of_the_same_charge() {
+        const LOOKUPS: i64 = 1_440;
+        let provider = FakeProvider::default();
+        let ledger = FakeLedger {
+            pending: vec![pending("charge", "en", None, false)],
+            ..FakeLedger::default()
+        };
+        let mut worker = LightningPaymentWorker::new(provider, ledger, FakeActions::default());
+        let mut reported = Vec::new();
+        for cycle in 1..=LOOKUPS + 5 {
+            let lookup_fails = cycle <= LOOKUPS || cycle == LOOKUPS + 3;
+            let status = if lookup_fails {
+                Err("provider down".to_owned())
+            } else {
+                Ok(ChargeStatus::Paid)
+            };
+            worker.provider.statuses.insert("charge".to_owned(), status);
+            let error = worker.run_once(cycle * 5).err();
+            reported.extend(
+                error
+                    .filter(|_| cycle > LOOKUPS)
+                    .map(|error| (cycle, error)),
+            );
+        }
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert_eq!(reported[0].0, LOOKUPS + 4);
+        assert!(reported[0].1.contains("settle failed"), "{reported:?}");
     }
 
     /// A stalling database can fail the list on one cycle and the credit on
@@ -880,7 +911,7 @@ mod tests {
         }
         assert_eq!(reported.len(), 1, "{reported:?}");
         assert_eq!(reported[0].0, 5);
-        assert!(reported[0].1.contains("unsettled: settle failed"));
+        assert!(reported[0].1.contains("unsettled credit: settle failed"));
     }
 
     #[test]

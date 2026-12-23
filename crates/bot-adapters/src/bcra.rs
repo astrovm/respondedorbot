@@ -713,7 +713,8 @@ fn latest_itcrm(
 }
 
 /// The last 32 days of ITCRM. Every download attempt renews the daily key, so
-/// BCRA is asked at most once per half hour, whoever asks.
+/// BCRA is asked at most once per half hour, or once per 5 minutes while there
+/// is no copy to show, whoever asks.
 fn itcrm_series<T: BcraTransport, C: RequestCache>(
     transport: &T,
     cache: &mut C,
@@ -1842,9 +1843,11 @@ mod tests {
         assert_eq!(transport.responses.borrow().len(), 1);
         assert!(
             !load
-                .diagnostics
+                .itcrm_diagnostics
                 .iter()
-                .any(|entry| entry.contains("ITCRM HTTP"))
+                .any(|entry| entry.contains("ITCRM HTTP")),
+            "{:?}",
+            load.itcrm_diagnostics
         );
         Ok(())
     }

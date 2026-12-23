@@ -17,7 +17,8 @@ struct Streak {
 }
 
 /// What failed in a cycle, and how. Each source is counted on its own, so a
-/// long failure does not delay the report of a new one.
+/// long failure does not delay the report of a new one. A source that depends
+/// on another starts with its name, like "charge-1" and "charge-1 credit".
 pub(crate) type Failure = (String, String);
 
 /// Counts the failed cycles in a row of each thing one worker depends on. A
@@ -32,16 +33,22 @@ impl FailureStreaks {
     }
 
     /// Records a cycle that checked every source, so those that did not fail
-    /// start over. `cycles` names the cycles, like "refresh cycles". Returns
-    /// the failures to report and logs the others.
+    /// start over. Sources that depend on a failed one were not checked and
+    /// stay as they were. `cycles` names the cycles, like "refresh cycles".
+    /// Returns the failures to report and logs the others.
     pub(crate) fn record(
         &mut self,
         cycles: &str,
         now: i64,
         failures: &[Failure],
     ) -> Result<(), String> {
-        self.0
-            .retain(|source, _| failures.iter().any(|(failed, _)| failed == source));
+        self.0.retain(|source, _| {
+            failures.iter().any(|(failed, _)| {
+                source
+                    .strip_prefix(failed.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            })
+        });
         let due = failures
             .iter()
             .filter_map(|(source, error)| self.fail(cycles, now, source, error).err())
@@ -148,6 +155,27 @@ mod tests {
         );
         assert_eq!(streaks.record("cycles", 90_001, &[]), Ok(()));
         assert_eq!(streaks, FailureStreaks::default());
+    }
+
+    #[test]
+    fn a_failure_keeps_the_streaks_that_depend_on_it() {
+        for (blocking, third) in [
+            (
+                "a",
+                Err("3 consecutive cycles failed: a credit: outage".to_owned()),
+            ),
+            // Another source with a similar name does not count.
+            ("a c", Ok(())),
+            ("a creditor", Ok(())),
+            ("credit", Ok(())),
+        ] {
+            let mut streaks = FailureStreaks::new();
+            let credit = [failure("a credit")];
+            assert_eq!(streaks.record("cycles", 0, &credit), Ok(()));
+            assert_eq!(streaks.record("cycles", 1, &[failure(blocking)]), Ok(()));
+            assert_eq!(streaks.record("cycles", 2, &credit), Ok(()));
+            assert_eq!(streaks.record("cycles", 3, &credit), third, "{blocking}");
+        }
     }
 
     #[test]

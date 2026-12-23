@@ -150,7 +150,7 @@ pub struct AiBillingReconciler<Store, Generations> {
     generations: Generations,
     active: ActiveOperationRegistry,
     settings: ReconciliationSettings,
-    failed_listings: FailureStreaks,
+    failures: FailureStreaks,
 }
 
 impl<Store, Generations> AiBillingReconciler<Store, Generations> {
@@ -166,7 +166,7 @@ impl<Store, Generations> AiBillingReconciler<Store, Generations> {
             generations,
             active,
             settings: settings.normalized(),
-            failed_listings: FailureStreaks::new(),
+            failures: FailureStreaks::new(),
         }
     }
 
@@ -209,24 +209,25 @@ where
         Ok(report)
     }
 
-    /// Runs once for the background worker, which reports a failed read of
-    /// the unsettled operations only after it keeps failing. A short database
-    /// stall fails one read, and the next run picks up the same operations.
-    pub fn run_background_cycle(
-        &mut self,
-        now_epoch_seconds: i64,
-    ) -> Result<ReconciliationReport, String> {
-        let report = self.run_once(now_epoch_seconds);
-        let failure = report
-            .as_ref()
-            .err()
-            .map(|error| ("unsettled operations".to_owned(), error.clone()));
-        self.failed_listings.record(
-            "reconciliation reads",
-            now_epoch_seconds,
-            failure.as_slice(),
-        )?;
-        Ok(report.unwrap_or_default())
+    /// Runs once for the background worker, which reports only what keeps
+    /// failing. A short outage or database stall fails one run, and the next
+    /// one picks up the same operations.
+    pub fn run_background_cycle(&mut self, now_epoch_seconds: i64) -> Result<(), String> {
+        const CYCLES: &str = "reconciliation cycles";
+        match self.run_once(now_epoch_seconds) {
+            Ok(report) => {
+                let failures = report
+                    .failures
+                    .into_iter()
+                    .map(|failure| (format!("operation {}", failure.operation_id), failure.error))
+                    .collect::<Vec<_>>();
+                self.failures.record(CYCLES, now_epoch_seconds, &failures)
+            }
+            Err(error) => {
+                self.failures
+                    .fail(CYCLES, now_epoch_seconds, "unsettled operations", &error)
+            }
+        }
     }
 
     fn reconcile_operation(
@@ -1164,10 +1165,25 @@ mod tests {
             }]
         );
 
+        // An OpenRouter outage reports like any other lasting failure.
         let mut background = make();
-        assert!(
-            crate::background::BackgroundWorker::run_once(&mut background, 1_788_138_000,).is_err()
-        );
+        let reported = (1..=20)
+            .filter_map(|cycle| {
+                let now = 1_788_138_000 + cycle * 60;
+                let error = crate::background::BackgroundWorker::run_once(&mut background, now);
+                Some((cycle, error.err()?))
+            })
+            .collect::<Vec<_>>();
+        let report = |cycle: i64| {
+            (
+                cycle,
+                format!(
+                    "{cycle} consecutive reconciliation cycles failed: \
+                     operation provider-failure: synthetic generation failure"
+                ),
+            )
+        };
+        assert_eq!(reported, [report(3), report(18)]);
 
         let active = ActiveOperationRegistry::default();
         active.mark_active("");
@@ -1195,7 +1211,7 @@ mod tests {
         assert_eq!(
             run(),
             Err(
-                "3 consecutive reconciliation reads failed: unsettled operations: \
+                "3 consecutive reconciliation cycles failed: unsettled operations: \
                  synthetic statement timeout"
                     .to_owned()
             )
