@@ -18,8 +18,8 @@ use bot_core::telegram_input::{ChatId, MessageId};
 use bot_core::telegram_payments::BillingPackTerms;
 
 use crate::background::BackgroundWorker;
-use crate::dispatcher::{ActionSink, LightningCheckout, send_group_member_notice};
-use crate::failure_streak::FailureStreak;
+use crate::dispatcher::{ActionSink, LightningCheckout, send_group_payment_notice};
+use crate::failure_streak::{FailureStreak, join_reports};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenNodeOptions {
@@ -158,7 +158,10 @@ pub struct LightningPaymentWorker<P, L, A> {
     provider: P,
     ledger: L,
     actions: A,
-    failures: FailureStreak,
+    failed_polls: FailureStreak,
+    /// Apart from the polls, so an OpenNode outage cannot delay the report of
+    /// a payment that was not credited.
+    failed_settlements: FailureStreak,
 }
 
 impl<P, L, A> LightningPaymentWorker<P, L, A> {
@@ -167,7 +170,8 @@ impl<P, L, A> LightningPaymentWorker<P, L, A> {
             provider,
             ledger,
             actions,
-            failures: FailureStreak::new(),
+            failed_polls: FailureStreak::new(),
+            failed_settlements: FailureStreak::new(),
         }
     }
 }
@@ -178,40 +182,40 @@ where
     L: LightningLedger,
     A: ActionSink + Send,
 {
-    fn poll(&mut self, charge: &PendingLightningCharge) -> Result<(), String> {
-        let id = &charge.charge_id;
-        match self.provider.status(id)? {
-            ChargeStatus::Paid => {
-                let Some(settlement) = self.ledger.settle(id)? else {
-                    return Ok(());
-                };
-                let locale = if charge.locale == "en" {
-                    Locale::En
-                } else {
-                    Locale::Es
-                };
-                let text = lightning_paid_reply(
-                    settlement.credits_awarded,
-                    settlement.user_balance,
-                    locale,
-                );
-                let mut message = SendMessage::new(ChatId(charge.chat_id), &text);
-                message.reply_to_message_id = charge.message_id.map(MessageId);
-                // The credit is already committed; a failed notice only
-                // loses the message, never the credits.
-                if charge.chat_id < 0 {
-                    message.reply_to_message_id = None;
-                    send_group_member_notice(&mut self.actions, message, charge.user_id)
-                } else {
-                    self.actions.execute(TelegramAction::SendMessage(message))
-                }
-                .map(|_receipt| ())
-                .map_err(|error| format!("payment notice: {error}"))
-            }
-            ChargeStatus::Closed => self.ledger.close(id),
-            ChargeStatus::Pending if charge.overdue => self.ledger.close(id),
-            ChargeStatus::Pending => Ok(()),
+    /// Closes a dead charge. Returns whether the charge is paid.
+    fn poll(&mut self, charge: &PendingLightningCharge) -> Result<bool, String> {
+        match self.provider.status(&charge.charge_id)? {
+            ChargeStatus::Paid => return Ok(true),
+            ChargeStatus::Pending if !charge.overdue => {}
+            ChargeStatus::Closed | ChargeStatus::Pending => self.ledger.close(&charge.charge_id)?,
         }
+        Ok(false)
+    }
+
+    /// Credits a paid charge once and tells the buyer.
+    fn settle(&mut self, charge: &PendingLightningCharge) -> Result<(), String> {
+        let Some(settlement) = self.ledger.settle(&charge.charge_id)? else {
+            return Ok(());
+        };
+        let locale = if charge.locale == "en" {
+            Locale::En
+        } else {
+            Locale::Es
+        };
+        let text =
+            lightning_paid_reply(settlement.credits_awarded, settlement.user_balance, locale);
+        let mut message = SendMessage::new(ChatId(charge.chat_id), &text);
+        // The credit is already committed; a failed notice only
+        // loses the message, never the credits.
+        if charge.chat_id < 0 {
+            send_group_payment_notice(&mut self.actions, message, charge.user_id)
+        } else {
+            message.reply_to_message_id = charge.message_id.map(MessageId);
+            self.actions
+                .execute(TelegramAction::SendMessage(message))
+                .map(|_receipt| ())
+        }
+        .map_err(|error| format!("payment notice: {error}"))
     }
 }
 
@@ -222,23 +226,26 @@ where
     A: ActionSink + Send + 'static,
 {
     fn run_once(&mut self, _now_epoch_seconds: i64) -> Result<(), String> {
-        let failures = match self.ledger.pending() {
-            Ok(pending) => pending
-                .iter()
-                .filter_map(|charge| {
-                    self.poll(charge)
-                        .err()
-                        .map(|error| format!("{}: {error}", charge.charge_id))
-                })
-                .collect(),
-            Err(error) => vec![format!("pending charges: {error}")],
-        };
-        if failures.is_empty() {
-            self.failures.reset();
-            return Ok(());
+        let mut polls = Vec::new();
+        let mut settlements = Vec::new();
+        match self.ledger.pending() {
+            Ok(pending) => {
+                for charge in &pending {
+                    let named = |error| format!("{}: {error}", charge.charge_id);
+                    match self.poll(charge) {
+                        Ok(true) => settlements.extend(self.settle(charge).err().map(named)),
+                        Ok(false) => {}
+                        Err(error) => polls.push(named(error)),
+                    }
+                }
+            }
+            Err(error) => polls.push(format!("pending charges: {error}")),
         }
-        self.failures
-            .fail("Lightning poll cycles", &failures.join("; "))
+        join_reports([
+            self.failed_polls.record("Lightning poll cycles", &polls),
+            self.failed_settlements
+                .record("Lightning payment cycles", &settlements),
+        ])
     }
 }
 
@@ -364,6 +371,8 @@ mod tests {
         fail: bool,
         /// Answers BOT_NOT_ADMIN to messages only one group member would see.
         not_admin: bool,
+        /// The payer never opened a private chat with the bot.
+        no_private_chat: bool,
     }
 
     impl ActionSink for FakeActions {
@@ -376,6 +385,9 @@ mod tests {
             if self.not_admin && matches!(action, TelegramAction::Ephemeral { .. }) {
                 return Err("Bad Request: BOT_NOT_ADMIN".to_owned());
             }
+            if self.no_private_chat && matches!(action, TelegramAction::SendMessage(_)) {
+                return Err("Forbidden: bot can't initiate conversation with a user".to_owned());
+            }
             self.sent
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -384,7 +396,7 @@ mod tests {
         }
 
         fn is_permanent_failure(&self, error: &Self::Error) -> bool {
-            error.starts_with("Bad Request")
+            error.starts_with("Bad Request") || error.starts_with("Forbidden")
         }
     }
 
@@ -614,6 +626,7 @@ mod tests {
             worker.run_once(3),
             Err(
                 "3 consecutive Lightning poll cycles failed: lookup: provider down; \
+                 3 consecutive Lightning payment cycles failed: \
                  unsettled: settle failed; notice: payment notice: telegram down"
                     .to_owned()
             )
@@ -640,7 +653,7 @@ mod tests {
         // A clean cycle resets the count.
         broken.ledger.pending_error = None;
         assert_eq!(broken.run_once(1), Ok(()));
-        assert_eq!(broken.failures, FailureStreak::new());
+        assert_eq!(broken.failed_polls, FailureStreak::new());
     }
 
     struct CannedTransport(Result<HttpResponse, TransportFailureKind>);
@@ -774,7 +787,9 @@ mod tests {
         );
     }
 
-    fn run_paid_group_charge(actions: FakeActions) -> Result<(), String> {
+    fn paid_group_worker(
+        actions: FakeActions,
+    ) -> LightningPaymentWorker<FakeProvider, FakeLedger, FakeActions> {
         let mut charge = pending("paid-group", "en", Some(5), false);
         charge.chat_id = -7;
         let provider = FakeProvider {
@@ -792,7 +807,55 @@ mod tests {
             )]),
             ..FakeLedger::default()
         };
-        LightningPaymentWorker::new(provider, ledger, actions).run_once(1)
+        LightningPaymentWorker::new(provider, ledger, actions)
+    }
+
+    fn run_paid_group_charge(actions: FakeActions) -> Result<(), String> {
+        paid_group_worker(actions).run_once(1)
+    }
+
+    /// The credits are recorded and nothing more can be sent, so the admin
+    /// has nothing to act on.
+    #[test]
+    fn a_notice_nobody_accepts_is_not_reported_as_a_failed_payment() {
+        let mut worker = paid_group_worker(FakeActions {
+            not_admin: true,
+            no_private_chat: true,
+            ..FakeActions::default()
+        });
+        for cycle in 1..=3 {
+            assert_eq!(worker.run_once(cycle), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_long_poll_failure_does_not_hide_a_payment_that_is_not_credited() {
+        let provider = FakeProvider {
+            statuses: HashMap::from([
+                ("lookup".to_owned(), Err("provider down".to_owned())),
+                ("unsettled".to_owned(), Ok(ChargeStatus::Paid)),
+            ]),
+            ..FakeProvider::default()
+        };
+        let ledger = FakeLedger {
+            pending: vec![pending("lookup", "en", None, false)],
+            ..FakeLedger::default()
+        };
+        let mut worker = LightningPaymentWorker::new(provider, ledger, FakeActions::default());
+        let mut reported = Vec::new();
+        for cycle in 1..=10 {
+            if cycle == 7 {
+                let paid = pending("unsettled", "en", None, false);
+                worker.ledger.pending.push(paid);
+            }
+            reported.extend(worker.run_once(cycle).err().map(|error| (cycle, error)));
+        }
+        assert_eq!(reported.len(), 3, "{reported:?}");
+        assert_eq!((reported[0].0, reported[1].0, reported[2].0), (3, 6, 9));
+        assert!(
+            reported[2].1.ends_with("failed: unsettled: settle failed"),
+            "{reported:?}"
+        );
     }
 
     #[test]

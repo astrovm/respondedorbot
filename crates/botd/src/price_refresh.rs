@@ -17,7 +17,7 @@ use bot_adapters::yahoo_finance::{
 };
 
 use crate::background::BackgroundWorker;
-use crate::failure_streak::FailureStreak;
+use crate::failure_streak::{FailureStreak, join_reports};
 
 trait PriceRefreshJob: Send {
     fn refresh(&mut self, now_epoch_seconds: i64) -> Result<(), String>;
@@ -106,41 +106,40 @@ where
 struct NamedJob {
     name: &'static str,
     job: Box<dyn PriceRefreshJob>,
-}
-
-/// Runs every refresh even when an earlier provider or cache fails.
-pub struct PriceCacheRefreshWorker {
-    jobs: Vec<NamedJob>,
     failures: FailureStreak,
 }
 
-impl PriceCacheRefreshWorker {
-    fn new(jobs: Vec<NamedJob>) -> Self {
+impl NamedJob {
+    const fn new(name: &'static str, job: Box<dyn PriceRefreshJob>) -> Self {
         Self {
-            jobs,
+            name,
+            job,
             failures: FailureStreak::new(),
         }
     }
 }
 
+/// Runs every refresh even when an earlier provider or cache fails.
+pub struct PriceCacheRefreshWorker {
+    jobs: Vec<NamedJob>,
+}
+
+impl PriceCacheRefreshWorker {
+    const fn new(jobs: Vec<NamedJob>) -> Self {
+        Self { jobs }
+    }
+}
+
 impl BackgroundWorker for PriceCacheRefreshWorker {
     fn run_once(&mut self, now_epoch_seconds: i64) -> Result<(), String> {
-        let failures = self
-            .jobs
-            .iter_mut()
-            .filter_map(|job| {
-                job.job
-                    .refresh(now_epoch_seconds)
-                    .err()
-                    .map(|error| format!("{}: {error}", job.name))
-            })
-            .collect::<Vec<_>>();
-        if failures.is_empty() {
-            self.failures.reset();
-            Ok(())
-        } else {
-            self.failures.fail("refresh cycles", &failures.join("; "))
-        }
+        join_reports(self.jobs.iter_mut().map(|job| {
+            let failure = job
+                .job
+                .refresh(now_epoch_seconds)
+                .err()
+                .map(|error| format!("{}: {error}", job.name));
+            job.failures.record("refresh cycles", failure.as_slice())
+        }))
     }
 }
 
@@ -157,42 +156,42 @@ pub fn production_price_refresh_worker(
     coinmarketcap_key: Option<&str>,
 ) -> Result<PriceCacheRefreshWorker, String> {
     let cache = || RedisJsonCache::new(redis_endpoint).map_err(crate::error_text);
-    let mut jobs = vec![NamedJob {
-        name: "dollar",
-        job: Box::new(DollarJob {
+    let mut jobs = vec![NamedJob::new(
+        "dollar",
+        Box::new(DollarJob {
             transport: ReqwestDollarTransport::new().map_err(construction_error("dollar"))?,
             cache: cache()?,
         }),
-    }];
-    jobs.push(NamedJob {
-        name: "bcra",
-        job: Box::new(BcraJob {
+    )];
+    jobs.push(NamedJob::new(
+        "bcra",
+        Box::new(BcraJob {
             transport: ReqwestBcraTransport::new().map_err(construction_error("BCRA"))?,
             cache: cache()?,
         }),
-    });
+    ));
     if let Some(api_key) = coinmarketcap_key.filter(|value| !value.is_empty()) {
         for (name, currency) in [("crypto-ars", "ARS"), ("crypto-usd", "USD")] {
-            jobs.push(NamedJob {
+            jobs.push(NamedJob::new(
                 name,
-                job: Box::new(CryptoJob {
+                Box::new(CryptoJob {
                     transport: ReqwestCoinMarketCapTransport::new()
                         .map_err(construction_error("CoinMarketCap"))?,
                     cache: cache()?,
                     api_key: api_key.to_owned(),
                     currency,
                 }),
-            });
+            ));
         }
     }
-    jobs.push(NamedJob {
-        name: "oil",
-        job: Box::new(OilJob {
+    jobs.push(NamedJob::new(
+        "oil",
+        Box::new(OilJob {
             transport: ReqwestYahooFinanceTransport::new()
                 .map_err(construction_error("Yahoo Finance"))?,
             cache: cache()?,
         }),
-    });
+    ));
     Ok(PriceCacheRefreshWorker::new(jobs))
 }
 
@@ -254,9 +253,9 @@ mod tests {
         .into_iter()
         .map(|(name, fails)| {
             let calls = calls.clone();
-            NamedJob {
+            NamedJob::new(
                 name,
-                job: Box::new(ClosureJob(move |now| {
+                Box::new(ClosureJob(move |now| {
                     calls.lock().map_err(crate::error_text)?.push((name, now));
                     if fails {
                         Err("synthetic failure".to_owned())
@@ -264,7 +263,7 @@ mod tests {
                         Ok(())
                     }
                 })),
-            }
+            )
         })
         .collect();
         let mut worker = PriceCacheRefreshWorker::new(jobs);
@@ -380,26 +379,24 @@ mod tests {
     fn bcra_refresh_writes_history_each_cycle_when_dollar_provider_fails()
     -> crate::test_env::TestResult {
         let mut cache = MemoryCache::default();
-        let details = r#"{"value":100.0,"date":"19/09/25"}"#;
-        let history = r#"{"results":[{"detalle":[{"fecha":"2025-09-18","valor":100.0}]}]}"#;
-        cache.set("latest_itcrm_details:v2", details, 1800)?;
+        let history = r#"{"results":[{"detalle":[{"fecha":"2025-09-18","valor":100.0},{"fecha":"2025-09-19","valor":100.0}]}]}"#;
         cache.set("itcrm_daily_history:v2", history, 1800)?;
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut worker = PriceCacheRefreshWorker::new(vec![
-            NamedJob {
-                name: "dollar",
-                job: Box::new(DollarJob {
+            NamedJob::new(
+                "dollar",
+                Box::new(DollarJob {
                     transport: OfflineTransport,
                     cache: MemoryCache::default(),
                 }),
-            },
-            NamedJob {
-                name: "bcra",
-                job: Box::new(BcraJob {
+            ),
+            NamedJob::new(
+                "bcra",
+                Box::new(BcraJob {
                     transport: BcraFake(Arc::clone(&calls)),
                     cache: cache.clone(),
                 }),
-            },
+            ),
         ]);
         let first = 1_758_297_600;
         assert_eq!(worker.run_once(first), Ok(()));
@@ -445,20 +442,20 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let later_calls = Arc::clone(&calls);
         let mut worker = PriceCacheRefreshWorker::new(vec![
-            NamedJob {
-                name: "bcra",
-                job: Box::new(BcraJob {
+            NamedJob::new(
+                "bcra",
+                Box::new(BcraJob {
                     transport: BcraFake(Arc::new(Mutex::new(Vec::new()))),
                     cache: MemoryCache::default(),
                 }),
-            },
-            NamedJob {
-                name: "later",
-                job: Box::new(ClosureJob(move |now| {
+            ),
+            NamedJob::new(
+                "later",
+                Box::new(ClosureJob(move |now| {
                     later_calls.lock().map_err(crate::error_text)?.push(now);
                     Ok(())
                 })),
-            },
+            ),
         ]);
         assert_eq!(worker.run_once(1), Ok(()));
         assert_eq!(worker.run_once(2), Ok(()));
@@ -478,9 +475,9 @@ mod tests {
     fn a_successful_cycle_resets_the_consecutive_failure_budget() {
         let outcomes = Arc::new(Mutex::new(vec![true, true, false, true, true, true]));
         let script = Arc::clone(&outcomes);
-        let mut worker = PriceCacheRefreshWorker::new(vec![NamedJob {
-            name: "flaky",
-            job: Box::new(ClosureJob(move |_now| {
+        let mut worker = PriceCacheRefreshWorker::new(vec![NamedJob::new(
+            "flaky",
+            Box::new(ClosureJob(move |_now| {
                 let fails = script.lock().map_err(crate::error_text)?.remove(0);
                 if fails {
                     Err("synthetic outage".to_owned())
@@ -488,11 +485,11 @@ mod tests {
                     Ok(())
                 }
             })),
-        }]);
+        )]);
         assert_eq!(worker.run_once(1), Ok(()));
         assert_eq!(worker.run_once(2), Ok(()));
         assert_eq!(worker.run_once(3), Ok(()));
-        assert_eq!(worker.failures, FailureStreak::new());
+        assert_eq!(worker.jobs[0].failures, FailureStreak::new());
         assert_eq!(worker.run_once(4), Ok(()));
         assert_eq!(worker.run_once(5), Ok(()));
         assert_eq!(
@@ -510,14 +507,56 @@ mod tests {
     /// The admin got one message per cycle for the 8 hours BCRA was down.
     #[test]
     fn a_long_outage_is_reported_each_time_it_doubles_instead_of_every_cycle() {
-        let mut worker = PriceCacheRefreshWorker::new(vec![NamedJob {
-            name: "bcra",
-            job: Box::new(ClosureJob(|_now| Err("synthetic outage".to_owned()))),
-        }]);
+        let mut worker = PriceCacheRefreshWorker::new(vec![NamedJob::new(
+            "bcra",
+            Box::new(ClosureJob(|_now| Err("synthetic outage".to_owned()))),
+        )]);
         let reported = (1..=16)
             .filter(|cycle| worker.run_once(*cycle).is_err())
             .collect::<Vec<_>>();
         assert_eq!(reported, [3, 6, 12]);
+    }
+
+    #[test]
+    fn a_long_failure_does_not_hide_a_new_one_in_another_job() {
+        let mut worker = PriceCacheRefreshWorker::new(vec![
+            NamedJob::new(
+                "bcra",
+                Box::new(ClosureJob(|_now| Err("synthetic outage".to_owned()))),
+            ),
+            NamedJob::new(
+                "crypto-usd",
+                Box::new(ClosureJob(|now| {
+                    if now < 13 {
+                        Ok(())
+                    } else {
+                        Err("synthetic key expired".to_owned())
+                    }
+                })),
+            ),
+        ]);
+        let reported = (1..=16)
+            .filter_map(|cycle| worker.run_once(cycle).err().map(|error| (cycle, error)))
+            .collect::<Vec<_>>();
+        let bcra = |count: i64| {
+            (
+                count,
+                format!("{count} consecutive refresh cycles failed: bcra: synthetic outage"),
+            )
+        };
+        assert_eq!(
+            reported,
+            [
+                bcra(3),
+                bcra(6),
+                bcra(12),
+                (
+                    15,
+                    "3 consecutive refresh cycles failed: crypto-usd: synthetic key expired"
+                        .to_owned()
+                ),
+            ]
+        );
     }
 
     #[test]

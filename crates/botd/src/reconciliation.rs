@@ -216,16 +216,12 @@ where
         &mut self,
         now_epoch_seconds: i64,
     ) -> Result<ReconciliationReport, String> {
-        match self.run_once(now_epoch_seconds) {
-            Ok(report) => {
-                self.failed_listings.reset();
-                Ok(report)
-            }
-            Err(error) => self
-                .failed_listings
-                .fail("reconciliation reads", &error)
-                .map(|()| ReconciliationReport::default()),
-        }
+        let report = self.run_once(now_epoch_seconds);
+        self.failed_listings.record(
+            "reconciliation reads",
+            report.as_ref().err().map_or(&[], std::slice::from_ref),
+        )?;
+        Ok(report.unwrap_or_default())
     }
 
     fn reconcile_operation(

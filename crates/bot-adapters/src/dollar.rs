@@ -1085,10 +1085,6 @@ mod tests {
             .to_string(),
         );
         cache.values.insert(
-            "latest_itcrm_details:v2".to_owned(),
-            serde_json::json!({"value":100.0,"date":"30/08/24"}).to_string(),
-        );
-        cache.values.insert(
             "itcrm_daily_history:v2".to_owned(),
             serde_json::json!({"results":[{"detalle":[
                 {"fecha":"2024-08-29","valor":100.0},

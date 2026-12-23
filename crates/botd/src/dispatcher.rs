@@ -449,26 +449,35 @@ fn personal_topup_action(
     }
 }
 
-/// Sends a group notice only `user_id` can read. Telegram lets a bot that is
-/// not an admin there do that only within 15 seconds of the person's own tap
-/// or hidden command, so a refused notice goes to their private chat.
-pub(crate) fn send_group_member_notice<Actions: ActionSink>(
+/// Tells `user_id` about a recorded payment without showing it to the group.
+/// Telegram lets a bot that is not an admin there do that only within 15
+/// seconds of the person's own tap or hidden command, so a refused notice
+/// goes to their private chat. They may never have opened one. The credits
+/// are already theirs, so that is logged instead of failing the payment.
+pub(crate) fn send_group_payment_notice<Actions: ActionSink>(
     actions: &mut Actions,
     mut message: SendMessage,
     user_id: i64,
-) -> Result<ActionReceipt, Actions::Error> {
+) -> Result<(), Actions::Error> {
     let notice = personal_topup_action(
         TelegramAction::SendMessage(message.clone()),
         "group",
         user_id,
         None,
     );
-    match actions.execute(notice) {
+    let group_error = match actions.execute(notice) {
+        Err(error) if actions.is_permanent_failure(&error) => error,
+        result => return result.map(|_receipt| ()),
+    };
+    message.chat_id = ChatId(user_id);
+    match actions.execute(TelegramAction::SendMessage(message)) {
         Err(error) if actions.is_permanent_failure(&error) => {
-            message.chat_id = ChatId(user_id);
-            actions.execute(TelegramAction::SendMessage(message))
+            eprintln!(
+                "payment notice not delivered: the group: {group_error}; the private chat: {error}"
+            );
+            Ok(())
         }
-        result => result,
+        result => result.map(|_receipt| ()),
     }
 }
 
@@ -2122,10 +2131,12 @@ where
             ));
         };
         let message = SendMessage::new(ChatId(chat_id), &text);
-        let _receipt = if group_notice {
-            send_group_member_notice(&mut self.actions, message, notice_user_id)
+        if group_notice {
+            send_group_payment_notice(&mut self.actions, message, notice_user_id)
         } else {
-            self.actions.execute(TelegramAction::SendMessage(message))
+            self.actions
+                .execute(TelegramAction::SendMessage(message))
+                .map(|_receipt| ())
         }
         .map_err(DispatchError::Action)?;
         Ok(DispatchOutcome::Handled)
@@ -5347,20 +5358,30 @@ where
                     "lightning invoice user_id={user_id} pack={}: {error}",
                     pack.id
                 ));
-                if let Some(source) = self.market_price_source.as_mut()
-                    && let Err(error) = source.take_selection(claim_key.as_str())
-                {
-                    self.state_diagnostics
-                        .push(format!("lightning invoice claim release failed: {error}"));
-                }
+                self.release_lightning_claim(&claim_key);
                 return self.answer_callback_alert(callback_id, lightning_invoice_failed(locale));
             }
         };
         let message = lightning_invoice_message(chat_id, &pack, &invoice, locale);
         if context.chat_type != "private" {
-            self.actions
-                .execute(context.personal_action(TelegramAction::SendMessage(message)))
-                .map_err(DispatchError::Action)?;
+            let sent = self
+                .actions
+                .execute(context.personal_action(TelegramAction::SendMessage(message)));
+            if let Err(error) = sent {
+                // Nobody saw this invoice, so the next tap must make another.
+                self.release_lightning_claim(&claim_key);
+                if !self.actions.is_permanent_failure(&error) {
+                    return Err(DispatchError::Action(error));
+                }
+                eprintln!("group Lightning invoice refused: {error}");
+                // The tap can be too old for an answer as well.
+                if let Err(error) =
+                    self.answer_callback_alert(callback_id, lightning_invoice_failed(locale))
+                {
+                    eprintln!("group Lightning invoice alert failed: {error}");
+                }
+                return Ok(DispatchOutcome::Handled);
+            }
             self.answer_callback_best_effort(callback_id);
             return Ok(DispatchOutcome::Handled);
         }
@@ -5410,6 +5431,15 @@ where
                 .map_err(DispatchError::Action)?;
         }
         Ok(DispatchOutcome::Handled)
+    }
+
+    fn release_lightning_claim(&mut self, claim_key: &str) {
+        if let Some(source) = self.market_price_source.as_mut()
+            && let Err(error) = source.take_selection(claim_key)
+        {
+            self.state_diagnostics
+                .push(format!("lightning invoice claim release failed: {error}"));
+        }
     }
 
     /// Puts the Stars payment link on a top-up menu, so the first tap opens
@@ -26965,6 +26995,94 @@ mod tests {
             } else {
                 assert!(bot.actions.0.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn a_payment_result_nobody_accepts_does_not_fail_the_recorded_payment() {
+        let records = Rc::new(RefCell::new(Vec::new()));
+        let mut bot = dispatcher().with_payment_sink(Box::new(Payments {
+            result: Ok(StarPaymentReceipt {
+                inserted: true,
+                user_balance: 5300,
+            }),
+            records: Rc::clone(&records),
+        }));
+        bot.actions = failing_actions(ActionKind::Any, 2, "synthetic permanent failure", true);
+        let update = successful_payment_update_in_chat("p50", 42, 25, Some("en"), "supergroup");
+        assert_eq!(bot.dispatch(update), Ok(DispatchOutcome::Handled));
+        assert_eq!(records.borrow().len(), 1);
+        assert!(matches!(
+            bot.actions.0.as_slice(),
+            [
+                TelegramAction::Ephemeral { .. },
+                TelegramAction::SendMessage(_)
+            ]
+        ));
+    }
+
+    /// Telegram takes a group invoice only within 15 seconds of the tap when
+    /// the bot is not an admin. The person must be able to tap again.
+    #[test]
+    fn a_group_invoice_telegram_refuses_can_be_requested_again() {
+        let refused = "synthetic permanent failure";
+        for (kind, refusals, error, first, alerted) in [
+            (
+                ActionKind::Ephemeral,
+                1,
+                refused,
+                Ok(DispatchOutcome::Handled),
+                true,
+            ),
+            // The tap is too old for the alert too.
+            (
+                ActionKind::Any,
+                2,
+                refused,
+                Ok(DispatchOutcome::Handled),
+                false,
+            ),
+            (
+                ActionKind::Ephemeral,
+                1,
+                "synthetic timeout",
+                Err(DispatchError::Action("synthetic timeout")),
+                false,
+            ),
+        ] {
+            let stored = Rc::new(RefCell::new(HashMap::new()));
+            let mut bot = lightning_dispatcher(
+                failing_actions(kind, refusals, error, false),
+                Some(FakeLightningCheckout::default()),
+            )
+            .with_market_price_source(Box::new(SelectableMarketPrices {
+                initial: market_selection_load(None),
+                candidate: market_candidate_quote(),
+                stored: Rc::clone(&stored),
+                selected: Rc::new(RefCell::new(Vec::new())),
+            }));
+            assert_eq!(
+                bot.dispatch(ephemeral_topup_callback("topup:ln:p50", 88, 88)),
+                first
+            );
+            assert!(stored.borrow().is_empty());
+            let failed = lightning_invoice_failed(bot_core::locale::Locale::En).to_owned();
+            let alerts = if alerted {
+                vec![(failed, true)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(callback_alerts(&bot.actions.0), alerts);
+
+            assert_eq!(
+                bot.dispatch(ephemeral_topup_callback("topup:ln:p50", 88, 88)),
+                Ok(DispatchOutcome::Handled)
+            );
+            assert!(bot.actions.0.iter().any(|action| matches!(
+                action,
+                TelegramAction::Ephemeral { action, .. }
+                    if matches!(action.as_ref(), TelegramAction::SendMessage(_))
+            )));
         }
     }
 

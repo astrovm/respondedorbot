@@ -25,7 +25,6 @@ const ITCRM_URL: &str =
     "https://www.bcra.gob.ar/archivos/Pdfs/PublicacionesEstadisticas/itcrm-serie.xlsx";
 const TTL: i64 = 300;
 const ITCRM_CACHE_TTL_SECONDS: i64 = 1_800;
-const ITCRM_LATEST_KEY: &str = "latest_itcrm_details:v2";
 const ITCRM_DAILY_HISTORY_KEY: &str = "itcrm_daily_history:v2";
 /// The whole ITCRM series, for long `/dolar` periods and for when BCRA's site
 /// fails. BCRA adds a day at a time, so a day-old copy is fresh enough, and an
@@ -591,13 +590,16 @@ pub fn load_dollar_references<T: BcraTransport, C: RequestCache>(
     let items = list.as_ref().map(items).unwrap_or_default();
     let variables = latest(&items);
     let bands = bands(transport, cache, &items, now, &mut diagnostics);
-    let mut indices = None;
-    let itcrm = itcrm(transport, cache, now, &mut indices, &mut diagnostics);
-    persist_market(cache, &variables, itcrm.as_ref(), now, &mut diagnostics);
     let today = ba_day(now);
+    let indices = itcrm_series(transport, cache, now, &mut diagnostics);
+    let itcrm = indices
+        .as_ref()
+        .and_then(|values| latest_itcrm(values, today, &mut diagnostics));
+    persist_market(cache, &variables, itcrm.as_ref(), now, &mut diagnostics);
     let tcrm_100 = calculate_tcrm(&variables, itcrm.as_ref(), today);
     let tcrm_100_rejected = tcrm_100.is_none() && tcrm_rejected(&variables, itcrm.as_ref(), today);
     let tcrm_100_previous_day = if tcrm_100.is_some()
+        && let Some(indices) = &indices
         && tcrm_history(cache, now.saturating_sub(86_400), &mut diagnostics).is_none()
     {
         tcrm_daily_baseline(transport, cache, &items, indices, now, &mut diagnostics)
@@ -667,11 +669,12 @@ fn cell_number(value: &Data) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 fn parse_workbook(bytes: &[u8]) -> Result<BTreeMap<i64, f64>, String> {
-    let mut book = Xlsx::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let unreadable = |error| format!("ITCRM workbook: {error}");
+    let mut book = Xlsx::new(Cursor::new(bytes)).map_err(unreadable)?;
     let range = book
         .worksheet_range_at(0)
         .ok_or_else(|| "ITCRM workbook has no sheet".to_owned())?
-        .map_err(|e| e.to_string())?;
+        .map_err(unreadable)?;
     let mut out = BTreeMap::new();
     for row in range.rows() {
         if let (Some(day), Some(value)) = (
@@ -687,56 +690,26 @@ fn parse_workbook(bytes: &[u8]) -> Result<BTreeMap<i64, f64>, String> {
         Ok(out)
     }
 }
-fn itcrm<T: BcraTransport, C: RequestCache>(
-    transport: &T,
-    cache: &mut C,
-    now: i64,
-    history: &mut Option<BTreeMap<i64, f64>>,
+/// The newest ITCRM value up to `today`, ignoring any later date.
+fn latest_itcrm(
+    values: &BTreeMap<i64, f64>,
+    today: i64,
     d: &mut Vec<String>,
 ) -> Option<ItcrmDetails> {
-    let today = ba_day(now);
-    let result = if let Some(v) = read(cache, ITCRM_LATEST_KEY, d)
-        && let Some(value) = number(v.get("value")).filter(|value| *value > 0.0)
-        && let Some(date) = v.get("date").and_then(Value::as_str)
-        && parse_date(date).is_some_and(|date| date <= today)
-    {
-        ItcrmDetails {
-            value,
-            date: date.to_owned(),
-        }
-    } else {
-        let values = itcrm_series(transport, cache, now, d)?;
-        let result = values
-            .range(..=today)
-            .next_back()
-            .map(|(day, value)| ItcrmDetails {
-                value: *value,
-                date: display(*day),
-            });
-        *history = Some(values);
-        let result = result?;
-        if let Err(error) = cache.set(
-            ITCRM_LATEST_KEY,
-            &json!({"value":result.value,"date":result.date}).to_string(),
-            ITCRM_CACHE_TTL_SECONDS,
-        ) {
-            d.push(format!(
-                "could not write BCRA cache {ITCRM_LATEST_KEY}: {error}"
-            ));
-        }
-        result
-    };
-    if let Some(age) = parse_date(&result.date).map(|day| today - day)
-        && age > ITCRM_MAX_GAP_DAYS
-    {
-        d.push(format!(
-            "ITCRM data is {age} days old (latest {})",
-            result.date
-        ));
+    let (day, value) = values.range(..=today).next_back()?;
+    let date = display(*day);
+    let age = today - day;
+    if age > ITCRM_MAX_GAP_DAYS {
+        d.push(format!("ITCRM data is {age} days old (latest {date})"));
     }
-    Some(result)
+    Some(ItcrmDetails {
+        value: *value,
+        date,
+    })
 }
 
+/// The last 32 days of ITCRM. Every download attempt renews the daily key, so
+/// BCRA is asked at most once per half hour, whoever asks.
 fn itcrm_series<T: BcraTransport, C: RequestCache>(
     transport: &T,
     cache: &mut C,
@@ -746,17 +719,27 @@ fn itcrm_series<T: BcraTransport, C: RequestCache>(
     if let Some(cached) = read(cache, ITCRM_DAILY_HISTORY_KEY, d) {
         let values = series(&cached);
         if !values.is_empty() {
+            // Each reader repeats the failure, so a command that asked BCRA
+            // first cannot hide an outage from the refresh worker.
+            d.extend(
+                cached
+                    .get("failure")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            );
             return Some(values);
         }
     }
-    download_itcrm(transport, cache, now, d)
+    let copy = itcrm_copy(cache, d);
+    download_itcrm(transport, cache, copy, now, d)
 }
 
 /// Downloads the ITCRM workbook and keeps the whole series, or answers with
-/// the last copy when BCRA fails.
+/// `copy`, the last one kept, when BCRA fails.
 fn download_itcrm<T: BcraTransport, C: RequestCache>(
     transport: &T,
     cache: &mut C,
+    copy: Option<(i64, BTreeMap<i64, f64>)>,
     now: i64,
     d: &mut Vec<String>,
 ) -> Option<BTreeMap<i64, f64>> {
@@ -770,7 +753,7 @@ fn download_itcrm<T: BcraTransport, C: RequestCache>(
                 parse_workbook(&response.body)
             }
         });
-    let values = match downloaded {
+    let (values, failure) = match downloaded {
         Ok(values) => {
             let pairs = values
                 .iter()
@@ -785,10 +768,10 @@ fn download_itcrm<T: BcraTransport, C: RequestCache>(
                     "could not write BCRA cache {ITCRM_FULL_HISTORY_KEY}: {error}"
                 ));
             }
-            values
+            (values, None)
         }
         Err(error) => {
-            let Some((timestamp, values)) = itcrm_copy(cache, d) else {
+            let Some((timestamp, values)) = copy else {
                 d.push(error);
                 return None;
             };
@@ -796,13 +779,13 @@ fn download_itcrm<T: BcraTransport, C: RequestCache>(
             let message = format!("{error}, using the copy from {} hours ago", age / 3_600);
             if age < ITCRM_REPORT_AFTER_SECONDS {
                 eprintln!("{message}");
+                (values, None)
             } else {
-                d.push(message);
+                d.push(message.clone());
+                (values, Some(message))
             }
-            values
         }
     };
-    // Kept after a failure too, so replies do not each wait for BCRA.
     let rows = values
         .iter()
         .rev()
@@ -811,7 +794,7 @@ fn download_itcrm<T: BcraTransport, C: RequestCache>(
         .collect::<Vec<_>>();
     if let Err(error) = cache.set(
         ITCRM_DAILY_HISTORY_KEY,
-        &json!({"results":[{"detalle":rows}]}).to_string(),
+        &json!({"results":[{"detalle":rows}],"failure":failure}).to_string(),
         ITCRM_CACHE_TTL_SECONDS,
     ) {
         d.push(format!(
@@ -849,7 +832,8 @@ fn itcrm_copy<C: RequestCache>(
     (!values.is_empty()).then_some((timestamp, values))
 }
 
-/// The whole ITCRM series since 1997. A stale copy serves when BCRA fails.
+/// The whole ITCRM series since 1997. An old copy serves when BCRA fails, and
+/// while the daily key shows that BCRA was asked in the last half hour.
 fn full_itcrm_series<T: BcraTransport, C: RequestCache>(
     transport: &T,
     cache: &mut C,
@@ -858,11 +842,12 @@ fn full_itcrm_series<T: BcraTransport, C: RequestCache>(
 ) -> Option<BTreeMap<i64, f64>> {
     match itcrm_copy(cache, d) {
         Some((timestamp, values))
-            if now.saturating_sub(timestamp) < ITCRM_FULL_HISTORY_FRESH_SECONDS =>
+            if now.saturating_sub(timestamp) < ITCRM_FULL_HISTORY_FRESH_SECONDS
+                || read(cache, ITCRM_DAILY_HISTORY_KEY, d).is_some() =>
         {
             Some(values)
         }
-        _ => download_itcrm(transport, cache, now, d),
+        copy => download_itcrm(transport, cache, copy, now, d),
     }
 }
 
@@ -952,7 +937,7 @@ fn tcrm_daily_baseline<T: BcraTransport, C: RequestCache>(
     transport: &T,
     cache: &mut C,
     variables: &[&Map<String, Value>],
-    indices: Option<BTreeMap<i64, f64>>,
+    indices: &BTreeMap<i64, f64>,
     now: i64,
     d: &mut Vec<String>,
 ) -> Option<f64> {
@@ -964,7 +949,6 @@ fn tcrm_daily_baseline<T: BcraTransport, C: RequestCache>(
         now,
         d,
     )?);
-    let indices = indices.or_else(|| itcrm_series(transport, cache, now, d))?;
     // Daily observations carry forward across weekends and holidays.
     let day = ba_day(now.saturating_sub(86_400));
     let (wholesale_day, wholesale) = wholesale.range(..=day).next_back()?;
@@ -1112,7 +1096,8 @@ pub fn load_bcra<T: BcraTransport, C: RequestCache>(
     let vars = list.as_ref().map(items).unwrap_or_default();
     let bands = bands(transport, cache, &vars, now, &mut diagnostics);
     let country_risk = risk(transport, cache, now, &mut diagnostics);
-    let itcrm = itcrm(transport, cache, now, &mut None, &mut diagnostics);
+    let itcrm = itcrm_series(transport, cache, now, &mut diagnostics)
+        .and_then(|values| latest_itcrm(&values, ba_day(now), &mut diagnostics));
     persist_market(cache, &variables, itcrm.as_ref(), now, &mut diagnostics);
     let snapshot = BcraSnapshot {
         variables,
@@ -1142,6 +1127,7 @@ mod tests {
     #[derive(Default)]
     struct Cache {
         values: HashMap<String, String>,
+        ttls: HashMap<String, i64>,
         fail_sets: bool,
         fail_gets: bool,
     }
@@ -1154,11 +1140,12 @@ mod tests {
                 Ok(self.values.get(k).cloned())
             }
         }
-        fn set(&mut self, k: &str, v: &str, _: i64) -> Result<(), Self::Error> {
+        fn set(&mut self, k: &str, v: &str, ttl: i64) -> Result<(), Self::Error> {
             if self.fail_sets {
                 return Err("synthetic cache write failure");
             }
             self.values.insert(k.to_owned(), v.to_owned());
+            self.ttls.insert(k.to_owned(), ttl);
             Ok(())
         }
 
@@ -1418,29 +1405,100 @@ mod tests {
             let transport = Transport {
                 responses: RefCell::new(VecDeque::from([failed(), failed()])),
             };
-            let mut d = Vec::new();
-            let mut history = None;
-            let expected = Some(ItcrmDetails {
-                value: 82.5,
-                date: "21/12/26".to_owned(),
-            });
-            assert_eq!(
-                itcrm(&transport, &mut cache, now, &mut history, &mut d),
-                expected
-            );
-            assert_eq!(history, Some(BTreeMap::from([(copy_day, 82.5)])));
-            assert_eq!(d, Vec::from_iter(reported.map(str::to_owned)), "{age}");
             // The next replies use the copy without waiting for BCRA again.
-            assert_eq!(
-                itcrm(&transport, &mut cache, now, &mut None, &mut d),
-                expected
-            );
-            assert_eq!(
-                itcrm_series(&transport, &mut cache, now, &mut d),
-                Some(BTreeMap::from([(copy_day, 82.5)]))
-            );
+            for _ in 0..2 {
+                let mut d = Vec::new();
+                assert_eq!(
+                    itcrm_series(&transport, &mut cache, now, &mut d),
+                    Some(BTreeMap::from([(copy_day, 82.5)]))
+                );
+                assert_eq!(d, Vec::from_iter(reported.map(str::to_owned)), "{age}");
+            }
             assert_eq!(transport.responses.borrow().len(), 1);
+            // A failure keeps the copy's own age, and is tried again later.
+            assert_eq!(
+                cache.ttls,
+                HashMap::from([(ITCRM_DAILY_HISTORY_KEY.to_owned(), 1_800)])
+            );
         }
+    }
+
+    fn cache_itcrm(cache: &mut Cache, date: &str, value: f64) {
+        cache.values.insert(
+            ITCRM_DAILY_HISTORY_KEY.to_owned(),
+            json!({"results":[{"detalle":[{"fecha":date,"valor":value}]}]}).to_string(),
+        );
+    }
+
+    /// Every source answers except the ITCRM workbook, as in December 2026.
+    #[derive(Default)]
+    struct ItcrmOutage {
+        downloads: std::cell::Cell<usize>,
+    }
+
+    impl BcraTransport for ItcrmOutage {
+        fn get(&self, request: &BcraRequest) -> Result<HttpResponse, TransportFailureKind> {
+            match request {
+                BcraRequest::Variables => response(json!({"results":[{
+                    "categoria":"Principales Variables", "idVariable":5,
+                    "descripcion":"Tipo de cambio mayorista",
+                    "ultFechaInformada":"2026-12-22", "ultValorInformado":1450.0
+                }]})),
+                BcraRequest::Itcrm => {
+                    self.downloads.set(self.downloads.get() + 1);
+                    Err(TransportFailureKind::Timeout)
+                }
+                _ => response(json!({"results":[{"detalle":[
+                    {"fecha":"2026-12-16","valor":1400.0}
+                ]}]})),
+            }
+        }
+    }
+
+    fn cache_with_itcrm_copy(now: i64, age: i64) -> Cache {
+        let mut cache = Cache::default();
+        let first = days_from_civil(2026, 12, 15);
+        cache.values.insert(
+            ITCRM_FULL_HISTORY_KEY.to_owned(),
+            json!({"timestamp": now - age, "data": [[first, 80.0], [first + 6, 82.5]]}).to_string(),
+        );
+        cache
+    }
+
+    #[test]
+    fn commands_during_a_long_outage_do_not_hide_it_from_the_refresh_worker() {
+        let now = days_from_civil(2026, 12, 23) * 86_400 + 15 * 3_600;
+        let mut cache = cache_with_itcrm_copy(now, 49 * 3_600);
+        let transport = ItcrmOutage::default();
+        // A person asks for a week, then the worker runs twice.
+        let _baselines = load_dollar_baselines(&transport, &mut cache, now - 7 * 86_400, now);
+        for minutes in [1, 2] {
+            let load = load_dollar_references(&transport, &mut cache, now + minutes * 60);
+            assert_eq!(
+                load.diagnostics,
+                ["ITCRM transport Timeout, using the copy from 49 hours ago"]
+            );
+            assert_eq!(load.itcrm.map(|itcrm| itcrm.value), Some(82.5));
+        }
+        assert_eq!(transport.downloads.get(), 1);
+    }
+
+    #[test]
+    fn long_periods_do_not_wait_again_for_a_download_that_just_failed() {
+        let now = days_from_civil(2026, 12, 23) * 86_400 + 15 * 3_600;
+        let mut cache = cache_with_itcrm_copy(now, 30 * 3_600);
+        let transport = ItcrmOutage::default();
+        for _ in 0..3 {
+            let references = load_dollar_references(&transport, &mut cache, now);
+            assert_eq!(references.tcrm_100, Some(1450.0 * 100.0 / 82.5));
+            let baselines = load_dollar_baselines(&transport, &mut cache, now - 7 * 86_400, now);
+            assert_eq!(baselines.tcrm_100, Some(1400.0 * 100.0 / 80.0));
+        }
+        assert_eq!(transport.downloads.get(), 1);
+        // Half an hour later the daily key is gone and BCRA is asked again.
+        cache.values.remove(ITCRM_DAILY_HISTORY_KEY);
+        let _baselines = load_dollar_baselines(&transport, &mut cache, now - 7 * 86_400, now);
+        assert_eq!(transport.downloads.get(), 2);
     }
 
     #[test]
@@ -1503,14 +1561,10 @@ mod tests {
                 ]}]}})
                 .to_string(),
             );
-            cache.values.insert(
-                ITCRM_DAILY_HISTORY_KEY.to_owned(),
-                json!({"results":[{"detalle":[
-                    {"fecha":date,"valor":index},
-                    {"fecha":"2024-09-02","valor":250.0}
-                ]}]})
-                .to_string(),
-            );
+            let indices = BTreeMap::from([
+                (parse_date(date).unwrap_or_default(), index),
+                (days_from_civil(2024, 9, 2), 250.0),
+            ]);
             let transport = Transport {
                 responses: RefCell::new(VecDeque::new()),
             };
@@ -1520,7 +1574,7 @@ mod tests {
                     &transport,
                     &mut cache,
                     &variables,
-                    None,
+                    &indices,
                     now,
                     &mut diagnostics
                 ),
@@ -1587,7 +1641,17 @@ mod tests {
                 load.itcrm.as_ref().map(|details| details.value),
                 Some(1250.75)
             );
-            assert_eq!(cache.values.contains_key(ITCRM_LATEST_KEY), !offline);
+            assert_eq!(
+                (
+                    cache.ttls.get(ITCRM_DAILY_HISTORY_KEY),
+                    cache.ttls.get(ITCRM_FULL_HISTORY_KEY)
+                ),
+                if offline {
+                    (None, None)
+                } else {
+                    (Some(&1_800), Some(&(14 * 86_400)))
+                }
+            );
             assert_eq!(load.tcrm_100, Some(1450.0 * 100.0 / 1250.75));
             assert_eq!(load.diagnostics.is_empty(), !offline);
             latest_itcrm = load.itcrm;
@@ -1647,11 +1711,10 @@ mod tests {
             };
             let mut diagnostics = Vec::new();
             assert!(
-                itcrm(
+                itcrm_series(
                     &transport,
                     &mut Cache::default(),
                     1_788_321_600,
-                    &mut None,
                     &mut diagnostics
                 )
                 .is_none()
@@ -1663,63 +1726,40 @@ mod tests {
             responses: RefCell::new(VecDeque::new()),
         };
         let mut cache = Cache::default();
-        cache.values.insert(
-            ITCRM_LATEST_KEY.to_owned(),
-            json!({"value": 1250.75, "date": "02/09/26"}).to_string(),
-        );
+        cache_itcrm(&mut cache, "2026-09-02", 1250.75);
         let mut diagnostics = Vec::new();
         assert_eq!(
-            itcrm(
-                &transport,
-                &mut cache,
-                1_788_321_600,
-                &mut None,
-                &mut diagnostics
-            ),
-            Some(ItcrmDetails {
-                value: 1250.75,
-                date: "02/09/26".to_owned(),
-            })
+            itcrm_series(&transport, &mut cache, 1_788_321_600, &mut diagnostics),
+            Some(BTreeMap::from([(days_from_civil(2026, 9, 2), 1250.75)]))
         );
         assert!(diagnostics.is_empty());
     }
 
     #[test]
-    fn current_itcrm_excludes_future_and_malformed_cached_details() {
+    fn current_itcrm_excludes_future_cached_values() {
         let now = days_from_civil(2024, 9, 1) * 86_400 + 15 * 3600;
-        for latest in [
-            None,
-            Some(json!({"date":"2024-09-02","value":250.0})),
-            Some(json!({"value":125.0})),
-        ] {
-            let mut cache = Cache::default();
-            cache.values.insert(python_request_cache_key(&arguments(&BcraRequest::Variables).unwrap_or_default()),
-                json!({"timestamp":now,"data":{"results":[{
-                    "categoria":"Principales Variables", "idVariable":5,
-                    "descripcion":"Tipo de cambio mayorista", "ultFechaInformada":"2024-08-30", "ultValorInformado":1000.0
-                }]}}).to_string());
-            if let Some(latest) = latest {
-                cache
-                    .values
-                    .insert(ITCRM_LATEST_KEY.to_owned(), latest.to_string());
-            }
-            cache.values.insert(
-                ITCRM_DAILY_HISTORY_KEY.to_owned(),
-                json!({"results":[{"detalle":[
-                    {"fecha":"2024-08-30","valor":125.0}, {"fecha":"2024-09-02","valor":250.0}
-                ]}]})
-                .to_string(),
-            );
-            cache.values.insert(python_request_cache_key(&arguments(&BcraRequest::Series { id: 5, limit: 32 }).unwrap_or_default()),
-                json!({"timestamp":now,"data":{"results":[{"detalle":[{"fecha":"2024-08-30","valor":1000.0}]}]}}).to_string());
-            let transport = Transport {
-                responses: RefCell::new(VecDeque::new()),
-            };
-            let load = load_dollar_references(&transport, &mut cache, now);
-            assert_eq!(load.tcrm_100, Some(800.0));
-            assert_eq!(load.tcrm_100_previous_day, Some(800.0));
-            assert!(load.diagnostics.is_empty(), "{:?}", load.diagnostics);
-        }
+        let mut cache = Cache::default();
+        cache.values.insert(python_request_cache_key(&arguments(&BcraRequest::Variables).unwrap_or_default()),
+            json!({"timestamp":now,"data":{"results":[{
+                "categoria":"Principales Variables", "idVariable":5,
+                "descripcion":"Tipo de cambio mayorista", "ultFechaInformada":"2024-08-30", "ultValorInformado":1000.0
+            }]}}).to_string());
+        cache.values.insert(
+            ITCRM_DAILY_HISTORY_KEY.to_owned(),
+            json!({"results":[{"detalle":[
+                {"fecha":"2024-08-30","valor":125.0}, {"fecha":"2024-09-02","valor":250.0}
+            ]}]})
+            .to_string(),
+        );
+        cache.values.insert(python_request_cache_key(&arguments(&BcraRequest::Series { id: 5, limit: 32 }).unwrap_or_default()),
+            json!({"timestamp":now,"data":{"results":[{"detalle":[{"fecha":"2024-08-30","valor":1000.0}]}]}}).to_string());
+        let transport = Transport {
+            responses: RefCell::new(VecDeque::new()),
+        };
+        let load = load_dollar_references(&transport, &mut cache, now);
+        assert_eq!(load.tcrm_100, Some(800.0));
+        assert_eq!(load.tcrm_100_previous_day, Some(800.0));
+        assert!(load.diagnostics.is_empty(), "{:?}", load.diagnostics);
     }
 
     #[test]
@@ -1933,10 +1973,7 @@ mod tests {
             ])),
         };
         let mut cache = Cache::default();
-        cache.values.insert(
-            ITCRM_LATEST_KEY.to_owned(),
-            json!({"value":100.0,"date":"19/09/25"}).to_string(),
-        );
+        cache_itcrm(&mut cache, "2025-09-19", 100.0);
 
         cache.values.insert(
             "bcra_currency_band_limits".to_owned(),
@@ -2121,17 +2158,15 @@ mod tests {
             let mut cache = Cache::default();
             let mut diagnostics = Vec::new();
             assert_eq!(
-                itcrm(
-                    &transport,
-                    &mut cache,
-                    1_788_321_600,
-                    &mut None,
-                    &mut diagnostics
-                ),
+                itcrm_series(&transport, &mut cache, 1_788_321_600, &mut diagnostics),
                 None
             );
             assert_eq!(diagnostics.len(), 1);
-            assert!(!cache.values.contains_key(ITCRM_LATEST_KEY));
+            assert!(
+                diagnostics[0].starts_with("ITCRM workbook"),
+                "{diagnostics:?}"
+            );
+            assert!(cache.values.is_empty(), "{:?}", cache.values);
         }
         Ok(())
     }
@@ -2311,17 +2346,10 @@ mod tests {
     fn stale_itcrm_reports_a_diagnostic_and_refuses_to_mix_distant_dates_for_tcrm_100() {
         let now = days_from_civil(2026, 12, 8) * 86_400 + 15 * 3_600;
         // Boundary: 14 days old is accepted without diagnostics; 15 days old is stale.
-        for (date, expect_diagnostic) in [("24/11/26", false), ("23/11/26", true)] {
-            let mut cache = Cache::default();
-            cache.values.insert(
-                ITCRM_LATEST_KEY.to_owned(),
-                json!({"value": 85.42, "date": date}).to_string(),
-            );
-            let transport = Transport {
-                responses: RefCell::new(VecDeque::new()),
-            };
+        for (day, date, expect_diagnostic) in [(24, "24/11/26", false), (23, "23/11/26", true)] {
+            let values = BTreeMap::from([(days_from_civil(2026, 11, day), 85.42)]);
             let mut diagnostics = Vec::new();
-            let details = itcrm(&transport, &mut cache, now, &mut None, &mut diagnostics);
+            let details = latest_itcrm(&values, ba_day(now), &mut diagnostics);
             assert_eq!(
                 details,
                 Some(ItcrmDetails {
@@ -2412,10 +2440,7 @@ mod tests {
 
         // Transient /monetarias outage with fresh ITCRM preserves cached TCRM 100.
         let mut cache = Cache::default();
-        cache.values.insert(
-            ITCRM_LATEST_KEY.to_owned(),
-            json!({"value": fresh_itcrm.value, "date": fresh_itcrm.date}).to_string(),
-        );
+        cache_itcrm(&mut cache, "2026-12-04", fresh_itcrm.value);
         cache.values.insert(
             TCRM_100_KEY.to_owned(),
             json!({"timestamp": now - 300, "data": 1971.61}).to_string(),
@@ -2489,10 +2514,7 @@ mod tests {
                 key.clone(),
                 json!({"timestamp":now,"data":{"results":[{"detalle":[{"fecha":wholesale_date,"valor":1600.0}]}]}}).to_string(),
             );
-            cache.values.insert(
-                ITCRM_DAILY_HISTORY_KEY.to_owned(),
-                json!({"results":[{"detalle":[{"fecha":itcrm_date,"valor":80.0}]}]}).to_string(),
-            );
+            let indices = BTreeMap::from([(parse_date(itcrm_date).unwrap_or_default(), 80.0)]);
             let transport = Transport {
                 responses: RefCell::new(VecDeque::new()),
             };
@@ -2502,7 +2524,7 @@ mod tests {
                     &transport,
                     &mut cache,
                     &variables,
-                    None,
+                    &indices,
                     now,
                     &mut diagnostics
                 ),
