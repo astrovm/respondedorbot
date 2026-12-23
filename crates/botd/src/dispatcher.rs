@@ -4714,20 +4714,11 @@ where
                 })
                 .transpose();
             let callback_id = context.callback_id.as_deref();
-            match opened {
-                Err(error) if self.actions.is_private_message_refusal(&error) => {
-                    self.answer_refused_tap(
-                        "top-up menu",
-                        &error,
-                        callback_id,
-                        topup_menu_refused(locale),
-                    );
-                }
-                result => {
-                    result.map_err(DispatchError::Action)?;
-                    self.answer_callback_best_effort(callback_id);
-                }
+            if let Err(error) = opened {
+                let text = topup_menu_refused(locale);
+                return self.answer_failed_tap("top-up menu", error, callback_id, text);
             }
+            self.answer_callback_best_effort(callback_id);
             return Ok(DispatchOutcome::Handled);
         }
         if context.data == "topup:close" || context.data.starts_with("chg:close:") {
@@ -5391,16 +5382,8 @@ where
             Err(error) => {
                 let unsent = serde_json::json!(invoice).to_string();
                 self.save_invoice_claim(&claim_key, &invoice.charge_id, &unsent);
-                if !self.actions.is_private_message_refusal(&error) {
-                    return Err(DispatchError::Action(error));
-                }
-                self.answer_refused_tap(
-                    "Lightning invoice",
-                    &error,
-                    callback_id,
-                    lightning_invoice_failed(locale),
-                );
-                return Ok(DispatchOutcome::Handled);
+                let text = lightning_invoice_failed(locale);
+                return self.answer_failed_tap("Lightning invoice", error, callback_id, text);
             }
         };
         if !private {
@@ -5537,19 +5520,27 @@ where
         Ok(DispatchOutcome::Handled)
     }
 
-    /// A group refuses a personal message when the tap is too old and the bot
-    /// is not an admin there. The next tap can work, so the person is told.
-    fn answer_refused_tap(
+    /// Tells the person when Telegram rejects what their tap asked for. A
+    /// group refuses a private message when the tap is too old and the bot is
+    /// not an admin there, so the next tap can work. Any other failure is
+    /// returned, for a retry or for the admin.
+    fn answer_failed_tap(
         &mut self,
         what: &str,
-        error: &Actions::Error,
+        error: Actions::Error,
         callback_id: Option<&str>,
         text: &str,
-    ) {
-        eprintln!("group {what} refused: {error}");
-        if let Err(error) = self.answer_callback_alert(callback_id, text) {
-            eprintln!("group {what} alert failed: {error}");
+    ) -> NativeDispatchResult<Config, Actions, Random> {
+        if self.actions.is_permanent_failure(&error) {
+            eprintln!("{what} rejected: {error}");
+            if let Err(error) = self.answer_callback_alert(callback_id, text) {
+                eprintln!("{what} alert failed: {error}");
+            }
         }
+        if self.actions.is_private_message_refusal(&error) {
+            return Ok(DispatchOutcome::Handled);
+        }
+        Err(DispatchError::Action(error))
     }
 
     /// Admins are never treated as banned, so a ban left from before they
@@ -26978,8 +26969,10 @@ mod tests {
             assert_eq!(bot.dispatch(tap()), Ok(DispatchOutcome::Handled));
             assert_eq!(topup_wire(&bot.actions.0)[1].0, "sendMessage");
         }
-        // Another tap does not help these, so they stay failures.
+        // The admin must hear about any other rejection, and a timeout is
+        // retried before the person hears anything.
         let rejected = "synthetic permanent failure";
+        let text = "I couldn't open the menu. Tap the button again";
         for (chat_type, kind, error) in [
             ("supergroup", ActionKind::Ephemeral, "synthetic timeout"),
             ("supergroup", ActionKind::Ephemeral, rejected),
@@ -26990,7 +26983,9 @@ mod tests {
                 bot.dispatch(callback_update("topup:open", chat_type, Some("en"))),
                 Err(DispatchError::Action(error))
             );
-            assert_eq!(callback_alerts(&bot.actions.0), []);
+            let alerts = callback_alerts(&bot.actions.0);
+            let told = error == rejected;
+            assert_eq!(alerts, vec![(text.to_owned(), true); usize::from(told)]);
         }
     }
 
@@ -27375,7 +27370,7 @@ mod tests {
                 1,
                 "synthetic permanent failure",
                 Err(DispatchError::Action("synthetic permanent failure")),
-                false,
+                true,
             ),
         ] {
             let log = Rc::new(RefCell::new(Vec::new()));
