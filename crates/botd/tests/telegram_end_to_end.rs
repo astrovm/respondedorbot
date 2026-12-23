@@ -35,6 +35,11 @@ const TOOL_REPLY_PREFIX: &str = "La herramienta devolvió ";
 const POLL_PROMPT: &str = "e2e poll check";
 const POLL_REPLY: &str = "Listo, ahí va la encuesta";
 const STARTING_CREDITS: i32 = 1_000;
+/// The private chat that gets the operational alerts.
+const ADMIN_ID: i64 = 8_200_000_000_001;
+/// How long the fake Telegram takes to refuse a request, so a test can stop
+/// the bot while it waits.
+const REFUSAL_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 struct Recorded {
@@ -53,6 +58,8 @@ struct FakeState {
     fail_once: Mutex<Vec<String>>,
     /// Each request that failed on purpose, as its path and text.
     failed: Mutex<Vec<(String, String)>>,
+    /// Methods refused in a chat, with the status and Telegram's reason.
+    refused: Mutex<Vec<(&'static str, i64, u16, &'static str)>>,
 }
 
 impl FakeState {
@@ -78,6 +85,38 @@ impl FakeState {
             .flat_map(|method| self.telegram_calls(method))
             .filter(|body| body["chat_id"].as_i64() == Some(chat_id))
             .filter_map(|body| body["text"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn refuse(&self, method: &'static str, chat_id: i64, status: u16, reason: &'static str) {
+        if let Ok(mut refused) = self.refused.lock() {
+            refused.push((method, chat_id, status, reason));
+        }
+    }
+
+    fn refusal(&self, path: &str, body: &Value) -> Option<(u16, &'static str)> {
+        // Some methods send their parameters in the URL.
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let refused = self.refused.lock().ok()?;
+        refused
+            .iter()
+            .find(|(method, chat_id, _, _)| {
+                path.ends_with(method)
+                    && (body["chat_id"].as_i64() == Some(*chat_id)
+                        || query.contains(&format!("chat_id={chat_id}&")))
+            })
+            .map(|(_, _, status, reason)| (*status, *reason))
+    }
+
+    /// What the admin was told about this run's updates. The shared Redis can
+    /// hold failing updates that other tests left.
+    fn update_alerts(&self, first_update: i64) -> Vec<String> {
+        let run = (first_update / 100).to_string();
+        self.sent_texts(ADMIN_ID)
+            .iter()
+            .filter_map(|text| text.split_once(": Telegram update "))
+            .filter(|(_, failure)| failure.starts_with(&run))
+            .map(|(_, failure)| failure.to_owned())
             .collect()
     }
 }
@@ -181,13 +220,21 @@ fn serve_connection(stream: TcpStream, state: &FakeState) {
     let (status, content_type, response) = if failed {
         let error = json!({"ok": false, "error_code": 500, "description": "Internal Server Error"});
         (
-            "500 Internal Server Error",
+            "500 Internal Server Error".to_owned(),
+            "application/json",
+            error.to_string(),
+        )
+    } else if let Some((status, reason)) = state.refusal(&path, &body) {
+        thread::sleep(REFUSAL_DELAY);
+        let error = json!({"ok": false, "error_code": status, "description": reason});
+        (
+            format!("{status} Refused"),
             "application/json",
             error.to_string(),
         )
     } else {
         let (content_type, response) = route(&path, &body, state);
-        ("200 OK", content_type, response)
+        ("200 OK".to_owned(), content_type, response)
     };
     let _result = write!(
         writer,
@@ -430,6 +477,7 @@ fn start_bot(
         .env("REDIS_HOST", redis_host)
         .env("REDIS_PORT", redis_port)
         .env("BOT_INSTANCE_NAME", "synthetic-e2e")
+        .env("ADMIN_CHAT_ID", ADMIN_ID.to_string())
         // Anything that is not one of the fakes fails instead of leaving the machine.
         .env("HTTP_PROXY", "http://127.0.0.1:9")
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
@@ -439,13 +487,13 @@ fn start_bot(
     command.spawn().map(Bot)
 }
 
-fn help_button_press(update_id: i64, user_id: i64) -> Value {
+fn button_press(update_id: i64, user_id: i64, data: &str) -> Value {
     json!({
         "update_id": update_id,
         "callback_query": {
             "id": format!("synthetic-callback-{update_id}"),
             "chat_instance": "synthetic-instance",
-            "data": "help:ai",
+            "data": data,
             "from": {"id": user_id, "is_bot": false, "first_name": "Synthetic",
                 "language_code": "es"},
             "message": {
@@ -506,18 +554,6 @@ fn real_binary_answers_commands_buttons_and_ai_chat_then_shuts_down_cleanly() ->
         format!("synthetic rules\n{}", "synthetic context ".repeat(3_000)),
     )?;
     let mut bot = start_bot(&server, &workspace, &database_url, &redis_host, &redis_port)?;
-    exercise_main_flows(&server, &mut bot, &billing, user_id).map_err(|error| {
-        let log = std::fs::read_to_string(workspace.log()).unwrap_or_default();
-        format!("{error}\nbotd stderr:\n{log}").into()
-    })
-}
-
-fn exercise_main_flows(
-    server: &FakeServer,
-    bot: &mut Bot,
-    billing: &BillingRepository,
-    user_id: i64,
-) -> TestResult {
     // Update IDs only grow, like Telegram's, so a rerun is never mistaken for
     // updates the shared Redis already saw.
     let first_update = SystemTime::now()
@@ -525,8 +561,21 @@ fn exercise_main_flows(
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX / 100)
         })
-        * 10;
+        * 100;
+    let flows = exercise_main_flows(&server, &billing, user_id, first_update)
+        .and_then(|()| exercise_admin_alerts(&server, &mut bot, &billing, user_id, first_update));
+    flows.map_err(|error| {
+        let log = std::fs::read_to_string(workspace.log()).unwrap_or_default();
+        format!("{error}\nbotd stderr:\n{log}").into()
+    })
+}
 
+fn exercise_main_flows(
+    server: &FakeServer,
+    billing: &BillingRepository,
+    user_id: i64,
+    first_update: i64,
+) -> TestResult {
     server.queue_update(private_message(first_update, user_id, "/help"));
     server.queue_update(private_message(
         first_update + 1,
@@ -608,7 +657,7 @@ fn exercise_main_flows(
     }
 
     // Pressing a help button edits the menu and answers the button press.
-    server.queue_update(help_button_press(first_update + 3, user_id));
+    server.queue_update(button_press(first_update + 3, user_id, "help:ai"));
     server.wait_for("the button press answer", |state| {
         !state.telegram_calls("answerCallbackQuery").is_empty()
             && state
@@ -750,7 +799,91 @@ fn exercise_main_flows(
     let texts = server.state.sent_texts(user_id);
     assert!(texts.iter().any(|text| text == TRACE_LINE), "{texts:?}");
     assert!(texts.iter().all(|text| !text.contains("\\\"")), "{texts:?}");
+    Ok(())
+}
 
+/// The admin hears about an update only when the bot gave up on it.
+fn exercise_admin_alerts(
+    server: &FakeServer,
+    bot: &mut Bot,
+    billing: &BillingRepository,
+    user_id: i64,
+    first_update: i64,
+) -> TestResult {
+    // A reply failed above and its retry worked.
+    assert_eq!(server.state.update_alerts(first_update), [] as [&str; 0]);
+
+    // Somebody closes the settings, but their message is already gone.
+    let close = first_update + 20;
+    let gone = "Bad Request: message to delete not found";
+    server.state.refuse("deleteMessage", user_id, 400, gone);
+    server.queue_update(button_press(close, user_id, "cfg:page:close"));
+    server.wait_for("the answer to the close button", |state| {
+        !state.telegram_calls("deleteMessage").is_empty()
+            && state
+                .telegram_calls("answerCallbackQuery")
+                .iter()
+                .any(|body| body["callback_query_id"] == format!("synthetic-callback-{close}"))
+    })?;
+
+    // Somebody pays with Stars in a group where the bot is not an admin.
+    // The group refuses the notice, so it goes to their private chat.
+    let payer_id = user_id + 300_000_000;
+    let group_id = -payer_id;
+    let not_admin = "Bad Request: BOT_NOT_ADMIN";
+    server.state.refuse("sendMessage", group_id, 400, not_admin);
+    let mut payment = private_message(first_update + 21, payer_id, "");
+    payment["message"]["chat"] =
+        json!({"id": group_id, "type": "supergroup", "title": "Synthetic group"});
+    payment["message"]["successful_payment"] = json!({
+        "currency": "XTR",
+        "total_amount": 25,
+        "invoice_payload": format!("topup:p50:{payer_id}:en"),
+        "telegram_payment_charge_id": format!("synthetic-charge-{payer_id}"),
+        "provider_payment_charge_id": "",
+    });
+    server.queue_update(payment);
+    server.wait_for("the payment notice in the private chat", |state| {
+        state
+            .sent_texts(payer_id)
+            .iter()
+            .any(|text| text.contains("Top-up complete"))
+    })?;
+    assert_eq!(server.state.sent_texts(group_id).len(), 1);
+    assert!(billing.get_balance("user", payer_id)? >= 5_000);
+
+    // Somebody who blocked the bot never gets the answer.
+    let blocked = "Forbidden: bot was blocked by the user";
+    let alert =
+        |update_id: i64| format!("{update_id} failed: quarantined without further retries: ");
+    let first = first_update + 22;
+    let blocked_id = user_id + 400_000_000;
+    server.state.refuse("sendMessage", blocked_id, 403, blocked);
+    server.queue_update(private_message(
+        first,
+        blocked_id,
+        "/convertbase 101, 2, 10",
+    ));
+    server.wait_for("the alert about the blocked bot", |state| {
+        !state.update_alerts(first_update).is_empty()
+    })?;
+    let alerts = server.state.update_alerts(first_update);
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(alerts[0].starts_with(&alert(first)), "{alerts:?}");
+    assert!(alerts[0].contains(blocked), "{alerts:?}");
+
+    // The bot stops while Telegram is about to refuse another answer.
+    let last = first_update + 23;
+    let other_id = user_id + 500_000_000;
+    server.state.refuse("sendMessage", other_id, 403, blocked);
+    server.queue_update(private_message(last, other_id, "/convertbase 101, 2, 10"));
+    server.wait_for("the last answer", |state| {
+        !state.sent_texts(other_id).is_empty()
+    })?;
     server.state.stopping.store(true, Ordering::SeqCst);
-    stop_bot(bot)
+    stop_bot(bot)?;
+    let alerts = server.state.update_alerts(first_update);
+    assert_eq!(alerts.len(), 2, "{alerts:?}");
+    assert!(alerts[1].starts_with(&alert(last)), "{alerts:?}");
+    Ok(())
 }

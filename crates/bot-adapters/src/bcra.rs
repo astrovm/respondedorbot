@@ -601,11 +601,10 @@ pub fn load_dollar_references<T: BcraTransport, C: RequestCache>(
     persist_market(cache, &variables, itcrm.as_ref(), now, &mut diagnostics);
     let tcrm_100 = calculate_tcrm(&variables, itcrm.as_ref(), today);
     let tcrm_100_rejected = tcrm_100.is_none() && tcrm_rejected(&variables, itcrm.as_ref(), today);
-    let tcrm_100_previous_day = if tcrm_100.is_some()
-        && let Some(indices) = &indices
+    let tcrm_100_previous_day = if let Some(indices) = indices.filter(|_| tcrm_100.is_some())
         && tcrm_history(cache, now.saturating_sub(86_400), &mut diagnostics).is_none()
     {
-        tcrm_daily_baseline(transport, cache, &items, indices, now, &mut diagnostics)
+        tcrm_daily_baseline(transport, cache, &items, &indices, now, &mut diagnostics)
     } else {
         None
     };
@@ -842,7 +841,7 @@ fn itcrm_copy<C: RequestCache>(
         .filter_map(|pair| {
             let day = pair.get(0)?.as_i64()?;
             let value = pair.get(1)?.as_f64()?;
-            (value.is_finite() && value > 0.0).then_some((day, value))
+            (value > 0.0).then_some((day, value))
         })
         .collect::<BTreeMap<_, _>>();
     (!values.is_empty()).then_some((timestamp, values))

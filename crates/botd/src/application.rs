@@ -1475,7 +1475,10 @@ mod tests {
         };
         let recorder = std::sync::Arc::new(Recorder::default());
         let mut reports = BackgroundReports::start(recorder.clone(), 4);
-        stop_polling(&mut PollingRuntime::new(source, handler), &reports);
+        let mut runtime = PollingRuntime::new(source, handler);
+        stop_polling(&mut runtime, &reports);
+        // Nothing is left to report the second time.
+        stop_polling(&mut runtime, &reports);
         reports.shutdown();
         assert!(recorder.0.lock().is_ok_and(|delivered| {
             *delivered
