@@ -973,9 +973,9 @@ where
     }
 
     /// Finishes the accepted updates and returns the failures that `step`
-    /// did not, so the caller can still report them. An update that failed
-    /// after the queue itself did is not among them: it stays queued and runs
-    /// again after the restart.
+    /// did not, so the caller can still report them. A failure read right
+    /// after the queue itself failed is left out: that update stays queued
+    /// and runs again after the restart.
     #[must_use]
     pub fn shutdown(&mut self) -> BackgroundUpdateFailures {
         self.handler.shutdown();

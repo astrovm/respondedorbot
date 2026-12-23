@@ -97,8 +97,8 @@ pub fn is_link_fix_text(text: &str) -> bool {
     })
 }
 
-/// Evaluate response routing, asking for trigger words or a random sample only
-/// when the decision depends on them.
+/// Evaluate response routing, or ask for the trigger words or the random
+/// sample when they are missing.
 #[must_use]
 pub fn evaluate_response_routing(input: &ResponseRoutingInput) -> ResponseRoutingEvaluation {
     if !input.known_command
