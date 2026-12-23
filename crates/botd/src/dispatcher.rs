@@ -105,7 +105,8 @@ use bot_core::telegram_payments::{
     TopupCallbackPlan, balance_reply, evaluate_default_successful_payment, invoice_payload_locale,
     menu_stars_invoice, parse_topup_amount, payment_record, plan_balance_command,
     plan_pre_checkout, plan_topup_callback, plan_topup_command, set_stars_link,
-    successful_payment_reply, topup_menu, topup_menu_title,
+    successful_payment_reply, topup_button_reply, topup_menu, topup_menu_refused, topup_menu_title,
+    topup_open_command,
 };
 use bot_core::token_signals::{
     SIGNAL_REFRESH_COOLDOWN_SECONDS, SignalQuery, SignalState, TokenAddress, TokenSignal,
@@ -4668,13 +4669,13 @@ where
             return Ok(DispatchOutcome::Handled);
         }
         if context.route == CallbackRoute::Topup
-            && context.data != "topup:open"
+            && topup_open_command(&context.data).is_none()
             && !context.personal_menu_allowed()
         {
             self.answer_callback_best_effort(context.callback_id.as_deref());
             return Ok(DispatchOutcome::Handled);
         }
-        if context.data == "topup:open" {
+        if let Some(command) = topup_open_command(&context.data) {
             let (Ok(chat_id), Some(user_id)) = (context.chat_id.parse::<i64>(), context.user_id)
             else {
                 self.answer_callback_best_effort(context.callback_id.as_deref());
@@ -4692,21 +4693,37 @@ where
             let action = plan_topup_command(
                 ChatId(chat_id),
                 MessageId(context.message_id),
-                "/topup",
+                &command,
                 &self.bot_name,
                 locale,
                 &context.chat_type,
                 self.billing_available,
                 self.lightning_checkout.is_some(),
             );
-            action
+            let opened = action
                 .map(|action| {
                     let action = self.with_stars_link(action, Some(user_id), locale);
                     self.actions.execute(context.personal_action(action))
                 })
-                .transpose()
-                .map_err(DispatchError::Action)?;
-            self.answer_callback_best_effort(context.callback_id.as_deref());
+                .transpose();
+            let callback_id = context.callback_id.as_deref();
+            match opened {
+                Err(error)
+                    if context.chat_type != "private"
+                        && self.actions.is_permanent_failure(&error) =>
+                {
+                    self.answer_refused_tap(
+                        "top-up menu",
+                        &error,
+                        callback_id,
+                        topup_menu_refused(locale),
+                    );
+                }
+                result => {
+                    result.map_err(DispatchError::Action)?;
+                    self.answer_callback_best_effort(callback_id);
+                }
+            }
             return Ok(DispatchOutcome::Handled);
         }
         if context.data == "topup:close" || context.data.starts_with("chg:close:") {
@@ -5373,14 +5390,12 @@ where
                 if private || !self.actions.is_permanent_failure(&error) {
                     return Err(DispatchError::Action(error));
                 }
-                // A group refuses a personal message when the tap is too old
-                // and the bot is not an admin there. The next tap can work.
-                eprintln!("group Lightning invoice refused: {error}");
-                if let Err(error) =
-                    self.answer_callback_alert(callback_id, lightning_invoice_failed(locale))
-                {
-                    eprintln!("group Lightning invoice alert failed: {error}");
-                }
+                self.answer_refused_tap(
+                    "Lightning invoice",
+                    &error,
+                    callback_id,
+                    lightning_invoice_failed(locale),
+                );
                 return Ok(DispatchOutcome::Handled);
             }
         };
@@ -5516,6 +5531,21 @@ where
                 .map_err(DispatchError::Action)?;
         }
         Ok(DispatchOutcome::Handled)
+    }
+
+    /// A group refuses a personal message when the tap is too old and the bot
+    /// is not an admin there. The next tap can work, so the person is told.
+    fn answer_refused_tap(
+        &mut self,
+        what: &str,
+        error: &Actions::Error,
+        callback_id: Option<&str>,
+        text: &str,
+    ) {
+        eprintln!("group {what} refused: {error}");
+        if let Err(error) = self.answer_callback_alert(callback_id, text) {
+            eprintln!("group {what} alert failed: {error}");
+        }
     }
 
     /// Admins are never treated as banned, so a ban left from before they
@@ -7422,9 +7452,24 @@ where
                         .map_err(DispatchError::Action)?;
                     ActionReceipt { message_id: None }
                 } else {
-                    self.actions
-                        .execute(action)
-                        .map_err(DispatchError::Action)?
+                    // A bot that is not a group admin may not answer a plain
+                    // command privately, but it may answer a button tap. A
+                    // hidden command stays unanswered: a public reply would
+                    // show the group who sent it.
+                    let button = (matches!(&action, TelegramAction::Ephemeral { .. })
+                        && message.ephemeral_message_id.is_none())
+                    .then(|| topup_button_reply(chat_id, message_id, &parsed.message_text, locale));
+                    match (self.actions.execute(action), button) {
+                        (Err(error), Some(button)) if self.actions.is_permanent_failure(&error) => {
+                            self.state_diagnostics.push(format!(
+                                "private top-up menu refused chat_id={}: {error}",
+                                chat_id.0
+                            ));
+                            self.actions.execute(button)
+                        }
+                        (result, _) => result,
+                    }
+                    .map_err(DispatchError::Action)?
                 };
                 // Only chats with an explicit language get their own menu; "auto"
                 // chats keep Telegram's app-language and all-groups menus, which
@@ -26820,6 +26865,169 @@ mod tests {
                 assert!(send.1.get("reply_parameters").is_none());
             }
         }
+    }
+
+    /// Telegram answers BOT_NOT_ADMIN to a private menu sent for a plain group
+    /// command when the bot is not an admin there.
+    #[test]
+    fn group_topup_offers_a_button_where_the_bot_may_not_send_private_menus() {
+        for (language, command, text, label, data) in [
+            (
+                "en",
+                "/topup 50",
+                "Tap the button to add credits. Only you will see the menu",
+                "Add credits",
+                "topup:open:50",
+            ),
+            (
+                "es",
+                "/topup",
+                "Tocá el botón para cargar créditos. El menú lo ves solo vos",
+                "Cargar créditos",
+                "topup:open:100",
+            ),
+        ] {
+            let mut bot = configured(
+                ChatConfig {
+                    language: language.to_owned(),
+                    ..ChatConfig::default()
+                },
+                failing_actions(
+                    ActionKind::Ephemeral,
+                    1,
+                    "synthetic permanent failure",
+                    false,
+                ),
+            );
+            let command = message_update(command, Some(language), |message| {
+                message.chat_type = Some("supergroup".to_owned());
+            });
+            assert_eq!(bot.dispatch(command), Ok(DispatchOutcome::Handled));
+            let reply = last_sent(&bot.actions.0);
+            assert_eq!(reply.chat_id, ChatId(-42));
+            assert_eq!(reply.reply_to_message_id, Some(MessageId(7)));
+            assert_eq!(reply.text, text);
+            assert_eq!(
+                reply.reply_markup,
+                Some(bot_core::telegram_actions::InlineKeyboardMarkup {
+                    inline_keyboard: vec![vec![bot_core::menu_ui::button(label, data)]],
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn the_topup_button_opens_the_private_menu_on_the_asked_amount() {
+        for (data, amount) in [
+            ("topup:open:50", "50 credits"),
+            ("topup:open", "100 credits"),
+            ("topup:open:0", "100 credits"),
+            ("topup:open:x", "100 credits"),
+        ] {
+            let mut bot = configured(english(), Actions::default());
+            assert_eq!(
+                bot.dispatch(callback_update(data, "supergroup", Some("en"))),
+                Ok(DispatchOutcome::Handled)
+            );
+            let wire = topup_wire(&bot.actions.0);
+            assert_eq!(wire[1].0, "sendMessage", "{data}");
+            assert_eq!(
+                wire[1].1["ephemeral_message_parameters"],
+                json!({"receiver_user_id":88,"callback_query_id":"callback-1"})
+            );
+            assert!(
+                wire[1].1["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(amount)),
+                "{data}"
+            );
+        }
+    }
+
+    /// The next tap can work, so the person is told and the admin is not.
+    #[test]
+    fn a_topup_button_tapped_too_long_ago_asks_for_another_tap() {
+        let refused = "synthetic permanent failure";
+        for (language, text) in [
+            ("en", "I couldn't open the menu. Tap the button again"),
+            ("es", "No pude abrir el menú. Tocá el botón de nuevo"),
+        ] {
+            let mut bot = configured(
+                ChatConfig {
+                    language: language.to_owned(),
+                    ..ChatConfig::default()
+                },
+                failing_actions(ActionKind::Ephemeral, 1, refused, false),
+            );
+            let tap = || callback_update("topup:open:50", "supergroup", Some(language));
+            assert_eq!(bot.dispatch(tap()), Ok(DispatchOutcome::Handled));
+            assert_eq!(callback_alerts(&bot.actions.0), [(text.to_owned(), true)]);
+            assert!(sent_messages(&bot.actions.0).is_empty());
+
+            bot.actions.0.clear();
+            assert_eq!(bot.dispatch(tap()), Ok(DispatchOutcome::Handled));
+            assert_eq!(topup_wire(&bot.actions.0)[1].0, "sendMessage");
+        }
+        // Another tap does not help these, so they stay failures.
+        for (chat_type, kind, error) in [
+            ("supergroup", ActionKind::Ephemeral, "synthetic timeout"),
+            ("private", ActionKind::SendMessage, refused),
+        ] {
+            let mut bot = configured(english(), failing_actions(kind, 1, error, false));
+            assert_eq!(
+                bot.dispatch(callback_update("topup:open", chat_type, Some("en"))),
+                Err(DispatchError::Action(error))
+            );
+            assert_eq!(callback_alerts(&bot.actions.0), []);
+        }
+    }
+
+    #[test]
+    fn a_refused_hidden_topup_never_gets_a_public_reply() {
+        let mut bot = configured(
+            english(),
+            failing_actions(
+                ActionKind::Ephemeral,
+                1,
+                "synthetic permanent failure",
+                false,
+            ),
+        );
+        let command = message_update("/topup", Some("en"), |message| {
+            message.chat_type = Some("supergroup".to_owned());
+            message.ephemeral_message_id = Some(71);
+        });
+        assert_eq!(
+            bot.dispatch(command),
+            Err(DispatchError::Action("synthetic permanent failure"))
+        );
+        assert!(
+            !bot.actions
+                .0
+                .iter()
+                .any(|action| matches!(action, TelegramAction::SendMessage(_)))
+        );
+    }
+
+    #[test]
+    fn a_group_topup_that_may_work_later_is_retried_without_a_button() {
+        let mut bot = configured(
+            english(),
+            failing_actions(ActionKind::Ephemeral, 1, "synthetic timeout", false),
+        );
+        let command = message_update("/topup", Some("en"), |message| {
+            message.chat_type = Some("supergroup".to_owned());
+        });
+        assert_eq!(
+            bot.dispatch(command),
+            Err(DispatchError::Action("synthetic timeout"))
+        );
+        assert!(
+            !bot.actions
+                .0
+                .iter()
+                .any(|action| matches!(action, TelegramAction::SendMessage(_)))
+        );
     }
 
     /// The last menu's Stars button as (link, callback).

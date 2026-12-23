@@ -243,6 +243,13 @@ pub fn topup_menu(
     )
 }
 
+/// "/topup 300" opens on that amount; anything else opens on the default.
+fn topup_command_credits(amount: &str) -> i64 {
+    parse_topup_amount(amount)
+        .filter(|credits| (MIN_TOPUP_CREDITS..=MAX_TOPUP_CREDITS).contains(credits))
+        .unwrap_or(DEFAULT_TOPUP_CREDITS)
+}
+
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn plan_topup_command(
@@ -259,10 +266,7 @@ pub fn plan_topup_command(
     if parsed.command != "/topup" {
         return None;
     }
-    // "/topup 300" opens on that amount; anything else opens on the default.
-    let credits = parse_topup_amount(&parsed.message_text)
-        .filter(|credits| (MIN_TOPUP_CREDITS..=MAX_TOPUP_CREDITS).contains(credits))
-        .unwrap_or(DEFAULT_TOPUP_CREDITS);
+    let credits = topup_command_credits(&parsed.message_text);
     let (text, keyboard) = if !billing_available {
         (
             crate::billing_commands::billing_unavailable(locale).to_owned(),
@@ -276,6 +280,54 @@ pub fn plan_topup_command(
     message.reply_to_message_id = Some(message_id);
     message.reply_markup = keyboard;
     Some(TelegramAction::SendMessage(message))
+}
+
+const TOPUP_OPEN: &str = "topup:open";
+
+/// A public reply for groups where the menu can only follow a button tap. The
+/// button keeps the amount the person asked for.
+#[must_use]
+pub fn topup_button_reply(
+    chat_id: ChatId,
+    message_id: MessageId,
+    amount: &str,
+    locale: Locale,
+) -> TelegramAction {
+    let mut message = SendMessage::new(
+        chat_id,
+        match locale {
+            Locale::Es => "Tocá el botón para cargar créditos. El menú lo ves solo vos",
+            Locale::En => "Tap the button to add credits. Only you will see the menu",
+        },
+    );
+    message.reply_to_message_id = Some(message_id);
+    message.reply_markup = Some(InlineKeyboardMarkup {
+        inline_keyboard: vec![vec![crate::menu_ui::button(
+            topup_menu_title(locale),
+            format!("{TOPUP_OPEN}:{}", topup_command_credits(amount)),
+        )]],
+    });
+    TelegramAction::SendMessage(message)
+}
+
+/// Shown when a group refuses the menu because the tap is too old.
+#[must_use]
+pub const fn topup_menu_refused(locale: Locale) -> &'static str {
+    match locale {
+        Locale::Es => "No pude abrir el menú. Tocá el botón de nuevo",
+        Locale::En => "I couldn't open the menu. Tap the button again",
+    }
+}
+
+/// The top-up command behind a button that opens the menu, with its amount.
+#[must_use]
+pub fn topup_open_command(data: &str) -> Option<String> {
+    match data.strip_prefix(TOPUP_OPEN)? {
+        "" => Some("/topup".to_owned()),
+        amount => amount
+            .strip_prefix(':')
+            .map(|amount| format!("/topup {amount}")),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1061,6 +1113,49 @@ mod tests {
             );
         }
         assert!(matches!(plan("topup:c300"), TopupCallbackPlan::Invoice(_)));
+    }
+
+    #[test]
+    fn the_topup_button_carries_the_asked_amount_back_into_the_command() {
+        for (amount, data, command) in [
+            ("300", "topup:open:300", "/topup 300"),
+            ("10", "topup:open:10", "/topup 10"),
+            ("100000", "topup:open:100000", "/topup 100000"),
+            ("9", "topup:open:100", "/topup 100"),
+            ("100001", "topup:open:100", "/topup 100"),
+            ("", "topup:open:100", "/topup 100"),
+        ] {
+            for (locale, text, label) in [
+                (
+                    Locale::Es,
+                    "Tocá el botón para cargar créditos. El menú lo ves solo vos",
+                    "Cargar créditos",
+                ),
+                (
+                    Locale::En,
+                    "Tap the button to add credits. Only you will see the menu",
+                    "Add credits",
+                ),
+            ] {
+                let mut expected = super::SendMessage::new(ChatId(-42), text);
+                expected.reply_to_message_id = Some(MessageId(7));
+                expected.reply_markup = Some(super::InlineKeyboardMarkup {
+                    inline_keyboard: vec![vec![crate::menu_ui::button(label, data)]],
+                });
+                assert_eq!(
+                    super::topup_button_reply(ChatId(-42), MessageId(7), amount, locale),
+                    TelegramAction::SendMessage(expected)
+                );
+            }
+            assert_eq!(super::topup_open_command(data).as_deref(), Some(command));
+        }
+        assert_eq!(
+            super::topup_open_command("topup:open").as_deref(),
+            Some("/topup")
+        );
+        for other in ["topup:c100", "topup:opened", "help:home"] {
+            assert_eq!(super::topup_open_command(other), None, "{other}");
+        }
     }
 
     #[test]

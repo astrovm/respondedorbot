@@ -1,5 +1,5 @@
-//! Runs the real `botd` binary against fake Telegram and OpenRouter servers,
-//! with real PostgreSQL and Redis, and checks what users would see.
+//! Runs the real `botd` binary against fake Telegram, OpenRouter and OpenNode
+//! servers, with real PostgreSQL and Redis, and checks what users would see.
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -13,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bot_adapters::billing_read::BillingRepository;
 use bot_adapters::billing_schema::BillingSchemaRepository;
+use bot_adapters::redis_connection::RedisEndpoint;
+use bot_adapters::redis_json_cache::RedisJsonCache;
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -60,6 +62,22 @@ struct FakeState {
     failed: Mutex<Vec<(String, String)>>,
     /// Methods refused in a chat, with the status and Telegram's reason.
     refused: Mutex<Vec<(&'static str, i64, u16, &'static str)>>,
+    /// Groups where the bot is not an admin.
+    not_admin: Mutex<Vec<i64>>,
+    /// Button taps Telegram no longer takes a private group message for.
+    old_taps: Mutex<Vec<String>>,
+    /// Lightning charges that were paid.
+    paid: Mutex<Vec<String>>,
+}
+
+fn add<T>(list: &Mutex<Vec<T>>, value: T) {
+    if let Ok(mut list) = list.lock() {
+        list.push(value);
+    }
+}
+
+fn has<T: PartialEq>(list: &Mutex<Vec<T>>, value: &T) -> bool {
+    list.lock().is_ok_and(|list| list.contains(value))
 }
 
 impl FakeState {
@@ -89,12 +107,54 @@ impl FakeState {
     }
 
     fn refuse(&self, method: &'static str, chat_id: i64, status: u16, reason: &'static str) {
-        if let Ok(mut refused) = self.refused.lock() {
-            refused.push((method, chat_id, status, reason));
-        }
+        add(&self.refused, (method, chat_id, status, reason));
+    }
+
+    /// Telegram's rule for a group message only one person sees: a bot that is
+    /// not an admin there may send it only as the answer to a recent tap or a
+    /// hidden command.
+    fn refuses_private_group_message(&self, path: &str, body: &Value) -> bool {
+        let private = &body["ephemeral_message_parameters"];
+        path.ends_with("/sendMessage")
+            && private.is_object()
+            && body["chat_id"]
+                .as_i64()
+                .is_some_and(|chat_id| has(&self.not_admin, &chat_id))
+            && body["reply_parameters"]["ephemeral_message_id"].is_null()
+            && private["callback_query_id"]
+                .as_str()
+                .is_none_or(|tap| has(&self.old_taps, &tap.to_owned()))
+    }
+
+    /// The buttons of the last message sent to a chat with this text in it.
+    fn keyboard(&self, chat_id: i64, text: &str) -> Value {
+        self.telegram_calls("sendMessage")
+            .iter()
+            .rfind(|body| {
+                body["chat_id"].as_i64() == Some(chat_id)
+                    && body["text"]
+                        .as_str()
+                        .is_some_and(|sent| sent.contains(text))
+            })
+            .map(|body| match &body["reply_markup"] {
+                Value::String(markup) => serde_json::from_str(markup).unwrap_or_default(),
+                markup => markup.clone(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// The text shown for a button tap, if it was answered.
+    fn tap_answer(&self, update_id: i64) -> Option<Value> {
+        self.telegram_calls("answerCallbackQuery")
+            .into_iter()
+            .find(|body| body["callback_query_id"] == tap_id(update_id))
+            .map(|body| body["text"].clone())
     }
 
     fn refusal(&self, path: &str, body: &Value) -> Option<(u16, &'static str)> {
+        if self.refuses_private_group_message(path, body) {
+            return Some((400, "Bad Request: BOT_NOT_ADMIN"));
+        }
         // Some methods send their parameters in the URL.
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let refused = self.refused.lock().ok()?;
@@ -252,6 +312,20 @@ fn route(path: &str, body: &Value, state: &FakeState) -> (&'static str, String) 
     if path_only.ends_with("/chat/completions") {
         return openrouter_completion(body);
     }
+    if path_only == "/v1/charges" {
+        let id = charge_id(body);
+        let charge = json!({"id": id, "amount": 330,
+            "lightning_invoice": {"payreq": format!("lnbc{id}")}});
+        return ("application/json", json!({"data": charge}).to_string());
+    }
+    if let Some(id) = path_only.strip_prefix("/v2/charge/") {
+        let paid = has(&state.paid, &id.to_owned());
+        let status = if paid { "paid" } else { "unpaid" };
+        return (
+            "application/json",
+            json!({"data": {"id": id, "status": status}}).to_string(),
+        );
+    }
     if path_only.ends_with("/generation") {
         return (
             "application/json",
@@ -310,6 +384,12 @@ fn telegram_response(method: &str, body: &Value, state: &FakeState) -> String {
         _ => json!(true),
     };
     json!({"ok": true, "result": result}).to_string()
+}
+
+/// The fake OpenNode's id for a requested charge.
+fn charge_id(charge: &Value) -> String {
+    let order = charge["order_id"].as_str().unwrap_or_default();
+    format!("synthetic-{}", order.replace(':', "-"))
 }
 
 fn openrouter_completion(body: &Value) -> (&'static str, String) {
@@ -473,6 +553,8 @@ fn start_bot(
         .env("OPENROUTER_BASE_URL", format!("{base}/api/v1"))
         .env("OPENROUTER_API_KEY", "synthetic-ai-key")
         .env("COINMARKETCAP_KEY", "synthetic-market-key")
+        .env("OPENNODE_API_KEY", "synthetic-lightning-key")
+        .env("OPENNODE_API_URL", &base)
         .env("DATABASE_URL", database_url)
         .env("REDIS_HOST", redis_host)
         .env("REDIS_PORT", redis_port)
@@ -487,11 +569,21 @@ fn start_bot(
     command.spawn().map(Bot)
 }
 
+fn tap_id(update_id: i64) -> String {
+    format!("synthetic-callback-{update_id}")
+}
+
+/// Moves an update from the private chat to a group.
+fn in_group(mut message: Value, group_id: i64) -> Value {
+    message["chat"] = json!({"id": group_id, "type": "supergroup", "title": "Synthetic group"});
+    message
+}
+
 fn button_press(update_id: i64, user_id: i64, data: &str) -> Value {
     json!({
         "update_id": update_id,
         "callback_query": {
-            "id": format!("synthetic-callback-{update_id}"),
+            "id": tap_id(update_id),
             "chat_instance": "synthetic-instance",
             "data": data,
             "from": {"id": user_id, "is_bot": false, "first_name": "Synthetic",
@@ -553,6 +645,7 @@ fn real_binary_answers_commands_buttons_and_ai_chat_then_shuts_down_cleanly() ->
         workspace.0.join("workspace/RULES.md"),
         format!("synthetic rules\n{}", "synthetic context ".repeat(3_000)),
     )?;
+    keep_bcra_copies(&redis_host, &redis_port)?;
     let mut bot = start_bot(&server, &workspace, &database_url, &redis_host, &redis_port)?;
     // Update IDs only grow, like Telegram's, so a rerun is never mistaken for
     // updates the shared Redis already saw.
@@ -563,6 +656,8 @@ fn real_binary_answers_commands_buttons_and_ai_chat_then_shuts_down_cleanly() ->
         })
         * 100;
     let flows = exercise_main_flows(&server, &billing, user_id, first_update)
+        .and_then(|()| exercise_itcrm_outage(&server, user_id, first_update))
+        .and_then(|()| exercise_group_topup(&server, &billing, user_id, first_update))
         .and_then(|()| exercise_admin_alerts(&server, &mut bot, &billing, user_id, first_update));
     flows.map_err(|error| {
         let log = std::fs::read_to_string(workspace.log()).unwrap_or_default();
@@ -692,8 +787,7 @@ fn exercise_main_flows(
             .transferred
     );
     let mut update = private_message(first_update + 4, member_id, "/ask group fallback");
-    update["message"]["chat"] =
-        json!({"id": group_id, "type": "supergroup", "title": "Synthetic group"});
+    update["message"] = in_group(update["message"].take(), group_id);
     server.queue_update(update);
     server.wait_for("a group-funded AI reply", |state| {
         state
@@ -802,6 +896,138 @@ fn exercise_main_flows(
     Ok(())
 }
 
+/// Somebody adds credits in a group where the bot is not an admin.
+fn exercise_group_topup(
+    server: &FakeServer,
+    billing: &BillingRepository,
+    user_id: i64,
+    first_update: i64,
+) -> TestResult {
+    let payer_id = user_id + 600_000_000;
+    let group_id = -payer_id;
+    add(&server.state.not_admin, group_id);
+
+    // Telegram refuses the private menu, so the group sees only a button.
+    let offer = "Tocá el botón para cargar créditos. El menú lo ves solo vos";
+    let mut command = private_message(first_update + 30, payer_id, "/topup 50");
+    command["message"] = in_group(command["message"].take(), group_id);
+    server.queue_update(command);
+    server.wait_for("the top-up button", |state| {
+        state.sent_texts(group_id).iter().any(|text| text == offer)
+    })?;
+    let button = &server.state.keyboard(group_id, offer)["inline_keyboard"][0][0];
+    assert_eq!(button["text"], "Cargar créditos");
+    let open = button["callback_data"].as_str().unwrap_or_default();
+
+    // A tap Telegram got too long ago asks for another one, which opens the
+    // private menu on the amount the person asked for.
+    let tap = |update_id: i64, data: &str| {
+        let mut tap = button_press(update_id, payer_id, data);
+        let query = &mut tap["callback_query"];
+        query["message"] = in_group(query["message"].take(), group_id);
+        tap
+    };
+    add(&server.state.old_taps, tap_id(first_update + 31));
+    server.queue_update(tap(first_update + 31, open));
+    server.wait_for("the answer to the old tap", |state| {
+        state.tap_answer(first_update + 31).is_some()
+    })?;
+    assert_eq!(
+        server.state.tap_answer(first_update + 31),
+        Some(json!("No pude abrir el menú. Tocá el botón de nuevo"))
+    );
+    server.queue_update(tap(first_update + 32, open));
+    server.wait_for("the answer to the new tap", |state| {
+        state.tap_answer(first_update + 32).is_some()
+    })?;
+    let menu = server.state.keyboard(group_id, "50 créditos").to_string();
+    let lightning = "topup:ln:c50";
+    assert!(menu.contains(lightning), "{menu}");
+
+    // The invoice the group refused is sent again on the next tap, so nobody
+    // gets two invoices to pay.
+    let menu_tap = |update_id: i64| {
+        let mut tap = tap(update_id, lightning);
+        tap["callback_query"]["message"]["ephemeral_message_id"] = json!(71);
+        tap["callback_query"]["message"]["receiver_user"] = json!({"id": payer_id});
+        tap
+    };
+    add(&server.state.old_taps, tap_id(first_update + 33));
+    for update_id in [first_update + 33, first_update + 34] {
+        server.queue_update(menu_tap(update_id));
+        server.wait_for("the answer to the Lightning button", |state| {
+            state.tap_answer(update_id).is_some()
+        })?;
+    }
+    assert_eq!(
+        server.state.tap_answer(first_update + 33),
+        Some(json!(
+            "No pude armar la factura Lightning. Probá de nuevo en un rato"
+        ))
+    );
+    let charges = server
+        .state
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/charges")
+        .map(|request| charge_id(&request.body))
+        .collect::<Vec<_>>();
+    assert_eq!(charges.len(), 1, "{charges:?}");
+    let keyboard = server.state.keyboard(group_id, "Factura Lightning");
+    assert!(keyboard.to_string().contains(&charges[0]), "{keyboard}");
+
+    // Nobody tapped anything when the payment arrives, so the group refuses
+    // the notice and it goes to the payer's private chat.
+    let before = billing.get_balance("user", payer_id)?;
+    add(&server.state.paid, charges[0].clone());
+    server.wait_for("the Lightning notice in the private chat", |state| {
+        state
+            .sent_texts(payer_id)
+            .iter()
+            .any(|text| text.starts_with("Pago Lightning recibido"))
+    })?;
+    assert_eq!(billing.get_balance("user", payer_id)?, before + 5_000);
+
+    // Everything but the button was for the payer only.
+    let public = server
+        .state
+        .telegram_calls("sendMessage")
+        .into_iter()
+        .filter(|body| body["chat_id"].as_i64() == Some(group_id))
+        .filter(|body| body["ephemeral_message_parameters"].is_null())
+        .map(|body| body["text"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(public, [offer]);
+    assert_eq!(server.state.update_alerts(first_update), [] as [&str; 0]);
+    Ok(())
+}
+
+/// The ITCRM download fails here, like every other site behind the dead proxy.
+fn exercise_itcrm_outage(server: &FakeServer, user_id: i64, first_update: i64) -> TestResult {
+    server.queue_update(private_message(first_update + 10, user_id, "/bcra"));
+    server.wait_for("the kept ITCRM", |state| {
+        state
+            .sent_texts(user_id)
+            .iter()
+            .any(|text| text.contains("TCRM: 82.5"))
+    })
+}
+
+/// What a bot that ran an hour ago left in Redis.
+fn keep_bcra_copies(redis_host: &str, redis_port: &str) -> TestResult {
+    let cache = RedisJsonCache::new(&RedisEndpoint {
+        host: redis_host.to_owned(),
+        port: redis_port.parse()?,
+        password: None,
+    })?;
+    let today = now() / 86_400;
+    let itcrm = json!({"timestamp": now() - 3_600, "data": [[today - 2, 82.5]]});
+    cache.set("itcrm_full_history:v2", &itcrm.to_string(), Some(3_600))?;
+    let variables = json!({"Tipo de cambio mayorista": {"value": "1450", "date": "2026-12-22"}});
+    cache.set("bcra_variables", &variables.to_string(), Some(3_600))?;
+    Ok(())
+}
+
 /// The admin hears about an update only when the bot gave up on it.
 fn exercise_admin_alerts(
     server: &FakeServer,
@@ -819,22 +1045,16 @@ fn exercise_admin_alerts(
     server.state.refuse("deleteMessage", user_id, 400, gone);
     server.queue_update(button_press(close, user_id, "cfg:page:close"));
     server.wait_for("the answer to the close button", |state| {
-        !state.telegram_calls("deleteMessage").is_empty()
-            && state
-                .telegram_calls("answerCallbackQuery")
-                .iter()
-                .any(|body| body["callback_query_id"] == format!("synthetic-callback-{close}"))
+        !state.telegram_calls("deleteMessage").is_empty() && state.tap_answer(close).is_some()
     })?;
 
     // Somebody pays with Stars in a group where the bot is not an admin.
     // The group refuses the notice, so it goes to their private chat.
     let payer_id = user_id + 300_000_000;
     let group_id = -payer_id;
-    let not_admin = "Bad Request: BOT_NOT_ADMIN";
-    server.state.refuse("sendMessage", group_id, 400, not_admin);
+    add(&server.state.not_admin, group_id);
     let mut payment = private_message(first_update + 21, payer_id, "");
-    payment["message"]["chat"] =
-        json!({"id": group_id, "type": "supergroup", "title": "Synthetic group"});
+    payment["message"] = in_group(payment["message"].take(), group_id);
     payment["message"]["successful_payment"] = json!({
         "currency": "XTR",
         "total_amount": 25,
