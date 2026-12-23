@@ -3286,7 +3286,6 @@ pub struct NativeRuntimeOptions<'a> {
     pub diagnostic_log: Option<DiagnosticLog>,
 }
 
-#[derive(Clone)]
 struct OwnedNativeRuntimeOptions {
     token: String,
     database_url: String,

@@ -1381,7 +1381,9 @@ mod tests {
     #[test]
     fn a_stale_full_itcrm_copy_is_refreshed_and_still_serves_when_bcra_fails() {
         let now = 1_795_132_800;
-        let stale = json!({"timestamp": now - 2 * 86_400, "data": [[20_000, 90.0]]}).to_string();
+        // An index is always positive, so the other two values are skipped.
+        let data = json!([[20_000, 90.0], [20_001, 0.0], [20_002, -1.0]]);
+        let stale = json!({"timestamp": now - 2 * 86_400, "data": data}).to_string();
         let mut cache = Cache::default();
         cache
             .values
