@@ -15,14 +15,12 @@ use bot_core::ai_usage::{
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
+use crate::failure_streak::FailureStreaks;
+
 const DEFAULT_BATCH_LIMIT: i64 = 500;
 const DEFAULT_RETRY_WINDOW_SECONDS: i64 = 3_600;
 const DEFAULT_SAFETY_CREDIT_UNITS: i64 = 10;
 const DEFAULT_STALE_SECONDS: i64 = 300;
-/// Consecutive failed reads of the unsettled operations before a run is
-/// reported. A short database stall fails one read, and the next run picks up
-/// the same operations.
-const LISTING_FAILURE_REPORT_THRESHOLD: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconciliationSettings {
@@ -152,7 +150,7 @@ pub struct AiBillingReconciler<Store, Generations> {
     generations: Generations,
     active: ActiveOperationRegistry,
     settings: ReconciliationSettings,
-    consecutive_failed_listings: usize,
+    failures: FailureStreaks,
 }
 
 impl<Store, Generations> AiBillingReconciler<Store, Generations> {
@@ -168,7 +166,7 @@ impl<Store, Generations> AiBillingReconciler<Store, Generations> {
             generations,
             active,
             settings: settings.normalized(),
-            consecutive_failed_listings: 0,
+            failures: FailureStreaks::new(),
         }
     }
 
@@ -211,32 +209,23 @@ where
         Ok(report)
     }
 
-    /// Runs once for the background worker, which reports a failed read of
-    /// the unsettled operations only after it keeps failing.
-    pub fn run_background_cycle(
-        &mut self,
-        now_epoch_seconds: i64,
-    ) -> Result<ReconciliationReport, String> {
+    /// Runs once for the background worker, which reports only what keeps
+    /// failing. A short outage or database stall fails one run, and the next
+    /// one picks up the same operations.
+    pub fn run_background_cycle(&mut self, now_epoch_seconds: i64) -> Result<(), String> {
+        const CYCLES: &str = "reconciliation cycles";
         match self.run_once(now_epoch_seconds) {
             Ok(report) => {
-                self.consecutive_failed_listings = 0;
-                Ok(report)
+                let failures = report
+                    .failures
+                    .into_iter()
+                    .map(|failure| (format!("operation {}", failure.operation_id), failure.error))
+                    .collect::<Vec<_>>();
+                self.failures.record(CYCLES, now_epoch_seconds, &failures)
             }
             Err(error) => {
-                self.consecutive_failed_listings =
-                    self.consecutive_failed_listings.saturating_add(1);
-                if self.consecutive_failed_listings >= LISTING_FAILURE_REPORT_THRESHOLD {
-                    Err(format!(
-                        "{} consecutive reconciliation reads failed: {error}",
-                        self.consecutive_failed_listings
-                    ))
-                } else {
-                    eprintln!(
-                        "transient reconciliation read failure ({}/{LISTING_FAILURE_REPORT_THRESHOLD}): {error}",
-                        self.consecutive_failed_listings
-                    );
-                    Ok(ReconciliationReport::default())
-                }
+                self.failures
+                    .fail(CYCLES, now_epoch_seconds, "unsettled operations", &error)
             }
         }
     }
@@ -1176,10 +1165,25 @@ mod tests {
             }]
         );
 
+        // An OpenRouter outage reports like any other lasting failure.
         let mut background = make();
-        assert!(
-            crate::background::BackgroundWorker::run_once(&mut background, 1_788_138_000,).is_err()
-        );
+        let reported = (1..=20)
+            .filter_map(|cycle| {
+                let now = 1_788_138_000 + cycle * 60;
+                let error = crate::background::BackgroundWorker::run_once(&mut background, now);
+                Some((cycle, error.err()?))
+            })
+            .collect::<Vec<_>>();
+        let report = |cycle: i64| {
+            (
+                cycle,
+                format!(
+                    "{cycle} consecutive reconciliation cycles failed: \
+                     operation provider-failure: synthetic generation failure"
+                ),
+            )
+        };
+        assert_eq!(reported, [report(3), report(18)]);
 
         let active = ActiveOperationRegistry::default();
         active.mark_active("");
@@ -1207,7 +1211,9 @@ mod tests {
         assert_eq!(
             run(),
             Err(
-                "3 consecutive reconciliation reads failed: synthetic statement timeout".to_owned()
+                "3 consecutive reconciliation cycles failed: unsettled operations: \
+                 synthetic statement timeout"
+                    .to_owned()
             )
         );
         assert_eq!(run(), Ok(()));

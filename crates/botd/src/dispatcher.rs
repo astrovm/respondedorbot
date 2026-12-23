@@ -73,7 +73,7 @@ use bot_core::mention_targets::{
 use bot_core::polymarket::{ElectionEvent, classify_election_command, render_elections};
 use bot_core::random_selection::{RandomSelection, parse_random_selection};
 use bot_core::routing::{
-    ResponseRoutingEvaluation, ResponseRoutingInput, evaluate_response_routing,
+    ResponseRoutingEvaluation, ResponseRoutingInput, evaluate_response_routing, random_sample,
 };
 use bot_core::rulo::{RuloInput, evaluate_rulo, render_rulo};
 use bot_core::scheduled_tasks::{ScheduledTask, TaskId};
@@ -105,7 +105,8 @@ use bot_core::telegram_payments::{
     TopupCallbackPlan, balance_reply, evaluate_default_successful_payment, invoice_payload_locale,
     menu_stars_invoice, parse_topup_amount, payment_record, plan_balance_command,
     plan_pre_checkout, plan_topup_callback, plan_topup_command, set_stars_link,
-    successful_payment_reply, topup_menu, topup_menu_title,
+    successful_payment_reply, topup_button_reply, topup_menu, topup_menu_refused, topup_menu_title,
+    topup_open_command,
 };
 use bot_core::token_signals::{
     SIGNAL_REFRESH_COOLDOWN_SECONDS, SignalQuery, SignalState, TokenAddress, TokenSignal,
@@ -170,6 +171,13 @@ pub trait ActionSink {
     /// Whether `error` would repeat if the same action were sent again, so
     /// retrying the whole update cannot help.
     fn is_permanent_failure(&self, _error: &Self::Error) -> bool {
+        false
+    }
+
+    /// Whether a group refused a message only one person would see because
+    /// the bot is not an admin there. Telegram then takes one only within 15
+    /// seconds of that person's tap or hidden command.
+    fn is_private_message_refusal(&self, _error: &Self::Error) -> bool {
         false
     }
 
@@ -246,11 +254,6 @@ pub trait RandomSource {
     fn choice_index(&mut self, upper_exclusive: usize) -> Result<usize, Self::Error>;
 
     fn inclusive_integer(&mut self, start: &BigInt, end: &BigInt) -> Result<BigInt, Self::Error>;
-
-    fn unit_interval(&mut self) -> Result<f64, Self::Error> {
-        self.choice_index(10_000)
-            .map(|sample| sample.min(9_999) as f64 / 10_000.0)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,6 +449,44 @@ fn personal_topup_action(
             reply_to_ephemeral_message_id,
             action: Box::new(action),
         }
+    }
+}
+
+/// Tells `user_id` about their payment without showing it to the group.
+/// Telegram lets a bot that is not an admin there do that only within 15
+/// seconds of the person's own tap or hidden command, so a refused notice
+/// goes to their private chat. They may never have opened one. That is only
+/// logged when they were `credited`. When they were not, the refusal is
+/// returned either way, so the admin hears about the payment.
+pub(crate) fn send_group_payment_notice<Actions: ActionSink>(
+    actions: &mut Actions,
+    mut message: SendMessage,
+    user_id: i64,
+    credited: bool,
+) -> Result<(), Actions::Error> {
+    let notice = personal_topup_action(
+        TelegramAction::SendMessage(message.clone()),
+        "group",
+        user_id,
+        None,
+    );
+    let group_error = match actions.execute(notice) {
+        Err(error) if actions.is_permanent_failure(&error) => error,
+        result => return result.map(|_receipt| ()),
+    };
+    message.chat_id = ChatId(user_id);
+    let private = actions.execute(TelegramAction::SendMessage(message));
+    if !credited {
+        return Err(group_error);
+    }
+    match private {
+        Err(error) if actions.is_permanent_failure(&error) => {
+            eprintln!(
+                "payment notice not delivered: the group: {group_error}; the private chat: {error}"
+            );
+            Ok(())
+        }
+        result => result.map(|_receipt| ()),
     }
 }
 
@@ -1418,15 +1459,7 @@ pub struct NativeDispatcher<Config, Actions, State, Values, Random, Authorizatio
     /// Why parts of the current update failed or degraded.
     state_diagnostics: Vec<String>,
     diagnostic_log: Option<DiagnosticLog>,
-    /// The random reply draws of recent messages, by chat and message id.
-    /// A failed update is retried within seconds, and the retry must make
-    /// the same choice, or a paid reply that Telegram failed to take is
-    /// never resent.
-    recent_reply_draws: std::collections::VecDeque<((i64, i64), f64)>,
 }
-
-/// How many random reply draws are kept for retries.
-const RECENT_REPLY_DRAWS: usize = 64;
 
 impl<Config, Actions, State, Values, Random, Authorization>
     NativeDispatcher<Config, Actions, State, Values, Random, Authorization>
@@ -1491,7 +1524,6 @@ where
             last_outcome: None,
             state_diagnostics: Vec::new(),
             diagnostic_log: None,
-            recent_reply_draws: std::collections::VecDeque::new(),
         }
     }
 
@@ -1794,25 +1826,6 @@ where
         context
     }
 
-    /// Draws whether to reply on its own to a message once, so a retry of
-    /// the same message makes the same choice.
-    fn reply_draw(&mut self, chat_id: i64, message_id: i64) -> Result<f64, Random::Error> {
-        let key = (chat_id, message_id);
-        if let Some((_, draw)) = self
-            .recent_reply_draws
-            .iter()
-            .find(|(seen, _)| *seen == key)
-        {
-            return Ok(*draw);
-        }
-        let draw = self.random.unit_interval()?;
-        if self.recent_reply_draws.len() == RECENT_REPLY_DRAWS {
-            self.recent_reply_draws.pop_front();
-        }
-        self.recent_reply_draws.push_back((key, draw));
-        Ok(draw)
-    }
-
     fn replied_bot_metadata(
         &mut self,
         message: &IncomingMessage,
@@ -1968,11 +1981,8 @@ where
             self.state_diagnostics
                 .push(format!("sent link fix marker: {error}"));
         }
-        if let Some(delete) = plan.delete_original.filter(|_| !addressed) {
-            let _receipt = self
-                .actions
-                .execute(delete)
-                .map_err(DispatchError::Action)?;
+        if plan.delete_original && !addressed {
+            self.delete_best_effort("fixed link original", chat_id, message_id, None);
         }
         let outgoing = prepare_outgoing_command_state(OutgoingCommandState {
             chat_id,
@@ -2101,15 +2111,16 @@ where
                 "validated payment chat id was not numeric",
             ));
         };
-        let _receipt = self
-            .actions
-            .execute(personal_topup_action(
-                TelegramAction::SendMessage(SendMessage::new(ChatId(chat_id), &text)),
-                if group_notice { "group" } else { "private" },
-                notice_user_id,
-                None,
-            ))
-            .map_err(DispatchError::Action)?;
+        let message = SendMessage::new(ChatId(chat_id), &text);
+        if group_notice {
+            let credited = matches!(decision, SuccessfulPaymentDecision::Record { .. });
+            send_group_payment_notice(&mut self.actions, message, notice_user_id, credited)
+        } else {
+            self.actions
+                .execute(TelegramAction::SendMessage(message))
+                .map(|_receipt| ())
+        }
+        .map_err(DispatchError::Action)?;
         Ok(DispatchOutcome::Handled)
     }
 
@@ -2571,6 +2582,38 @@ where
         }
     }
 
+    /// Deletes a message nobody needs anymore and returns whether it worked.
+    /// It may already be gone, as after a double tap, or the bot may lack the
+    /// right to delete it. Neither fails the update, because a retry would
+    /// repeat what was already sent. `personal` is the tap on a menu only that
+    /// person sees.
+    fn delete_best_effort(
+        &mut self,
+        purpose: &str,
+        chat_id: ChatId,
+        message_id: MessageId,
+        personal: Option<&CallbackContext>,
+    ) -> bool {
+        let action = TelegramAction::DeleteMessage {
+            chat_id,
+            message_id,
+        };
+        let action = match personal {
+            Some(context) => context.personal_action(action),
+            None => action,
+        };
+        match self.actions.execute(action) {
+            Ok(_receipt) => true,
+            Err(error) => {
+                self.state_diagnostics.push(format!(
+                    "{purpose} delete failed chat_id={} message_id={}: {error}",
+                    chat_id.0, message_id.0
+                ));
+                false
+            }
+        }
+    }
+
     /// Removes the message a switch replaced. Telegram cannot delete a
     /// message older than 48 hours, so that one only loses the list and
     /// keeps its own buttons.
@@ -2580,23 +2623,12 @@ where
         message_id: MessageId,
         stored: &StoredMarketSelection,
     ) {
-        if self
-            .actions
-            .execute(TelegramAction::DeleteMessage {
-                chat_id,
-                message_id,
-            })
-            .is_ok()
-        {
+        if self.delete_best_effort("switched market message", chat_id, message_id, None) {
             if let Some(signal_id) = stored.signal_id.as_deref() {
                 self.clear_token_signal_state(signal_id);
             }
             return;
         }
-        self.state_diagnostics.push(format!(
-            "switched market message delete failed chat_id={} message_id={}",
-            chat_id.0, message_id.0
-        ));
         let _ = self
             .actions
             .try_edit(TelegramAction::EditMessageReplyMarkup {
@@ -3823,21 +3855,12 @@ where
             return Ok(DispatchOutcome::Handled);
         };
         if action == "del" {
-            // Best effort: a double-tapped delete removes an already gone
-            // message, which must not fail the update into retries.
-            if self
-                .actions
-                .execute(TelegramAction::DeleteMessage {
-                    chat_id: ChatId(chat_id),
-                    message_id: MessageId(context.message_id),
-                })
-                .is_err()
-            {
-                self.state_diagnostics.push(format!(
-                    "callback delete failed chat_id={} message_id={}",
-                    context.chat_id, context.message_id
-                ));
-            }
+            self.delete_best_effort(
+                "callback",
+                ChatId(chat_id),
+                MessageId(context.message_id),
+                None,
+            );
             self.clear_token_signal_state(signal_id);
             if let Some(callback_id) = context.callback_id.as_deref() {
                 let _receipt = self
@@ -4316,10 +4339,12 @@ where
                 context.chat_id
             ));
         }
-        let _ = self.actions.execute(TelegramAction::DeleteMessage {
-            chat_id: ChatId(chat_id_value),
-            message_id: MessageId(context.message_id),
-        });
+        self.delete_best_effort(
+            "callback",
+            ChatId(chat_id_value),
+            MessageId(context.message_id),
+            None,
+        );
         Ok(DispatchOutcome::Handled)
     }
 
@@ -4421,20 +4446,12 @@ where
             TaskCallbackParse::Close => {
                 self.answer_callback_best_effort(context.callback_id.as_deref());
                 if let Ok(chat_id) = context.chat_id.parse::<i64>() {
-                    // Best effort: see the signal delete handler above.
-                    if self
-                        .actions
-                        .execute(TelegramAction::DeleteMessage {
-                            chat_id: ChatId(chat_id),
-                            message_id: MessageId(context.message_id),
-                        })
-                        .is_err()
-                    {
-                        self.state_diagnostics.push(format!(
-                            "callback delete failed chat_id={} message_id={}",
-                            context.chat_id, context.message_id
-                        ));
-                    }
+                    self.delete_best_effort(
+                        "callback",
+                        ChatId(chat_id),
+                        MessageId(context.message_id),
+                        None,
+                    );
                 }
                 return Ok(DispatchOutcome::Handled);
             }
@@ -4659,13 +4676,13 @@ where
             return Ok(DispatchOutcome::Handled);
         }
         if context.route == CallbackRoute::Topup
-            && context.data != "topup:open"
+            && topup_open_command(&context.data).is_none()
             && !context.personal_menu_allowed()
         {
             self.answer_callback_best_effort(context.callback_id.as_deref());
             return Ok(DispatchOutcome::Handled);
         }
-        if context.data == "topup:open" {
+        if let Some(command) = topup_open_command(&context.data) {
             let (Ok(chat_id), Some(user_id)) = (context.chat_id.parse::<i64>(), context.user_id)
             else {
                 self.answer_callback_best_effort(context.callback_id.as_deref());
@@ -4683,21 +4700,25 @@ where
             let action = plan_topup_command(
                 ChatId(chat_id),
                 MessageId(context.message_id),
-                "/topup",
+                &command,
                 &self.bot_name,
                 locale,
                 &context.chat_type,
                 self.billing_available,
                 self.lightning_checkout.is_some(),
             );
-            action
+            let opened = action
                 .map(|action| {
                     let action = self.with_stars_link(action, Some(user_id), locale);
                     self.actions.execute(context.personal_action(action))
                 })
-                .transpose()
-                .map_err(DispatchError::Action)?;
-            self.answer_callback_best_effort(context.callback_id.as_deref());
+                .transpose();
+            let callback_id = context.callback_id.as_deref();
+            if let Err(error) = opened {
+                let text = topup_menu_refused(locale);
+                return self.answer_failed_tap("top-up menu", error, callback_id, text);
+            }
+            self.answer_callback_best_effort(callback_id);
             return Ok(DispatchOutcome::Handled);
         }
         if context.data == "topup:close" || context.data.starts_with("chg:close:") {
@@ -4712,28 +4733,12 @@ where
             };
             self.answer_callback_best_effort(context.callback_id.as_deref());
             if allowed && let Ok(chat_id) = context.chat_id.parse::<i64>() {
-                // Best effort: a double-tapped close deletes an already gone
-                // message, which must not fail the update into retries.
-                if self
-                    .actions
-                    .execute(if context.data == "topup:close" {
-                        context.personal_action(TelegramAction::DeleteMessage {
-                            chat_id: ChatId(chat_id),
-                            message_id: MessageId(context.message_id),
-                        })
-                    } else {
-                        TelegramAction::DeleteMessage {
-                            chat_id: ChatId(chat_id),
-                            message_id: MessageId(context.message_id),
-                        }
-                    })
-                    .is_err()
-                {
-                    self.state_diagnostics.push(format!(
-                        "callback delete failed chat_id={} message_id={}",
-                        context.chat_id, context.message_id
-                    ));
-                }
+                self.delete_best_effort(
+                    "callback",
+                    ChatId(chat_id),
+                    MessageId(context.message_id),
+                    (context.data == "topup:close").then_some(&context),
+                );
             }
             return Ok(DispatchOutcome::Handled);
         }
@@ -4744,20 +4749,12 @@ where
             };
             self.answer_callback_best_effort(context.callback_id.as_deref());
             if page == "close" {
-                // Best effort: see the signal delete handler above.
-                if self
-                    .actions
-                    .execute(TelegramAction::DeleteMessage {
-                        chat_id: ChatId(id),
-                        message_id: MessageId(context.message_id),
-                    })
-                    .is_err()
-                {
-                    self.state_diagnostics.push(format!(
-                        "callback delete failed chat_id={} message_id={}",
-                        context.chat_id, context.message_id
-                    ));
-                }
+                self.delete_best_effort(
+                    "callback",
+                    ChatId(id),
+                    MessageId(context.message_id),
+                    None,
+                );
             } else {
                 let config = self
                     .config
@@ -5174,12 +5171,7 @@ where
         if let Some(page) = context.data.strip_prefix("cfg:page:") {
             self.answer_callback_best_effort(context.callback_id.as_deref());
             if page == "close" {
-                self.actions
-                    .execute(TelegramAction::DeleteMessage {
-                        chat_id,
-                        message_id,
-                    })
-                    .map_err(DispatchError::Action)?;
+                self.delete_best_effort("callback", chat_id, message_id, None);
             } else {
                 let (text, keyboard) = render_config_page(&current_config, locale, is_group, page);
                 self.actions
@@ -5336,7 +5328,17 @@ where
                 ));
                 true
             });
-        if !claimed {
+        // An invoice that could not be sent waits under its claim, so nobody
+        // gets a second one to pay.
+        let unsent = if claimed {
+            None
+        } else {
+            self.market_price_source
+                .as_mut()
+                .and_then(|source| source.load_selection(&claim_key).ok().flatten())
+                .and_then(|saved| serde_json::from_str::<LightningInvoice>(&saved).ok())
+        };
+        if !claimed && unsent.is_none() {
             return self.answer_callback_alert(
                 callback_id,
                 match locale {
@@ -5345,7 +5347,8 @@ where
                 },
             );
         }
-        let invoice = match checkout.create(user_id, chat_id.0, &pack, locale) {
+        let invoice = unsent.map_or_else(|| checkout.create(user_id, chat_id.0, &pack, locale), Ok);
+        let invoice = match invoice {
             Ok(invoice) => invoice,
             Err(error) => {
                 self.state_diagnostics.push(format!(
@@ -5362,36 +5365,31 @@ where
             }
         };
         let message = lightning_invoice_message(chat_id, &pack, &invoice, locale);
-        if context.chat_type != "private" {
+        let private = context.chat_type == "private";
+        let sent = if private {
+            self.send_lightning_qr(chat_id, message, &invoice.payreq)
+        } else {
             self.actions
                 .execute(context.personal_action(TelegramAction::SendMessage(message)))
-                .map_err(DispatchError::Action)?;
+        };
+        let receipt = match sent {
+            Ok(receipt) => {
+                if !claimed {
+                    self.save_invoice_claim(&claim_key, &invoice.charge_id, "1");
+                }
+                receipt
+            }
+            Err(error) => {
+                let unsent = serde_json::json!(invoice).to_string();
+                self.save_invoice_claim(&claim_key, &invoice.charge_id, &unsent);
+                let text = lightning_invoice_failed(locale);
+                return self.answer_failed_tap("Lightning invoice", error, callback_id, text);
+            }
+        };
+        if !private {
             self.answer_callback_best_effort(callback_id);
             return Ok(DispatchOutcome::Handled);
         }
-        // A QR code to scan from another device; plain text if Telegram
-        // refuses the photo.
-        let photo_receipt = bot_adapters::qr_code::lightning_invoice_png(&invoice.payreq)
-            .map(|png| {
-                self.actions.try_photo(TelegramAction::SendPhoto {
-                    chat_id,
-                    photo: png.into(),
-                    reply_to_message_id: None,
-                    caption: message.text.clone(),
-                    parse_mode: message.parse_mode,
-                    reply_markup: message.reply_markup.clone(),
-                })
-            })
-            .transpose()
-            .map_err(DispatchError::Action)?
-            .flatten();
-        let receipt = match photo_receipt {
-            Some(receipt) => receipt,
-            None => self
-                .actions
-                .execute(TelegramAction::SendMessage(message))
-                .map_err(DispatchError::Action)?,
-        };
         let _attachment = receipt
             .message_id
             .zip(self.lightning_checkout.as_mut())
@@ -5415,6 +5413,45 @@ where
                 .map_err(DispatchError::Action)?;
         }
         Ok(DispatchOutcome::Handled)
+    }
+
+    /// Sends the invoice as a QR code to scan from another device, or as plain
+    /// text if Telegram refuses the photo.
+    fn send_lightning_qr(
+        &mut self,
+        chat_id: ChatId,
+        message: SendMessage,
+        payreq: &str,
+    ) -> Result<ActionReceipt, Actions::Error> {
+        let photo = bot_adapters::qr_code::lightning_invoice_png(payreq)
+            .map(|png| {
+                self.actions.try_photo(TelegramAction::SendPhoto {
+                    chat_id,
+                    photo: png.into(),
+                    reply_to_message_id: None,
+                    caption: message.text.clone(),
+                    parse_mode: message.parse_mode,
+                    reply_markup: message.reply_markup.clone(),
+                })
+            })
+            .transpose()?
+            .flatten();
+        photo.map_or_else(
+            || self.actions.execute(TelegramAction::SendMessage(message)),
+            Ok,
+        )
+    }
+
+    /// Keeps under a claim the invoice that still has to be sent, or "1".
+    fn save_invoice_claim(&mut self, claim_key: &str, charge_id: &str, value: &str) {
+        let saved = self.market_price_source.as_mut().map_or(Ok(()), |source| {
+            source.save_selection(claim_key, value, TOPUP_INVOICE_CLAIM_TTL_SECONDS)
+        });
+        if let Err(error) = saved {
+            self.state_diagnostics.push(format!(
+                "lightning invoice claim charge_id={charge_id}: {error}"
+            ));
+        }
     }
 
     /// Puts the Stars payment link on a top-up menu, so the first tap opens
@@ -5481,6 +5518,29 @@ where
                 .map_err(DispatchError::Action)?;
         }
         Ok(DispatchOutcome::Handled)
+    }
+
+    /// Tells the person when Telegram rejects what their tap asked for. A
+    /// group refuses a private message when the tap is too old and the bot is
+    /// not an admin there, so the next tap can work. Any other failure is
+    /// returned, for a retry or for the admin.
+    fn answer_failed_tap(
+        &mut self,
+        what: &str,
+        error: Actions::Error,
+        callback_id: Option<&str>,
+        text: &str,
+    ) -> NativeDispatchResult<Config, Actions, Random> {
+        if self.actions.is_permanent_failure(&error) {
+            eprintln!("{what} rejected: {error}");
+            if let Err(error) = self.answer_callback_alert(callback_id, text) {
+                eprintln!("{what} alert failed: {error}");
+            }
+        }
+        if self.actions.is_private_message_refusal(&error) {
+            return Ok(DispatchOutcome::Handled);
+        }
+        Err(DispatchError::Action(error))
     }
 
     /// Admins are never treated as banned, so a ban left from before they
@@ -5925,10 +5985,7 @@ where
             // them.
             match evaluate_response_routing(&routing) {
                 ResponseRoutingEvaluation::NeedsRandomSample => {
-                    routing.random_sample = Some(
-                        self.reply_draw(chat_id.0, message_id.0)
-                            .map_err(DispatchError::Random)?,
-                    );
+                    routing.random_sample = Some(random_sample(chat_id.0, message_id.0));
                 }
                 resolved => break resolved,
             }
@@ -7379,7 +7436,7 @@ where
                     self.state_diagnostics
                         .push(format!("incoming command state: {error}"));
                 }
-                let response_text = match &action {
+                let mut response_text = match &action {
                     TelegramAction::SendMessage(message) => Some(message.text.clone()),
                     _ => None,
                 };
@@ -7390,9 +7447,27 @@ where
                         .map_err(DispatchError::Action)?;
                     ActionReceipt { message_id: None }
                 } else {
-                    self.actions
-                        .execute(action)
-                        .map_err(DispatchError::Action)?
+                    // A bot that is not a group admin may not answer a plain
+                    // command privately, but it may answer a button tap. A
+                    // hidden command stays unanswered: a public reply would
+                    // show the group who sent it.
+                    match self.actions.execute(action) {
+                        Err(error)
+                            if message.ephemeral_message_id.is_none()
+                                && self.actions.is_private_message_refusal(&error) =>
+                        {
+                            self.state_diagnostics.push(format!(
+                                "private top-up menu refused chat_id={}: {error}",
+                                chat_id.0
+                            ));
+                            let amount = &parsed.message_text;
+                            let button = topup_button_reply(chat_id, message_id, amount, locale);
+                            response_text = Some(button.text.clone());
+                            self.actions.execute(TelegramAction::SendMessage(button))
+                        }
+                        result => result,
+                    }
+                    .map_err(DispatchError::Action)?
                 };
                 // Only chats with an explicit language get their own menu; "auto"
                 // chats keep Telegram's app-language and all-groups menus, which
@@ -7591,6 +7666,7 @@ mod tests {
     use bot_core::lightning_topup::{LightningInvoice, lightning_invoice_failed};
     use bot_core::links::LinkReplacement;
     use bot_core::polymarket::parse_election_events;
+    use bot_core::routing::random_sample;
     use bot_core::rulo::{ExchangeQuote, RuloInput};
     use bot_core::scheduled_tasks::{ScheduledTask, TaskId, TaskSchedule, TaskStateError};
     use bot_core::stocks::StockQuote;
@@ -7661,6 +7737,7 @@ mod tests {
         DeleteMessage,
         AnswerCallback,
         SetCommands,
+        Ephemeral,
     }
 
     impl ActionKind {
@@ -7671,6 +7748,7 @@ mod tests {
                 Self::DeleteMessage => matches!(action, TelegramAction::DeleteMessage { .. }),
                 Self::AnswerCallback => matches!(action, TelegramAction::AnswerCallback { .. }),
                 Self::SetCommands => matches!(action, TelegramAction::SetCommands { .. }),
+                Self::Ephemeral => matches!(action, TelegramAction::Ephemeral { .. }),
             }
         }
     }
@@ -7781,7 +7859,11 @@ mod tests {
         type Error = &'static str;
 
         fn is_permanent_failure(&self, error: &Self::Error) -> bool {
-            *error == "synthetic permanent failure"
+            ["synthetic permanent failure", "synthetic not admin"].contains(error)
+        }
+
+        fn is_private_message_refusal(&self, error: &Self::Error) -> bool {
+            *error == "synthetic not admin"
         }
 
         fn execute(&mut self, action: TelegramAction) -> Result<ActionReceipt, Self::Error> {
@@ -14214,6 +14296,34 @@ mod tests {
             a,
             TelegramAction::EditMessage { .. } | TelegramAction::DeleteMessage { .. }
         )));
+    }
+
+    #[test]
+    fn closing_settings_twice_does_not_fail_the_second_tap() {
+        let mut dispatcher = dispatcher();
+        dispatcher.actions = failing_actions(
+            ActionKind::DeleteMessage,
+            usize::MAX,
+            "synthetic permanent failure",
+            true,
+        );
+        assert_eq!(
+            dispatcher.dispatch(callback_update("cfg:page:close", "private", Some("en"))),
+            Ok(DispatchOutcome::Handled)
+        );
+        assert!(
+            dispatcher
+                .actions
+                .0
+                .contains(&TelegramAction::DeleteMessage {
+                    chat_id: ChatId(-42),
+                    message_id: MessageId(7),
+                })
+        );
+        assert_eq!(
+            dispatcher.state_diagnostics(),
+            ["callback delete failed chat_id=-42 message_id=7: synthetic permanent failure"]
+        );
     }
 
     #[test]
@@ -22018,6 +22128,38 @@ mod tests {
     }
 
     #[test]
+    fn a_link_whose_original_cannot_be_deleted_is_fixed_once_and_remembered() {
+        // The second error is not permanent: failing the update would send the
+        // fixed link again on every retry.
+        for error in ["synthetic permanent failure", "synthetic timeout"] {
+            let mut dispatcher = configured(
+                ChatConfig {
+                    link_mode: "delete".to_owned(),
+                    ..english()
+                },
+                failing_actions(ActionKind::DeleteMessage, usize::MAX, error, false),
+            )
+            .with_link_replacement_source(Box::new(links(true)));
+            assert_eq!(
+                dispatcher.dispatch(update("https://x.com/a/status/1", Some("en"))),
+                Ok(DispatchOutcome::Handled)
+            );
+            assert!(
+                only_sent(&dispatcher.actions.0)
+                    .text
+                    .starts_with("https://fixupx.com/a/status/1")
+            );
+            assert_eq!(dispatcher.state.outgoing.len(), 1);
+            assert_eq!(
+                dispatcher.state_diagnostics(),
+                [format!(
+                    "fixed link original delete failed chat_id=-42 message_id=7: {error}"
+                )]
+            );
+        }
+    }
+
+    #[test]
     fn failed_supported_preview_is_suppressed_and_stored_as_user_context() {
         let config = Config {
             value: Ok(ChatConfig::default()),
@@ -22113,6 +22255,16 @@ mod tests {
 
     fn group_link_update(text: &str) -> IncomingUpdate {
         wrap_message(group_link_message(text))
+    }
+
+    /// The same message with an id whose random sample gets a reply or not.
+    fn sampled_group_message(text: &str, answered: bool) -> IncomingMessage {
+        let mut message = group_link_message(text);
+        let chat_id = message.chat_id.map_or(0, |chat_id| chat_id.0);
+        message.message_id = (1..)
+            .find(|id| (random_sample(chat_id, *id) < 0.1) == answered)
+            .map(MessageId);
+        message
     }
 
     fn group_link_message(text: &str) -> IncomingMessage {
@@ -22564,14 +22716,7 @@ mod tests {
     }
 
     #[test]
-    fn public_handler_and_default_random_boundary_are_usable() {
-        let mut samples = Samples {
-            choice_index: usize::MAX,
-            integer: BigInt::from(0_u8),
-            failing: false,
-        };
-        assert_eq!(samples.unit_interval(), Ok(0.9999));
-
+    fn public_handler_boundary_is_usable() {
         let mut native_dispatcher = dispatcher();
         let mut unsupported = update("synthetic message", None);
         unsupported.event = IncomingEvent::Unsupported;
@@ -23109,9 +23254,9 @@ mod tests {
         .with_trigger_words(vec!["gordo".to_owned()])
         .with_link_replacement_source(Box::new(links))
         .with_ai_conversation_source(Box::new(source));
-        dispatcher.random.choice_index = 0;
+        let message = sampled_group_message("che gordo mirá https://example.com/nota", true);
         assert_eq!(
-            dispatcher.dispatch(group_link_update("che gordo mirá https://example.com/nota")),
+            dispatcher.dispatch(wrap_message(message)),
             Ok(DispatchOutcome::Handled)
         );
         assert_eq!(requests.borrow().len(), 1);
@@ -24291,6 +24436,7 @@ mod tests {
         assert_eq!(sink.try_photo(message()), Ok(confirmed));
         assert_eq!(sink.0.len(), 5);
         assert!(!sink.is_permanent_failure(&"synthetic failure"));
+        assert!(!sink.is_private_message_refusal(&"synthetic failure"));
     }
 
     fn configured(
@@ -24322,52 +24468,37 @@ mod tests {
         callback_update_with_context(data, chat_id, chat_type, 7, Some(88), Some("en"), None)
     }
 
+    /// Any worker can get the retry of a failed update, even one of the next
+    /// process. If it chose again, it would usually ignore the message, and
+    /// a paid reply that Telegram failed to take would never be resent.
     #[test]
-    fn trigger_words_sample_random_replies_and_propagate_random_failures() {
-        let random_replies = ChatConfig {
-            ai_random_replies: true,
-            ..ChatConfig::default()
-        };
-        let (source, (prepared, ignored, _deliveries)) =
-            ai_source(Ok(AiPreparation::reply("respuesta", None)));
-        let mut dispatcher = configured(random_replies.clone(), Actions::default())
-            .with_trigger_words(vec!["gordo".to_owned()])
-            .with_ai_conversation_source(Box::new(source));
-        dispatcher.random.choice_index = 0;
-        assert_eq!(
-            dispatcher.dispatch(group_link_update("che gordo, qué hacés")),
-            Ok(DispatchOutcome::Handled)
-        );
-        assert_eq!(prepared.borrow().len(), 1);
-        assert!(prepared.borrow()[0].spontaneous);
-        assert!(ignored.borrow().is_empty());
-        // A retry of the same message makes the same choice, so a reply that
-        // Telegram failed to take is resent instead of dropped.
-        dispatcher.random.choice_index = 9_000;
-        assert_eq!(
-            dispatcher.dispatch(group_link_update("che gordo, qué hacés")),
-            Ok(DispatchOutcome::Handled)
-        );
-        assert_eq!(prepared.borrow().len(), 2);
-        // Only the latest 64 draws are kept: 65 more push out the group
-        // message and the first of them.
-        for message_id in 0..=64 {
-            assert_eq!(dispatcher.reply_draw(-1, message_id), Ok(0.9));
+    fn every_worker_makes_the_same_random_reply_choice_for_a_message() {
+        for answered in [true, false] {
+            let message = sampled_group_message("che gordo, qué hacés", answered);
+            for choice_index in [0, 9_000] {
+                let (source, (prepared, ignored, _deliveries)) =
+                    ai_source(Ok(AiPreparation::reply("respuesta", None)));
+                let random_replies = ChatConfig {
+                    ai_random_replies: true,
+                    ..ChatConfig::default()
+                };
+                let mut worker = configured(random_replies, Actions::default())
+                    .with_trigger_words(vec!["gordo".to_owned()])
+                    .with_ai_conversation_source(Box::new(source));
+                worker.random.choice_index = choice_index;
+                assert_eq!(
+                    worker.dispatch(wrap_message(message.clone())),
+                    Ok(DispatchOutcome::Handled)
+                );
+                let spontaneous = prepared
+                    .borrow()
+                    .iter()
+                    .map(|input| input.spontaneous)
+                    .collect::<Vec<_>>();
+                assert_eq!(spontaneous, vec![true; usize::from(answered)]);
+                assert_eq!(ignored.borrow().len(), usize::from(!answered));
+            }
         }
-        dispatcher.random.choice_index = 0;
-        assert_eq!(dispatcher.reply_draw(-1, 64), Ok(0.9));
-        assert_eq!(dispatcher.reply_draw(-1, 0), Ok(0.0));
-
-        let (source, _observations) = ai_source(Ok(AiPreparation::silent()));
-        let mut failing = configured(random_replies, Actions::default())
-            .with_trigger_words(vec!["gordo".to_owned()])
-            .with_ai_conversation_source(Box::new(source));
-        failing.random.failing = true;
-        assert_eq!(
-            failing.dispatch(group_link_update("che gordo")),
-            Err(DispatchError::Random("synthetic random failure"))
-        );
-        assert!(failing.actions.0.is_empty());
     }
 
     #[test]
@@ -26739,6 +26870,164 @@ mod tests {
         }
     }
 
+    /// Telegram answers BOT_NOT_ADMIN to a private menu sent for a plain group
+    /// command when the bot is not an admin there.
+    #[test]
+    fn group_topup_offers_a_button_where_the_bot_may_not_send_private_menus() {
+        for (language, command, text, label, data) in [
+            (
+                "en",
+                "/topup 50",
+                "Tap the button to add credits. Only you will see the menu",
+                "Add credits",
+                "topup:open:50",
+            ),
+            (
+                "es",
+                "/topup",
+                "Tocá el botón para cargar créditos. El menú lo ves solo vos",
+                "Cargar créditos",
+                "topup:open:100",
+            ),
+        ] {
+            let mut bot = configured(
+                ChatConfig {
+                    language: language.to_owned(),
+                    ..ChatConfig::default()
+                },
+                failing_actions(ActionKind::Ephemeral, 1, "synthetic not admin", false),
+            );
+            let command = message_update(command, Some(language), |message| {
+                message.chat_type = Some("supergroup".to_owned());
+            });
+            assert_eq!(bot.dispatch(command), Ok(DispatchOutcome::Handled));
+            let reply = last_sent(&bot.actions.0);
+            assert_eq!(reply.chat_id, ChatId(-42));
+            assert_eq!(reply.reply_to_message_id, Some(MessageId(7)));
+            assert_eq!(reply.text, text);
+            assert_eq!(
+                reply.reply_markup,
+                Some(bot_core::telegram_actions::InlineKeyboardMarkup {
+                    inline_keyboard: vec![vec![bot_core::menu_ui::button(label, data)]],
+                })
+            );
+            // A reply to the button is a reply to a command, not to the AI.
+            let outgoing = bot.state.outgoing.last();
+            assert!(outgoing.is_some_and(|plan| format!("{plan:?}").contains(text)));
+        }
+    }
+
+    #[test]
+    fn the_topup_button_opens_the_private_menu_on_the_asked_amount() {
+        for (data, amount) in [
+            ("topup:open:50", "50 credits"),
+            ("topup:open", "100 credits"),
+            ("topup:open:0", "100 credits"),
+            ("topup:open:x", "100 credits"),
+        ] {
+            let mut bot = configured(english(), Actions::default());
+            assert_eq!(
+                bot.dispatch(callback_update(data, "supergroup", Some("en"))),
+                Ok(DispatchOutcome::Handled)
+            );
+            let wire = topup_wire(&bot.actions.0);
+            assert_eq!(wire[1].0, "sendMessage", "{data}");
+            assert_eq!(
+                wire[1].1["ephemeral_message_parameters"],
+                json!({"receiver_user_id":88,"callback_query_id":"callback-1"})
+            );
+            assert!(
+                wire[1].1["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(amount)),
+                "{data}"
+            );
+        }
+    }
+
+    /// The next tap can work, so the person is told and the admin is not.
+    #[test]
+    fn a_topup_button_tapped_too_long_ago_can_be_tapped_again() {
+        let refused = "synthetic not admin";
+        for (language, text) in [
+            ("en", "I couldn't open the menu. Try again in a bit"),
+            ("es", "No pude abrir el menú. Probá de nuevo en un rato"),
+        ] {
+            let mut bot = configured(
+                ChatConfig {
+                    language: language.to_owned(),
+                    ..ChatConfig::default()
+                },
+                failing_actions(ActionKind::Ephemeral, 1, refused, false),
+            );
+            let tap = || callback_update("topup:open:50", "supergroup", Some(language));
+            assert_eq!(bot.dispatch(tap()), Ok(DispatchOutcome::Handled));
+            assert_eq!(callback_alerts(&bot.actions.0), [(text.to_owned(), true)]);
+            assert!(sent_messages(&bot.actions.0).is_empty());
+
+            bot.actions.0.clear();
+            assert_eq!(bot.dispatch(tap()), Ok(DispatchOutcome::Handled));
+            assert_eq!(topup_wire(&bot.actions.0)[1].0, "sendMessage");
+        }
+        // The admin must hear about any other rejection, and a timeout is
+        // retried before the person hears anything.
+        let rejected = "synthetic permanent failure";
+        let text = "I couldn't open the menu. Try again in a bit";
+        for (chat_type, kind, error) in [
+            ("supergroup", ActionKind::Ephemeral, "synthetic timeout"),
+            ("supergroup", ActionKind::Ephemeral, rejected),
+            ("private", ActionKind::SendMessage, rejected),
+        ] {
+            let mut bot = configured(english(), failing_actions(kind, 1, error, false));
+            assert_eq!(
+                bot.dispatch(callback_update("topup:open", chat_type, Some("en"))),
+                Err(DispatchError::Action(error))
+            );
+            let alerts = callback_alerts(&bot.actions.0);
+            let told = error == rejected;
+            assert_eq!(alerts, vec![(text.to_owned(), true); usize::from(told)]);
+        }
+    }
+
+    #[test]
+    fn a_refused_hidden_topup_never_gets_a_public_reply() {
+        let mut bot = configured(
+            english(),
+            failing_actions(ActionKind::Ephemeral, 1, "synthetic not admin", false),
+        );
+        let command = message_update("/topup", Some("en"), |message| {
+            message.chat_type = Some("supergroup".to_owned());
+            message.ephemeral_message_id = Some(71);
+        });
+        assert_eq!(
+            bot.dispatch(command),
+            Err(DispatchError::Action("synthetic not admin"))
+        );
+        assert!(
+            !bot.actions
+                .0
+                .iter()
+                .any(|action| matches!(action, TelegramAction::SendMessage(_)))
+        );
+    }
+
+    /// A timeout can work later, and the admin must hear about a menu that
+    /// Telegram rejects for any other reason.
+    #[test]
+    fn a_group_topup_that_fails_for_another_reason_gets_no_button() {
+        for error in ["synthetic timeout", "synthetic permanent failure"] {
+            let mut bot = configured(
+                english(),
+                failing_actions(ActionKind::Ephemeral, 1, error, false),
+            );
+            let command = message_update("/topup", Some("en"), |message| {
+                message.chat_type = Some("supergroup".to_owned());
+            });
+            assert_eq!(bot.dispatch(command), Err(DispatchError::Action(error)));
+            assert!(sent_messages(&bot.actions.0).is_empty());
+        }
+    }
+
     /// The last menu's Stars button as (link, callback).
     fn stars_button(actions: &[TelegramAction]) -> (Option<String>, Option<String>) {
         last_sent(actions)
@@ -26879,6 +27168,248 @@ mod tests {
         assert!(
             matches!(&bot.actions.0[0],TelegramAction::Ephemeral{receiver_user_id:42,action,..} if matches!(action.as_ref(),TelegramAction::SendMessage(m) if m.text.contains("Top-up complete")))
         );
+    }
+
+    #[test]
+    fn a_payment_result_the_group_refuses_reaches_the_payers_own_chat() {
+        for (error, expected) in [
+            ("synthetic permanent failure", Ok(DispatchOutcome::Handled)),
+            (
+                "synthetic timeout",
+                Err(DispatchError::Action("synthetic timeout")),
+            ),
+        ] {
+            let mut bot = dispatcher().with_payment_sink(Box::new(Payments {
+                result: Ok(StarPaymentReceipt {
+                    inserted: true,
+                    user_balance: 5300,
+                }),
+                records: Rc::default(),
+            }));
+            bot.actions = failing_actions(ActionKind::Ephemeral, 1, error, false);
+            let update = successful_payment_update_in_chat("p50", 42, 25, Some("en"), "supergroup");
+            assert_eq!(bot.dispatch(update), expected);
+            if expected.is_ok() {
+                let notice = only_sent(&bot.actions.0);
+                assert_eq!(notice.chat_id, ChatId(42));
+                assert_eq!(notice.reply_to_message_id, None);
+                assert!(notice.text.contains("Top-up complete"));
+            } else {
+                assert!(bot.actions.0.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_payment_result_nobody_accepts_does_not_fail_the_recorded_payment() {
+        let records = Rc::new(RefCell::new(Vec::new()));
+        let mut bot = dispatcher().with_payment_sink(Box::new(Payments {
+            result: Ok(StarPaymentReceipt {
+                inserted: true,
+                user_balance: 5300,
+            }),
+            records: Rc::clone(&records),
+        }));
+        bot.actions = failing_actions(ActionKind::Any, 2, "synthetic permanent failure", true);
+        let update = successful_payment_update_in_chat("p50", 42, 25, Some("en"), "supergroup");
+        assert_eq!(bot.dispatch(update), Ok(DispatchOutcome::Handled));
+        assert_eq!(records.borrow().len(), 1);
+        assert!(matches!(
+            bot.actions.0.as_slice(),
+            [
+                TelegramAction::Ephemeral { .. },
+                TelegramAction::SendMessage(_)
+            ]
+        ));
+    }
+
+    /// This person paid and got nothing, so the admin must hear about it even
+    /// when the person was told in private.
+    #[test]
+    fn a_payment_that_was_not_credited_fails_the_update_when_the_group_refuses_the_notice() {
+        for (kind, refusals) in [(ActionKind::Ephemeral, 1), (ActionKind::Any, 2)] {
+            let mut bot = dispatcher();
+            bot.actions = failing_actions(kind, refusals, "synthetic permanent failure", true);
+            // The pack costs 25 Stars.
+            let update = successful_payment_update_in_chat("p50", 42, 24, Some("en"), "supergroup");
+            assert_eq!(
+                bot.dispatch(update),
+                Err(DispatchError::Action("synthetic permanent failure"))
+            );
+            assert!(matches!(
+                bot.actions.0.as_slice(),
+                [
+                    TelegramAction::Ephemeral { .. },
+                    TelegramAction::SendMessage(message)
+                ] if message.chat_id == ChatId(42) && message.text.contains("invalid payment")
+            ));
+        }
+    }
+
+    #[test]
+    fn an_unsent_invoice_that_cannot_be_kept_is_a_diagnostic() {
+        let mut bot = lightning_dispatcher(
+            failing_actions(ActionKind::Ephemeral, 1, "synthetic timeout", false),
+            Some(FakeLightningCheckout::default()),
+        )
+        .with_market_price_source(Box::new(ScriptedTakeMarketPrices {
+            load: Ok(None),
+            takes: RefCell::new(VecDeque::new()),
+            saves: RefCell::new(VecDeque::from([Err("redis down".to_owned())])),
+            candidate: market_candidate_quote(),
+        }));
+        assert_eq!(
+            bot.dispatch(ephemeral_topup_callback("topup:ln:p50", 88, 88)),
+            Err(DispatchError::Action("synthetic timeout"))
+        );
+        assert!(
+            bot.state_diagnostics()
+                .contains(&"lightning invoice claim charge_id=charge-1: redis down".to_owned()),
+            "{:?}",
+            bot.state_diagnostics()
+        );
+    }
+
+    /// The retry of a send that timed out must not add a second invoice.
+    #[test]
+    fn an_invoice_that_may_not_have_arrived_is_sent_again_instead_of_a_new_one() {
+        let private = || callback_update("topup:ln:p50", "private", Some("en"));
+        for (update, kind, photo, error) in [
+            (
+                ephemeral_topup_callback("topup:ln:p50", 88, 88),
+                ActionKind::Ephemeral,
+                Attempt::Skip,
+                "synthetic timeout",
+            ),
+            (
+                private(),
+                ActionKind::SendMessage,
+                Attempt::Skip,
+                "synthetic timeout",
+            ),
+            (
+                private(),
+                ActionKind::DeleteMessage,
+                Attempt::Fail,
+                "synthetic photo failure",
+            ),
+        ] {
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let mut actions = failing_actions(kind, 1, "synthetic timeout", false);
+            actions.1.photo = photo;
+            let mut bot = lightning_dispatcher(
+                actions,
+                Some(FakeLightningCheckout {
+                    log: Rc::clone(&log),
+                    ..FakeLightningCheckout::default()
+                }),
+            )
+            .with_market_price_source(Box::new(SelectableMarketPrices {
+                initial: market_selection_load(None),
+                candidate: market_candidate_quote(),
+                stored: Rc::default(),
+                selected: Rc::default(),
+            }));
+            assert_eq!(
+                bot.dispatch(update.clone()),
+                Err(DispatchError::Action(error))
+            );
+            bot.actions.1.photo = Attempt::Skip;
+            assert_eq!(bot.dispatch(update.clone()), Ok(DispatchOutcome::Handled));
+            // It is on screen now, so one more tap shows nothing new.
+            assert_eq!(bot.dispatch(update), Ok(DispatchOutcome::Handled));
+            assert_eq!(
+                callback_alerts(&bot.actions.0).last(),
+                Some(&("The invoice is already above".to_owned(), true))
+            );
+            let created = log
+                .borrow()
+                .iter()
+                .filter(|entry| entry.starts_with("create"))
+                .count();
+            assert_eq!(created, 1);
+            let invoices = topup_wire(&bot.actions.0)
+                .iter()
+                .filter(|(_, body)| body.to_string().contains("lnbc1synthetic"))
+                .count();
+            assert_eq!(invoices, 1);
+        }
+    }
+
+    /// Telegram takes a group invoice only within 15 seconds of the tap when
+    /// the bot is not an admin. The person must be able to tap again.
+    #[test]
+    fn a_group_invoice_telegram_refuses_can_be_requested_again() {
+        let refused = "synthetic not admin";
+        for (kind, refusals, error, first, alerted) in [
+            (
+                ActionKind::Ephemeral,
+                1,
+                refused,
+                Ok(DispatchOutcome::Handled),
+                true,
+            ),
+            // The tap is too old for the alert too.
+            (
+                ActionKind::Any,
+                2,
+                refused,
+                Ok(DispatchOutcome::Handled),
+                false,
+            ),
+            (
+                ActionKind::Ephemeral,
+                1,
+                "synthetic timeout",
+                Err(DispatchError::Action("synthetic timeout")),
+                false,
+            ),
+            // The admin must hear about an invoice Telegram rejects.
+            (
+                ActionKind::Ephemeral,
+                1,
+                "synthetic permanent failure",
+                Err(DispatchError::Action("synthetic permanent failure")),
+                true,
+            ),
+        ] {
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let mut bot = lightning_dispatcher(
+                failing_actions(kind, refusals, error, false),
+                Some(FakeLightningCheckout {
+                    log: Rc::clone(&log),
+                    ..FakeLightningCheckout::default()
+                }),
+            )
+            .with_market_price_source(Box::new(SelectableMarketPrices {
+                initial: market_selection_load(None),
+                candidate: market_candidate_quote(),
+                stored: Rc::default(),
+                selected: Rc::default(),
+            }));
+            assert_eq!(
+                bot.dispatch(ephemeral_topup_callback("topup:ln:p50", 88, 88)),
+                first
+            );
+            let failed = lightning_invoice_failed(bot_core::locale::Locale::En).to_owned();
+            let alerts = if alerted {
+                vec![(failed, true)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(callback_alerts(&bot.actions.0), alerts);
+
+            assert_eq!(
+                bot.dispatch(ephemeral_topup_callback("topup:ln:p50", 88, 88)),
+                Ok(DispatchOutcome::Handled)
+            );
+            assert!(bot.actions.0.iter().any(|action| matches!(
+                action,
+                TelegramAction::Ephemeral { action, .. }
+                    if matches!(action.as_ref(), TelegramAction::SendMessage(_))
+            )));
+            assert_eq!(log.borrow().len(), 1);
+        }
     }
 
     #[test]

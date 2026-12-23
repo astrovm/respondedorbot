@@ -4,6 +4,8 @@
 //! Telegram pays out per Star plus OpenNode's fee, so a pack nets the same
 //! either way and buyers skip Telegram's cut.
 
+use serde::{Deserialize, Serialize};
+
 use crate::credit_units::{CreditUnits, display_credit_units};
 use crate::locale::Locale;
 use crate::menu_ui::localized;
@@ -68,7 +70,7 @@ pub fn parse_lightning_callback(data: &str) -> Option<LightningCallback> {
 }
 
 /// What the payment provider returned for a new charge.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LightningInvoice {
     pub charge_id: String,
     pub payreq: String,

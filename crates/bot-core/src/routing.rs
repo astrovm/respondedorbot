@@ -1,5 +1,7 @@
 //! Deterministic message-routing decisions.
 
+use sha2::{Digest, Sha256};
+
 use crate::telegram_input::{Attachment, without_poll_notes};
 
 /// Normalized facts needed to decide automatic media processing.
@@ -95,7 +97,8 @@ pub fn is_link_fix_text(text: &str) -> bool {
     })
 }
 
-/// Evaluate response routing while preserving explicit config and RNG effects.
+/// Evaluate response routing, or ask for the trigger words or the random
+/// sample when they are missing.
 #[must_use]
 pub fn evaluate_response_routing(input: &ResponseRoutingInput) -> ResponseRoutingEvaluation {
     if !input.known_command
@@ -145,6 +148,17 @@ pub fn evaluate_response_routing(input: &ResponseRoutingInput) -> ResponseRoutin
     }
 }
 
+/// The random sample of a group message, from 0 up to 1, always the same for
+/// the same message. A failed update is retried by any worker, even after a
+/// restart. With a new sample the retry would usually ignore the message, and
+/// a paid reply that Telegram failed to take would never be resent.
+#[must_use]
+pub fn random_sample(chat_id: i64, message_id: i64) -> f64 {
+    let digest = Sha256::digest(format!("{chat_id}:{message_id}"));
+    let [a, b, c, d, ..] = <[u8; 32]>::from(digest);
+    f64::from(u32::from_be_bytes([a, b, c, d])) / 4_294_967_296.0
+}
+
 /// Whether `text` uses `word` as a word of its own. Plurals ("bots") and
 /// stretched endings ("gordooo") still count; "robot" and "botón" don't.
 fn mentions_trigger_word(text: &str, word: &str) -> bool {
@@ -170,7 +184,7 @@ mod tests {
 
     use super::{
         Attachment, MediaRoutingInput, ResponseRoutingEvaluation, ResponseRoutingInput,
-        evaluate_response_routing, mentions_trigger_word, should_auto_process_media,
+        evaluate_response_routing, mentions_trigger_word, random_sample, should_auto_process_media,
     };
 
     fn input() -> MediaRoutingInput {
@@ -505,6 +519,24 @@ mod tests {
         };
         assert_eq!(reply(true), ResponseRoutingEvaluation::Ignore);
         assert_eq!(reply(false), ResponseRoutingEvaluation::Respond);
+    }
+
+    #[test]
+    fn random_samples_spread_evenly_over_the_messages_of_each_chat() {
+        let samples = |chat_id| (1..=10_000).map(move |id| random_sample(chat_id, id));
+        for chat_id in [-1_001_234_567_890, -42] {
+            for tenth in 0..10 {
+                let from = f64::from(tenth) / 10.0;
+                let count = samples(chat_id)
+                    .filter(|sample| (from..from + 0.1).contains(sample))
+                    .count();
+                assert!((900..=1_100).contains(&count), "{chat_id} {from}: {count}");
+            }
+        }
+        // Another chat's message with the same id is another draw.
+        let equal = samples(-42).zip(samples(-43)).filter(|(a, b)| a == b);
+        assert_eq!(equal.count(), 0);
+        assert!(samples(-42).eq(samples(-42)));
     }
 
     #[test]

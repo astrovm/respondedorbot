@@ -34,7 +34,7 @@ use crate::operational_reporting::{
     TelegramOperationalReporter,
 };
 use crate::reconciliation::ActiveOperationRegistry;
-use crate::runtime::{PollingRuntime, StepOutcome, UpdateHandler, UpdateSource};
+use crate::runtime::{PollingRuntime, StepOutcome, UpdateFailure, UpdateHandler, UpdateSource};
 use crate::scheduler::SchedulerMode;
 
 #[must_use]
@@ -127,6 +127,26 @@ pub enum PollHealth<'a> {
     Recovered,
 }
 
+/// What the polling loop tells its reporter about an update that failed: it
+/// will run again, or the bot gave up on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedUpdate<'a> {
+    Retrying(&'a UpdateFailure),
+    Quarantined(&'a UpdateFailure),
+}
+
+fn for_each_failed_update(
+    retrying: &[UpdateFailure],
+    quarantined: &[UpdateFailure],
+    report: impl FnMut(FailedUpdate<'_>),
+) {
+    retrying
+        .iter()
+        .map(FailedUpdate::Retrying)
+        .chain(quarantined.iter().map(FailedUpdate::Quarantined))
+        .for_each(report);
+}
+
 pub fn run_polling_until<Source, Handler, Stop, Wait, ReportPoll, ReportHandler>(
     runtime: &mut PollingRuntime<Source, Handler>,
     mut should_stop: Stop,
@@ -141,7 +161,7 @@ where
     Stop: FnMut() -> bool,
     Wait: FnMut(Duration),
     ReportPoll: FnMut(PollHealth<'_>),
-    ReportHandler: FnMut(i64, &str),
+    ReportHandler: FnMut(FailedUpdate<'_>),
 {
     let mut failing = false;
     let recovered = |failing: &mut bool, report_poll: &mut ReportPoll| {
@@ -163,15 +183,7 @@ where
                 quarantined,
             }) => {
                 recovered(&mut failing, &mut report_poll);
-                for failure in retrying {
-                    report_handler_failure(failure.update_id, &failure.error);
-                }
-                for failure in quarantined {
-                    report_handler_failure(
-                        failure.update_id,
-                        &format!("quarantined without further retries: {}", failure.error),
-                    );
-                }
+                for_each_failed_update(&retrying, &quarantined, &mut report_handler_failure);
             }
             Ok(StepOutcome::Idle | StepOutcome::Dispatched { .. }) => {
                 recovered(&mut failing, &mut report_poll);
@@ -277,8 +289,19 @@ fn report_poll_health(
     }
 }
 
+/// Tells the admin about an update the bot gave up on. One that will run
+/// again is only logged: most work on the next try, and one that never does
+/// is reported when the retries run out.
+fn report_failed_update(reports: &BackgroundReports, failed: FailedUpdate<'_>) {
+    let report = update_failure_report(failed);
+    match failed {
+        FailedUpdate::Retrying(_) => eprintln!("{}", report.text()),
+        FailedUpdate::Quarantined(_) => log_and_queue(reports, report),
+    }
+}
+
 /// Polls until a shutdown signal or `failed` asks to stop, reporting poll
-/// retries and update failures to the admin in the background.
+/// outages and quarantined updates to the admin in the background.
 fn poll_until_stopped<Source, Handler>(
     runtime: &mut PollingRuntime<Source, Handler>,
     stopping: &AtomicBool,
@@ -296,8 +319,28 @@ where
         || stopping.load(Ordering::Acquire) || failed(),
         |duration| interruptible_wait(stopping, duration),
         |health| report_poll_health(&mut outage, reports, health, Instant::now()),
-        |update_id, error| log_and_queue(reports, update_failure_report(update_id, error)),
+        |failed| report_failed_update(reports, failed),
     )
+}
+
+/// Finishes the accepted updates and reports the ones that failed on the way
+/// out, when nothing polls anymore.
+fn stop_polling<Source, Handler>(
+    runtime: &mut PollingRuntime<Source, Handler>,
+    reports: &BackgroundReports,
+) where
+    Source: UpdateSource,
+    Handler: UpdateHandler,
+    Handler::Error: Display,
+{
+    let failures = runtime.shutdown();
+    for_each_failed_update(&failures.retrying, &failures.quarantined, |failed| {
+        report_failed_update(reports, failed);
+    });
+    if let Some(error) = failures.fatal {
+        let report = format!("Telegram update queue failed during the shutdown: {error}");
+        log_and_queue(reports, OperationalReport::new(report));
+    }
 }
 
 fn telegram_transport(
@@ -406,8 +449,14 @@ fn poll_retry_report(failure: &PollFailure) -> OperationalReport {
     OperationalReport::new(format!("Telegram polling retry: {failure:?}"))
 }
 
-fn update_failure_report(update_id: i64, error: &str) -> OperationalReport {
-    OperationalReport::new(format!("Telegram update {update_id} failed: {error}"))
+fn update_failure_report(failed: FailedUpdate<'_>) -> OperationalReport {
+    let (UpdateFailure { update_id, error }, fate) = match failed {
+        FailedUpdate::Retrying(failure) => (failure, "will be retried"),
+        FailedUpdate::Quarantined(failure) => (failure, "quarantined without further retries"),
+    };
+    OperationalReport::new(format!(
+        "Telegram update {update_id} failed: {fate}: {error}"
+    ))
 }
 
 fn log_and_queue(reports: &BackgroundReports, report: OperationalReport) {
@@ -570,7 +619,7 @@ pub fn run_production(config: &ProductionConfig) -> Result<(), String> {
         let report = OperationalReport::new(format!("Telegram polling runtime failed: {error}"));
         reports.report(report);
     }
-    runtime.shutdown();
+    stop_polling(&mut runtime, &reports);
     let shutdown_result = supervisor.stop().map_err(error_text);
     reports.shutdown();
     polling_result.and(shutdown_result)
@@ -591,18 +640,20 @@ mod tests {
     use bot_core::telegram_actions::TelegramAction;
 
     use super::{
-        BackgroundReports, MAX_LOGGED_DIAGNOSTIC_CHARS, PollHealth, PollOutage, SecretRedactor,
-        ShutdownHandler, build_operational_reporter, configure_telegram_api, diagnostic_line,
-        diagnostic_log, install_shutdown_handler, interruptible_wait, log_and_queue,
-        opennode_options, poll_failure_is_transient, poll_retry_report, poll_until_stopped,
-        production_secrets, publish_commands, refresh_chat_menus, report_best_effort,
-        report_poll_health, retry_delay, run_polling_until, telegram_transport,
-        update_failure_report,
+        BackgroundReports, FailedUpdate, MAX_LOGGED_DIAGNOSTIC_CHARS, PollHealth, PollOutage,
+        SecretRedactor, ShutdownHandler, build_operational_reporter, configure_telegram_api,
+        diagnostic_line, diagnostic_log, install_shutdown_handler, interruptible_wait,
+        log_and_queue, opennode_options, poll_failure_is_transient, poll_retry_report,
+        poll_until_stopped, production_secrets, publish_commands, refresh_chat_menus,
+        report_best_effort, report_poll_health, retry_delay, run_polling_until, stop_polling,
+        telegram_transport, update_failure_report,
     };
     use crate::config::ProductionConfig;
     use crate::dispatcher::{ActionReceipt, ActionSink};
     use crate::operational_reporting::{OperationalReport, OperationalReporter};
-    use crate::runtime::{PollingRuntime, UpdateHandler, UpdateSource};
+    use crate::runtime::{
+        BackgroundUpdateFailures, PollingRuntime, UpdateFailure, UpdateHandler, UpdateSource,
+    };
 
     #[derive(Default)]
     struct Sink {
@@ -829,9 +880,11 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct ScriptedHandler {
         failing: Vec<i64>,
         handled: Rc<RefCell<Vec<i64>>>,
+        background: BackgroundUpdateFailures,
     }
 
     impl UpdateHandler for ScriptedHandler {
@@ -842,6 +895,9 @@ mod tests {
             }
             self.handled.borrow_mut().push(update.update_id);
             Ok(())
+        }
+        fn take_background_failures(&mut self) -> BackgroundUpdateFailures {
+            std::mem::take(&mut self.background)
         }
     }
 
@@ -863,6 +919,7 @@ mod tests {
             ScriptedHandler {
                 failing,
                 handled: Rc::clone(&handled),
+                ..ScriptedHandler::default()
             },
         );
         (runtime, offsets, handled)
@@ -873,7 +930,8 @@ mod tests {
         waits: Vec<Duration>,
         retries: Vec<PollFailure>,
         recoveries: usize,
-        failures: Vec<(i64, String)>,
+        retrying: Vec<UpdateFailure>,
+        quarantined: Vec<UpdateFailure>,
     }
 
     /// Runs `steps` polling iterations, recording every callback.
@@ -892,13 +950,21 @@ mod tests {
                 PollHealth::Failed(failure) => log.borrow_mut().retries.push(failure.clone()),
                 PollHealth::Recovered => log.borrow_mut().recoveries += 1,
             },
-            |update_id, error| {
-                log.borrow_mut()
-                    .failures
-                    .push((update_id, error.to_owned()))
+            |failed| match failed {
+                FailedUpdate::Retrying(failure) => log.borrow_mut().retrying.push(failure.clone()),
+                FailedUpdate::Quarantined(failure) => {
+                    log.borrow_mut().quarantined.push(failure.clone());
+                }
             },
         );
         (result, log.into_inner())
+    }
+
+    fn handler_failure(update_id: i64) -> UpdateFailure {
+        UpdateFailure {
+            update_id,
+            error: "synthetic handler failure".to_owned(),
+        }
     }
 
     fn update(update_id: i64) -> IncomingUpdate {
@@ -926,17 +992,8 @@ mod tests {
         assert_eq!(log.waits, [Duration::from_secs(1)]);
         assert_eq!(log.retries, [PollFailure::Conflict]);
         assert_eq!(*handled.borrow(), [10, 12]);
-        assert_eq!(
-            log.failures,
-            [
-                (11, "synthetic handler failure".to_owned()),
-                (11, "synthetic handler failure".to_owned()),
-                (
-                    11,
-                    "quarantined without further retries: synthetic handler failure".to_owned()
-                ),
-            ]
-        );
+        assert_eq!(log.retrying, [handler_failure(11), handler_failure(11)]);
+        assert_eq!(log.quarantined, [handler_failure(11)]);
         assert_eq!(*offsets.borrow(), [None, None, None, None, Some(12)]);
         assert_eq!(runtime.offset(), Some(13));
     }
@@ -962,7 +1019,8 @@ mod tests {
         assert_eq!(log.retries, [failure.clone(), failure.clone(), failure]);
         assert_eq!(log.recoveries, 1);
         assert_eq!(log.waits.len(), 3);
-        assert_eq!(log.failures, [(5, "synthetic handler failure".to_owned())]);
+        assert_eq!(log.retrying, [handler_failure(5)]);
+        assert_eq!(log.quarantined, []);
     }
 
     #[test]
@@ -1277,10 +1335,16 @@ mod tests {
 
         let retry = poll_retry_report(&PollFailure::Conflict);
         assert_eq!(retry.text(), "Telegram polling retry: Conflict");
-        let update = update_failure_report(42, "synthetic failure");
+        let failure = handler_failure(42);
+        assert_eq!(
+            update_failure_report(FailedUpdate::Retrying(&failure)).text(),
+            "Telegram update 42 failed: will be retried: synthetic handler failure"
+        );
+        let update = update_failure_report(FailedUpdate::Quarantined(&failure));
         assert_eq!(
             update.text(),
-            "Telegram update 42 failed: synthetic failure"
+            "Telegram update 42 failed: quarantined without further retries: \
+             synthetic handler failure"
         );
 
         let recorder = std::sync::Arc::new(Recorder::default());
@@ -1297,7 +1361,7 @@ mod tests {
     }
 
     #[test]
-    fn production_polling_reports_update_failures_and_retries_until_stopped() {
+    fn the_admin_hears_about_an_update_only_when_the_bot_gives_up_on_it() {
         #[derive(Default)]
         struct Recorder(std::sync::Mutex<Vec<String>>);
         impl OperationalReporter for Recorder {
@@ -1326,10 +1390,17 @@ mod tests {
                 Ok(outcome)
             }
         }
-        struct Handler;
+        /// Update 77 times out once, and update 78 never works.
+        #[derive(Default)]
+        struct Handler {
+            retried: bool,
+        }
         impl UpdateHandler for Handler {
             type Error = &'static str;
-            fn handle(&mut self, _: IncomingUpdate) -> Result<(), Self::Error> {
+            fn handle(&mut self, update: IncomingUpdate) -> Result<(), Self::Error> {
+                if update.update_id == 77 && std::mem::replace(&mut self.retried, true) {
+                    return Ok(());
+                }
                 Err("synthetic delivery failure")
             }
         }
@@ -1338,15 +1409,14 @@ mod tests {
         let mut runtime = PollingRuntime::new(
             Source {
                 outcomes: VecDeque::from([
-                    PollOutcome::Updates(vec![IncomingUpdate {
-                        update_id: 77,
-                        event: IncomingEvent::Unsupported,
-                    }]),
+                    PollOutcome::Updates(vec![update(77), update(78)]),
+                    PollOutcome::Updates(vec![update(77), update(78)]),
+                    PollOutcome::Updates(vec![update(77), update(78)]),
                     PollOutcome::Retry(PollFailure::Conflict),
                 ]),
                 stopping: stopping.clone(),
             },
-            Handler,
+            Handler::default(),
         );
         let recorder = std::sync::Arc::new(Recorder::default());
         let mut reports = BackgroundReports::start(recorder.clone(), 4);
@@ -1366,12 +1436,56 @@ mod tests {
 
         assert_eq!(result, Ok(()));
         assert!(started.elapsed() < Duration::from_millis(900));
-        assert_eq!(failure_checks.get(), 2);
+        assert_eq!(failure_checks.get(), 4);
         assert!(recorder.0.lock().is_ok_and(|delivered| {
             *delivered
                 == [
-                    "Telegram update 77 failed: synthetic delivery failure",
+                    "Telegram update 78 failed: quarantined without further retries: \
+                     synthetic delivery failure",
                     "Telegram polling retry: Conflict",
+                ]
+        }));
+    }
+
+    #[test]
+    fn the_admin_hears_about_updates_that_fail_for_good_during_the_shutdown() {
+        #[derive(Default)]
+        struct Recorder(std::sync::Mutex<Vec<String>>);
+        impl OperationalReporter for Recorder {
+            fn report(&self, report: &OperationalReport) -> Result<(), String> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(report.text().to_owned());
+                Ok(())
+            }
+        }
+
+        let source = ScriptedSource {
+            outcomes: VecDeque::new(),
+            offsets: SharedOffsets::default(),
+        };
+        let handler = ScriptedHandler {
+            background: BackgroundUpdateFailures {
+                retrying: vec![handler_failure(1)],
+                quarantined: vec![handler_failure(2)],
+                fatal: Some("synthetic queue failure".to_owned()),
+            },
+            ..ScriptedHandler::default()
+        };
+        let recorder = std::sync::Arc::new(Recorder::default());
+        let mut reports = BackgroundReports::start(recorder.clone(), 4);
+        let mut runtime = PollingRuntime::new(source, handler);
+        stop_polling(&mut runtime, &reports);
+        // Nothing is left to report the second time.
+        stop_polling(&mut runtime, &reports);
+        reports.shutdown();
+        assert!(recorder.0.lock().is_ok_and(|delivered| {
+            *delivered
+                == [
+                    "Telegram update 2 failed: quarantined without further retries: \
+                     synthetic handler failure",
+                    "Telegram update queue failed during the shutdown: synthetic queue failure",
                 ]
         }));
     }

@@ -76,7 +76,8 @@ impl LinkMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkActionPlan {
     pub send: TelegramAction,
-    pub delete_original: Option<TelegramAction>,
+    /// Whether the fixed message replaces the original.
+    pub delete_original: bool,
     pub stored_text: String,
 }
 
@@ -334,10 +335,7 @@ pub fn plan_link_actions(
     }
     Some(LinkActionPlan {
         send: TelegramAction::SendMessage(message),
-        delete_original: (mode == LinkMode::Delete).then_some(TelegramAction::DeleteMessage {
-            chat_id: context.chat_id,
-            message_id: context.incoming_message_id,
-        }),
+        delete_original: mode == LinkMode::Delete,
         stored_text,
     })
 }
@@ -574,7 +572,7 @@ mod tests {
                 .map(|markup| markup.inline_keyboard[0][0].text.as_str()),
             Some("Abrir X")
         );
-        assert!(reply.delete_original.is_none());
+        assert!(!reply.delete_original);
         assert!(reply.stored_text.ends_with("LINKS DEL MENSAJE"));
 
         let delete = plan_link_actions(
@@ -603,13 +601,7 @@ mod tests {
                 .map(|markup| markup.inline_keyboard[0][0].text.as_str()),
             Some("Open X")
         );
-        assert_eq!(
-            delete.delete_original,
-            Some(TelegramAction::DeleteMessage {
-                chat_id: ChatId(42),
-                message_id: MessageId(7),
-            })
-        );
+        assert!(delete.delete_original);
         Ok(())
     }
 

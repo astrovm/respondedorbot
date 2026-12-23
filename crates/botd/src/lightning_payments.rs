@@ -18,7 +18,8 @@ use bot_core::telegram_input::{ChatId, MessageId};
 use bot_core::telegram_payments::BillingPackTerms;
 
 use crate::background::BackgroundWorker;
-use crate::dispatcher::{ActionSink, LightningCheckout};
+use crate::dispatcher::{ActionSink, LightningCheckout, send_group_payment_notice};
+use crate::failure_streak::{Failure, FailureStreaks};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenNodeOptions {
@@ -30,7 +31,6 @@ pub struct OpenNodeOptions {
 const POLL_BATCH: i64 = 50;
 /// How long past expiry a charge is still polled before it is closed locally.
 const EXPIRY_GRACE_MINUTES: i32 = 10;
-const FAILURE_REPORT_THRESHOLD: usize = 3;
 
 /// Charge creation, kept separate from storage so tests can fake either.
 pub trait LightningProvider: Send {
@@ -158,7 +158,7 @@ pub struct LightningPaymentWorker<P, L, A> {
     provider: P,
     ledger: L,
     actions: A,
-    consecutive_failed_cycles: usize,
+    failures: FailureStreaks,
 }
 
 impl<P, L, A> LightningPaymentWorker<P, L, A> {
@@ -167,7 +167,7 @@ impl<P, L, A> LightningPaymentWorker<P, L, A> {
             provider,
             ledger,
             actions,
-            consecutive_failed_cycles: 0,
+            failures: FailureStreaks::new(),
         }
     }
 }
@@ -178,11 +178,13 @@ where
     L: LightningLedger,
     A: ActionSink + Send,
 {
-    fn poll(&mut self, charge: &PendingLightningCharge) -> Result<(), String> {
+    fn poll(&mut self, charge: &PendingLightningCharge) -> Result<(), Failure> {
         let id = &charge.charge_id;
-        match self.provider.status(id)? {
+        let lookup = |error| (id.clone(), error);
+        let credit = |error| (format!("{id} credit"), error);
+        match self.provider.status(id).map_err(lookup)? {
             ChargeStatus::Paid => {
-                let Some(settlement) = self.ledger.settle(id)? else {
+                let Some(settlement) = self.ledger.settle(id).map_err(credit)? else {
                     return Ok(());
                 };
                 let locale = if charge.locale == "en" {
@@ -199,24 +201,18 @@ where
                 message.reply_to_message_id = charge.message_id.map(MessageId);
                 // The credit is already committed; a failed notice only
                 // loses the message, never the credits.
-                self.actions
-                    .execute(if charge.chat_id < 0 {
-                        message.reply_to_message_id = None;
-                        TelegramAction::Ephemeral {
-                            receiver_user_id: charge.user_id,
-                            ephemeral_message_id: None,
-                            callback_query_id: None,
-                            reply_to_ephemeral_message_id: None,
-                            action: Box::new(TelegramAction::SendMessage(message)),
-                        }
-                    } else {
-                        TelegramAction::SendMessage(message)
-                    })
-                    .map(|_receipt| ())
-                    .map_err(|error| format!("payment notice: {error}"))
+                if charge.chat_id < 0 {
+                    message.reply_to_message_id = None;
+                    send_group_payment_notice(&mut self.actions, message, charge.user_id, true)
+                } else {
+                    self.actions
+                        .execute(TelegramAction::SendMessage(message))
+                        .map(|_receipt| ())
+                }
+                .map_err(|error| credit(format!("payment notice: {error}")))
             }
-            ChargeStatus::Closed => self.ledger.close(id),
-            ChargeStatus::Pending if charge.overdue => self.ledger.close(id),
+            ChargeStatus::Closed => self.ledger.close(id).map_err(lookup),
+            ChargeStatus::Pending if charge.overdue => self.ledger.close(id).map_err(lookup),
             ChargeStatus::Pending => Ok(()),
         }
     }
@@ -228,36 +224,21 @@ where
     L: LightningLedger + 'static,
     A: ActionSink + Send + 'static,
 {
-    fn run_once(&mut self, _now_epoch_seconds: i64) -> Result<(), String> {
-        let failures = match self.ledger.pending() {
-            Ok(pending) => pending
-                .iter()
-                .filter_map(|charge| {
-                    self.poll(charge)
-                        .err()
-                        .map(|error| format!("{}: {error}", charge.charge_id))
-                })
-                .collect(),
-            Err(error) => vec![format!("pending charges: {error}")],
+    fn run_once(&mut self, now_epoch_seconds: i64) -> Result<(), String> {
+        const CYCLES: &str = "Lightning poll cycles";
+        let pending = match self.ledger.pending() {
+            Ok(pending) => pending,
+            Err(error) => {
+                return self
+                    .failures
+                    .fail(CYCLES, now_epoch_seconds, "pending charges", &error);
+            }
         };
-        if failures.is_empty() {
-            self.consecutive_failed_cycles = 0;
-            return Ok(());
-        }
-        self.consecutive_failed_cycles = self.consecutive_failed_cycles.saturating_add(1);
-        let message = failures.join("; ");
-        if self.consecutive_failed_cycles >= FAILURE_REPORT_THRESHOLD {
-            Err(format!(
-                "{} consecutive Lightning poll cycles failed: {message}",
-                self.consecutive_failed_cycles
-            ))
-        } else {
-            eprintln!(
-                "transient Lightning poll failure ({}/{FAILURE_REPORT_THRESHOLD}): {message}",
-                self.consecutive_failed_cycles
-            );
-            Ok(())
-        }
+        let failures = pending
+            .iter()
+            .filter_map(|charge| self.poll(charge).err())
+            .collect::<Vec<_>>();
+        self.failures.record(CYCLES, now_epoch_seconds, &failures)
     }
 }
 
@@ -291,16 +272,20 @@ mod tests {
     };
     use bot_core::lightning_topup::LightningInvoice;
     use bot_core::locale::Locale;
-    use bot_core::telegram_actions::TelegramAction;
+    use bot_core::telegram_actions::{SendMessage, TelegramAction};
     use bot_core::telegram_input::{ChatId, MessageId};
     use bot_core::telegram_payments::default_billing_pack;
+
+    use crate::failure_streak::FailureStreaks;
 
     use super::{
         LightningLedger, LightningPaymentWorker, LightningProvider, OpenNodeProvider,
         ProviderCheckout, opennode_provider,
     };
     use crate::background::BackgroundWorker;
-    use crate::dispatcher::{ActionReceipt, ActionSink, LightningCheckout};
+    use crate::dispatcher::{
+        ActionReceipt, ActionSink, LightningCheckout, send_group_payment_notice,
+    };
 
     type Log = Arc<Mutex<Vec<String>>>;
 
@@ -379,6 +364,10 @@ mod tests {
     struct FakeActions {
         sent: Arc<Mutex<Vec<TelegramAction>>>,
         fail: bool,
+        /// Answers BOT_NOT_ADMIN to messages only one group member would see.
+        not_admin: bool,
+        /// What Telegram answers to a message in the payer's private chat.
+        private_error: Option<&'static str>,
     }
 
     impl ActionSink for FakeActions {
@@ -388,11 +377,23 @@ mod tests {
             if self.fail {
                 return Err("telegram down".to_owned());
             }
+            if self.not_admin && matches!(action, TelegramAction::Ephemeral { .. }) {
+                return Err("Bad Request: BOT_NOT_ADMIN".to_owned());
+            }
+            if let Some(error) = self.private_error
+                && matches!(action, TelegramAction::SendMessage(_))
+            {
+                return Err(error.to_owned());
+            }
             self.sent
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(action);
             Ok(ActionReceipt { message_id: None })
+        }
+
+        fn is_permanent_failure(&self, error: &Self::Error) -> bool {
+            error.starts_with("Bad Request") || error.starts_with("Forbidden")
         }
     }
 
@@ -622,7 +623,9 @@ mod tests {
             worker.run_once(3),
             Err(
                 "3 consecutive Lightning poll cycles failed: lookup: provider down; \
-                 unsettled: settle failed; notice: payment notice: telegram down"
+                 3 consecutive Lightning poll cycles failed: unsettled credit: settle failed; \
+                 3 consecutive Lightning poll cycles failed: \
+                 notice credit: payment notice: telegram down"
                     .to_owned()
             )
         );
@@ -648,7 +651,7 @@ mod tests {
         // A clean cycle resets the count.
         broken.ledger.pending_error = None;
         assert_eq!(broken.run_once(1), Ok(()));
-        assert_eq!(broken.consecutive_failed_cycles, 0);
+        assert_eq!(broken.failures, FailureStreaks::new());
     }
 
     struct CannedTransport(Result<HttpResponse, TransportFailureKind>);
@@ -782,10 +785,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn group_payment_notice_is_ephemeral_for_the_charge_owner() {
-        let actions = FakeActions::default();
-        let sent = Arc::clone(&actions.sent);
+    fn paid_group_worker(
+        actions: FakeActions,
+    ) -> LightningPaymentWorker<FakeProvider, FakeLedger, FakeActions> {
         let mut charge = pending("paid-group", "en", Some(5), false);
         charge.chat_id = -7;
         let provider = FakeProvider {
@@ -803,13 +805,156 @@ mod tests {
             )]),
             ..FakeLedger::default()
         };
+        LightningPaymentWorker::new(provider, ledger, actions)
+    }
+
+    fn run_paid_group_charge(actions: FakeActions) -> Result<(), String> {
+        paid_group_worker(actions).run_once(1)
+    }
+
+    /// The credits are recorded and nothing more can be sent, so the admin
+    /// has nothing to act on.
+    #[test]
+    fn a_notice_nobody_accepts_is_not_reported_as_a_failed_payment() {
+        let mut worker = paid_group_worker(FakeActions {
+            not_admin: true,
+            private_error: Some("Forbidden: bot can't initiate conversation with a user"),
+            ..FakeActions::default()
+        });
+        for cycle in 1..=3 {
+            assert_eq!(worker.run_once(cycle), Ok(()));
+        }
+    }
+
+    /// Unlike a refusal, a send that timed out can work on the next try.
+    #[test]
+    fn a_private_notice_that_only_failed_for_now_is_returned_as_an_error() {
+        let mut actions = FakeActions {
+            not_admin: true,
+            private_error: Some("telegram timed out"),
+            ..FakeActions::default()
+        };
+        let notice = SendMessage::new(ChatId(-7), "synthetic notice");
         assert_eq!(
-            LightningPaymentWorker::new(provider, ledger, actions).run_once(1),
-            Ok(())
+            send_group_payment_notice(&mut actions, notice, 42, true),
+            Err("telegram timed out".to_owned())
         );
+    }
+
+    #[test]
+    fn a_long_poll_failure_does_not_hide_a_payment_that_is_not_credited() {
+        let provider = FakeProvider {
+            statuses: HashMap::from([
+                ("lookup".to_owned(), Err("provider down".to_owned())),
+                ("unsettled".to_owned(), Ok(ChargeStatus::Paid)),
+            ]),
+            ..FakeProvider::default()
+        };
+        let ledger = FakeLedger {
+            pending: vec![pending("lookup", "en", None, false)],
+            ..FakeLedger::default()
+        };
+        let mut worker = LightningPaymentWorker::new(provider, ledger, FakeActions::default());
+        let mut reported = Vec::new();
+        for cycle in 1..=10 {
+            if cycle == 7 {
+                let paid = pending("unsettled", "en", None, false);
+                worker.ledger.pending.push(paid);
+            }
+            reported.extend(worker.run_once(cycle * 5).err().map(|error| (cycle, error)));
+        }
+        let report = |cycle: i64, failure: &str| {
+            (
+                cycle,
+                format!("3 consecutive Lightning poll cycles failed: {failure}"),
+            )
+        };
+        assert_eq!(
+            reported,
+            [
+                report(3, "lookup: provider down"),
+                report(9, "unsettled credit: settle failed"),
+            ]
+        );
+    }
+
+    /// OpenNode was down for hours while this charge was paid. The credit that
+    /// then fails is a new problem, and lookups that fail in between keep it.
+    #[test]
+    fn a_failed_credit_is_reported_apart_from_the_lookups_of_the_same_charge() {
+        const LOOKUPS: i64 = 1_440;
+        let provider = FakeProvider::default();
+        let ledger = FakeLedger {
+            pending: vec![pending("charge", "en", None, false)],
+            ..FakeLedger::default()
+        };
+        let mut worker = LightningPaymentWorker::new(provider, ledger, FakeActions::default());
+        let mut reported = Vec::new();
+        for cycle in 1..=LOOKUPS + 5 {
+            let lookup_fails = cycle <= LOOKUPS || cycle == LOOKUPS + 3;
+            let status = if lookup_fails {
+                Err("provider down".to_owned())
+            } else {
+                Ok(ChargeStatus::Paid)
+            };
+            worker.provider.statuses.insert("charge".to_owned(), status);
+            let error = worker.run_once(cycle * 5).err();
+            reported.extend(
+                error
+                    .filter(|_| cycle > LOOKUPS)
+                    .map(|error| (cycle, error)),
+            );
+        }
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert_eq!(reported[0].0, LOOKUPS + 4);
+        assert!(reported[0].1.contains("settle failed"), "{reported:?}");
+    }
+
+    /// A stalling database can fail the list on one cycle and the credit on
+    /// the next. The person waiting for credits is still waiting.
+    #[test]
+    fn a_failed_credit_still_counts_when_the_charges_cannot_be_listed_in_between() {
+        let provider = FakeProvider {
+            statuses: HashMap::from([("unsettled".to_owned(), Ok(ChargeStatus::Paid))]),
+            ..FakeProvider::default()
+        };
+        let ledger = FakeLedger {
+            pending: vec![pending("unsettled", "en", None, false)],
+            ..FakeLedger::default()
+        };
+        let mut worker = LightningPaymentWorker::new(provider, ledger, FakeActions::default());
+        let mut reported = Vec::new();
+        for cycle in 1..=6 {
+            worker.ledger.pending_error = (cycle % 2 == 0).then(|| "database stalled".to_owned());
+            reported.extend(worker.run_once(cycle * 5).err().map(|error| (cycle, error)));
+        }
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert_eq!(reported[0].0, 5);
+        assert!(reported[0].1.contains("unsettled credit: settle failed"));
+    }
+
+    #[test]
+    fn group_payment_notice_is_ephemeral_for_the_charge_owner() {
+        let actions = FakeActions::default();
+        let sent = Arc::clone(&actions.sent);
+        assert_eq!(run_paid_group_charge(actions), Ok(()));
         let sent = sent.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(
             matches!(sent.as_slice(),[TelegramAction::Ephemeral{receiver_user_id:42,action,..}] if matches!(action.as_ref(),TelegramAction::SendMessage(m) if m.chat_id==ChatId(-7) && m.reply_to_message_id.is_none() && m.text.contains("75.00")))
+        );
+    }
+
+    #[test]
+    fn a_notice_the_group_refuses_reaches_the_payers_own_chat() {
+        let actions = FakeActions {
+            not_admin: true,
+            ..FakeActions::default()
+        };
+        let sent = Arc::clone(&actions.sent);
+        assert_eq!(run_paid_group_charge(actions), Ok(()));
+        let sent = sent.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            matches!(sent.as_slice(),[TelegramAction::SendMessage(m)] if m.chat_id==ChatId(42) && m.reply_to_message_id.is_none() && m.text.contains("75.00"))
         );
     }
 }

@@ -827,6 +827,9 @@ pub struct PollingRuntime<Source, Handler> {
     pending_offset: Option<i64>,
     completed_updates: HashSet<i64>,
     failure_attempts: HashMap<i64, usize>,
+    /// Failures found together with a fatal error, which `step` returned
+    /// alone.
+    unreported: BackgroundUpdateFailures,
 }
 
 impl<Source, Handler> PollingRuntime<Source, Handler>
@@ -844,6 +847,7 @@ where
             pending_offset: None,
             completed_updates: HashSet::new(),
             failure_attempts: HashMap::new(),
+            unreported: BackgroundUpdateFailures::default(),
         }
     }
 
@@ -856,8 +860,9 @@ where
         self.handler
             .prepare()
             .map_err(|error| RuntimeError::Handler(error.to_string()))?;
-        let background_failures = self.handler.take_background_failures();
-        if let Some(error) = background_failures.fatal {
+        let mut background_failures = self.handler.take_background_failures();
+        if let Some(error) = background_failures.fatal.take() {
+            self.unreported = background_failures;
             return Err(RuntimeError::Handler(error));
         }
         if !background_failures.retrying.is_empty() || !background_failures.quarantined.is_empty() {
@@ -967,8 +972,19 @@ where
         }
     }
 
-    pub fn shutdown(&mut self) {
+    /// Finishes the accepted updates and returns the failures that `step`
+    /// did not, so the caller can still report them. A failure read right
+    /// after the queue itself failed is left out: that update stays queued
+    /// and runs again after the restart.
+    #[must_use]
+    pub fn shutdown(&mut self) -> BackgroundUpdateFailures {
         self.handler.shutdown();
+        let mut failures = std::mem::take(&mut self.unreported);
+        let last = self.handler.take_background_failures();
+        failures.retrying.extend(last.retrying);
+        failures.quarantined.extend(last.quarantined);
+        failures.fatal = last.fatal;
+        failures
     }
 }
 
@@ -1607,6 +1623,71 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_returns_the_failures_no_step_returned() {
+        let failure = |update_id| UpdateFailure {
+            update_id,
+            error: "synthetic failure".to_owned(),
+        };
+        let mut runtime = runtime(
+            Vec::new(),
+            Handler {
+                background: VecDeque::from([
+                    BackgroundUpdateFailures {
+                        retrying: vec![failure(1)],
+                        quarantined: vec![failure(2)],
+                        fatal: Some("synthetic fatal failure".to_owned()),
+                    },
+                    BackgroundUpdateFailures {
+                        retrying: vec![failure(3)],
+                        quarantined: vec![failure(4)],
+                        fatal: Some("synthetic late failure".to_owned()),
+                    },
+                ]),
+                ..Handler::default()
+            },
+        );
+        assert_eq!(
+            runtime.step(),
+            Err(RuntimeError::Handler("synthetic fatal failure".to_owned()))
+        );
+        assert_eq!(
+            runtime.shutdown(),
+            BackgroundUpdateFailures {
+                retrying: vec![failure(1), failure(3)],
+                quarantined: vec![failure(2), failure(4)],
+                fatal: Some("synthetic late failure".to_owned()),
+            }
+        );
+        assert_eq!(runtime.shutdown(), BackgroundUpdateFailures::default());
+    }
+
+    /// The bot stops while its last attempt at an update is still running.
+    #[test]
+    fn an_update_quarantined_during_shutdown_is_returned() -> TestResult {
+        let queue = MemoryDurableQueue::default();
+        let script = Arc::new(Script {
+            failing_permanently: AtomicUsize::new(1),
+            ..Script::default()
+        });
+        let mut runtime = PollingRuntime::new(
+            source(vec![updates(&[521])]),
+            durable(1, 2, &queue, &script)?,
+        );
+        assert_eq!(runtime.step(), Ok(StepOutcome::Dispatched { count: 1 }));
+        assert_eq!(
+            runtime.shutdown(),
+            BackgroundUpdateFailures {
+                quarantined: vec![UpdateFailure {
+                    update_id: 521,
+                    error: "synthetic permanent failure".to_owned(),
+                }],
+                ..BackgroundUpdateFailures::default()
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
     fn new_updates_are_dispatched_before_the_previous_batch_is_confirmed() {
         let mut runtime = runtime(vec![updates(&[10]), updates(&[11])], Handler::default());
         assert_eq!(runtime.step(), Ok(StepOutcome::Dispatched { count: 1 }));
@@ -2072,7 +2153,7 @@ mod tests {
         assert_eq!(started_id(&started), Some(2));
         assert_eq!(runtime.source.offsets, [None, Some(2)]);
         script.released();
-        runtime.shutdown();
+        assert_eq!(runtime.shutdown(), BackgroundUpdateFailures::default());
         Ok(())
     }
 
@@ -2087,7 +2168,7 @@ mod tests {
         assert_eq!(runtime.offset(), None);
         assert_eq!(runtime.source.offsets, [None]);
         assert!(queue.stored().is_empty());
-        runtime.shutdown();
+        assert_eq!(runtime.shutdown(), BackgroundUpdateFailures::default());
         // A stopped handler no longer admits updates.
         assert_eq!(
             runtime.handler.handle(update(42)),
@@ -2132,7 +2213,7 @@ mod tests {
         assert_eq!(runtime.step(), Ok(StepOutcome::Idle));
         assert!(queue.stored().is_empty());
         assert_eq!(started.try_recv(), Err(mpsc::TryRecvError::Empty));
-        runtime.shutdown();
+        assert_eq!(runtime.shutdown(), BackgroundUpdateFailures::default());
         Ok(())
     }
 
@@ -2156,7 +2237,7 @@ mod tests {
         assert!(queue.stored().is_empty());
         assert_eq!(runtime.source.offsets, [None, Some(62)]);
         assert_eq!(started.try_recv(), Err(mpsc::TryRecvError::Empty));
-        runtime.shutdown();
+        assert_eq!(runtime.shutdown(), BackgroundUpdateFailures::default());
         Ok(())
     }
 
@@ -2178,7 +2259,7 @@ mod tests {
 
         assert!(matches!(runtime.step(), Err(RuntimeError::Handler(_))));
         assert!(queue.stored().contains_key(&66));
-        runtime.shutdown();
+        assert_eq!(runtime.shutdown(), BackgroundUpdateFailures::default());
         Ok(())
     }
 
@@ -2209,7 +2290,8 @@ mod tests {
             "durable transition failure did not stop runtime: {outcome:?}"
         );
         assert!(queue.stored().contains_key(&71));
-        runtime.shutdown();
+        // The worker may still be retrying, so only the queue must be fine.
+        assert_eq!(runtime.shutdown().fatal, None);
         Ok(())
     }
 

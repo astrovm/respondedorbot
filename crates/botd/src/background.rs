@@ -298,6 +298,12 @@ impl BackgroundSupervisor {
             let handle = spawn(
                 thread_name,
                 Box::new(move || {
+                    let deliver = |report: &OperationalReport| {
+                        reporter.report(report).inspect_err(|error| {
+                            eprintln!("could not deliver background failure report: {error}");
+                        })
+                    };
+                    let mut undelivered = None::<OperationalReport>;
                     while !stopping.load(Ordering::Acquire) {
                         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             worker.run_once(now_epoch_seconds())
@@ -320,17 +326,20 @@ impl BackgroundSupervisor {
                                 break;
                             }
                         };
+                        // A worker may not repeat a failure for hours, so a
+                        // report that was lost is tried once more.
+                        if let Some(report) = undelivered.take() {
+                            let _second_attempt = deliver(&report);
+                        }
                         if let Err(error) = run {
                             let report = OperationalReport::new(format!(
                                 "background worker {name} failed: {error}"
                             ));
                             eprintln!("{}", report.text());
                             if reported_failures.first_in_interval(&error, Instant::now())
-                                && let Err(report_error) = reporter.report(&report)
+                                && deliver(&report).is_err()
                             {
-                                eprintln!(
-                                    "could not deliver background failure report: {report_error}"
-                                );
+                                undelivered = Some(report);
                             }
                         }
                         // The wake mutex guards no data, so a poisoned lock
@@ -500,17 +509,7 @@ where
     Generations::Error: Display,
 {
     fn run_once(&mut self, now_epoch_seconds: i64) -> Result<(), String> {
-        let report = self.run_background_cycle(now_epoch_seconds)?;
-        if report.failures.is_empty() {
-            Ok(())
-        } else {
-            Err(report
-                .failures
-                .into_iter()
-                .map(|failure| format!("operation {}: {}", failure.operation_id, failure.error))
-                .collect::<Vec<_>>()
-                .join("; "))
-        }
+        self.run_background_cycle(now_epoch_seconds)
     }
 }
 
@@ -935,12 +934,13 @@ mod tests {
         assert!(!supervisor.has_failed());
         assert!(supervisor.stop().is_ok());
         assert!(stopped_rx.recv_timeout(Duration::from_secs(1)).is_ok());
-        // Identical failures are only reported once per repeat interval.
+        // The report is tried once more a cycle later, and then left to the
+        // next one that is due.
         assert!(
             reporter
                 .attempts
                 .lock()
-                .is_ok_and(|attempts| *attempts == 1)
+                .is_ok_and(|attempts| *attempts == 2)
         );
         Ok(())
     }
