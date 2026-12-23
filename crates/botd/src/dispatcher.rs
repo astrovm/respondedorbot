@@ -449,6 +449,29 @@ fn personal_topup_action(
     }
 }
 
+/// Sends a group notice only `user_id` can read. Telegram lets a bot that is
+/// not an admin there do that only within 15 seconds of the person's own tap
+/// or hidden command, so a refused notice goes to their private chat.
+pub(crate) fn send_group_member_notice<Actions: ActionSink>(
+    actions: &mut Actions,
+    mut message: SendMessage,
+    user_id: i64,
+) -> Result<ActionReceipt, Actions::Error> {
+    let notice = personal_topup_action(
+        TelegramAction::SendMessage(message.clone()),
+        "group",
+        user_id,
+        None,
+    );
+    match actions.execute(notice) {
+        Err(error) if actions.is_permanent_failure(&error) => {
+            message.chat_id = ChatId(user_id);
+            actions.execute(TelegramAction::SendMessage(message))
+        }
+        result => result,
+    }
+}
+
 fn typed_topup_amount(message: &IncomingMessage, text: &str) -> Option<i64> {
     let replies_to_menu = message.chat_type.as_deref() == Some("private")
         && message.replied_sender_is_bot
@@ -1968,11 +1991,8 @@ where
             self.state_diagnostics
                 .push(format!("sent link fix marker: {error}"));
         }
-        if let Some(delete) = plan.delete_original.filter(|_| !addressed) {
-            let _receipt = self
-                .actions
-                .execute(delete)
-                .map_err(DispatchError::Action)?;
+        if plan.delete_original && !addressed {
+            self.delete_best_effort("fixed link original", chat_id, message_id, None);
         }
         let outgoing = prepare_outgoing_command_state(OutgoingCommandState {
             chat_id,
@@ -2101,15 +2121,13 @@ where
                 "validated payment chat id was not numeric",
             ));
         };
-        let _receipt = self
-            .actions
-            .execute(personal_topup_action(
-                TelegramAction::SendMessage(SendMessage::new(ChatId(chat_id), &text)),
-                if group_notice { "group" } else { "private" },
-                notice_user_id,
-                None,
-            ))
-            .map_err(DispatchError::Action)?;
+        let message = SendMessage::new(ChatId(chat_id), &text);
+        let _receipt = if group_notice {
+            send_group_member_notice(&mut self.actions, message, notice_user_id)
+        } else {
+            self.actions.execute(TelegramAction::SendMessage(message))
+        }
+        .map_err(DispatchError::Action)?;
         Ok(DispatchOutcome::Handled)
     }
 
@@ -2571,6 +2589,38 @@ where
         }
     }
 
+    /// Deletes a message nobody needs anymore and returns whether it worked.
+    /// It may already be gone, as after a double tap, or the bot may lack the
+    /// right to delete it. Neither fails the update, because a retry would
+    /// repeat what was already sent. `personal` is the tap on a menu only that
+    /// person sees.
+    fn delete_best_effort(
+        &mut self,
+        purpose: &str,
+        chat_id: ChatId,
+        message_id: MessageId,
+        personal: Option<&CallbackContext>,
+    ) -> bool {
+        let action = TelegramAction::DeleteMessage {
+            chat_id,
+            message_id,
+        };
+        let action = match personal {
+            Some(context) => context.personal_action(action),
+            None => action,
+        };
+        match self.actions.execute(action) {
+            Ok(_receipt) => true,
+            Err(error) => {
+                self.state_diagnostics.push(format!(
+                    "{purpose} delete failed chat_id={} message_id={}: {error}",
+                    chat_id.0, message_id.0
+                ));
+                false
+            }
+        }
+    }
+
     /// Removes the message a switch replaced. Telegram cannot delete a
     /// message older than 48 hours, so that one only loses the list and
     /// keeps its own buttons.
@@ -2580,23 +2630,12 @@ where
         message_id: MessageId,
         stored: &StoredMarketSelection,
     ) {
-        if self
-            .actions
-            .execute(TelegramAction::DeleteMessage {
-                chat_id,
-                message_id,
-            })
-            .is_ok()
-        {
+        if self.delete_best_effort("switched market message", chat_id, message_id, None) {
             if let Some(signal_id) = stored.signal_id.as_deref() {
                 self.clear_token_signal_state(signal_id);
             }
             return;
         }
-        self.state_diagnostics.push(format!(
-            "switched market message delete failed chat_id={} message_id={}",
-            chat_id.0, message_id.0
-        ));
         let _ = self
             .actions
             .try_edit(TelegramAction::EditMessageReplyMarkup {
@@ -3823,21 +3862,12 @@ where
             return Ok(DispatchOutcome::Handled);
         };
         if action == "del" {
-            // Best effort: a double-tapped delete removes an already gone
-            // message, which must not fail the update into retries.
-            if self
-                .actions
-                .execute(TelegramAction::DeleteMessage {
-                    chat_id: ChatId(chat_id),
-                    message_id: MessageId(context.message_id),
-                })
-                .is_err()
-            {
-                self.state_diagnostics.push(format!(
-                    "callback delete failed chat_id={} message_id={}",
-                    context.chat_id, context.message_id
-                ));
-            }
+            self.delete_best_effort(
+                "callback",
+                ChatId(chat_id),
+                MessageId(context.message_id),
+                None,
+            );
             self.clear_token_signal_state(signal_id);
             if let Some(callback_id) = context.callback_id.as_deref() {
                 let _receipt = self
@@ -4316,10 +4346,12 @@ where
                 context.chat_id
             ));
         }
-        let _ = self.actions.execute(TelegramAction::DeleteMessage {
-            chat_id: ChatId(chat_id_value),
-            message_id: MessageId(context.message_id),
-        });
+        self.delete_best_effort(
+            "callback",
+            ChatId(chat_id_value),
+            MessageId(context.message_id),
+            None,
+        );
         Ok(DispatchOutcome::Handled)
     }
 
@@ -4421,20 +4453,12 @@ where
             TaskCallbackParse::Close => {
                 self.answer_callback_best_effort(context.callback_id.as_deref());
                 if let Ok(chat_id) = context.chat_id.parse::<i64>() {
-                    // Best effort: see the signal delete handler above.
-                    if self
-                        .actions
-                        .execute(TelegramAction::DeleteMessage {
-                            chat_id: ChatId(chat_id),
-                            message_id: MessageId(context.message_id),
-                        })
-                        .is_err()
-                    {
-                        self.state_diagnostics.push(format!(
-                            "callback delete failed chat_id={} message_id={}",
-                            context.chat_id, context.message_id
-                        ));
-                    }
+                    self.delete_best_effort(
+                        "callback",
+                        ChatId(chat_id),
+                        MessageId(context.message_id),
+                        None,
+                    );
                 }
                 return Ok(DispatchOutcome::Handled);
             }
@@ -4712,28 +4736,12 @@ where
             };
             self.answer_callback_best_effort(context.callback_id.as_deref());
             if allowed && let Ok(chat_id) = context.chat_id.parse::<i64>() {
-                // Best effort: a double-tapped close deletes an already gone
-                // message, which must not fail the update into retries.
-                if self
-                    .actions
-                    .execute(if context.data == "topup:close" {
-                        context.personal_action(TelegramAction::DeleteMessage {
-                            chat_id: ChatId(chat_id),
-                            message_id: MessageId(context.message_id),
-                        })
-                    } else {
-                        TelegramAction::DeleteMessage {
-                            chat_id: ChatId(chat_id),
-                            message_id: MessageId(context.message_id),
-                        }
-                    })
-                    .is_err()
-                {
-                    self.state_diagnostics.push(format!(
-                        "callback delete failed chat_id={} message_id={}",
-                        context.chat_id, context.message_id
-                    ));
-                }
+                self.delete_best_effort(
+                    "callback",
+                    ChatId(chat_id),
+                    MessageId(context.message_id),
+                    (context.data == "topup:close").then_some(&context),
+                );
             }
             return Ok(DispatchOutcome::Handled);
         }
@@ -4744,20 +4752,12 @@ where
             };
             self.answer_callback_best_effort(context.callback_id.as_deref());
             if page == "close" {
-                // Best effort: see the signal delete handler above.
-                if self
-                    .actions
-                    .execute(TelegramAction::DeleteMessage {
-                        chat_id: ChatId(id),
-                        message_id: MessageId(context.message_id),
-                    })
-                    .is_err()
-                {
-                    self.state_diagnostics.push(format!(
-                        "callback delete failed chat_id={} message_id={}",
-                        context.chat_id, context.message_id
-                    ));
-                }
+                self.delete_best_effort(
+                    "callback",
+                    ChatId(id),
+                    MessageId(context.message_id),
+                    None,
+                );
             } else {
                 let config = self
                     .config
@@ -5174,12 +5174,7 @@ where
         if let Some(page) = context.data.strip_prefix("cfg:page:") {
             self.answer_callback_best_effort(context.callback_id.as_deref());
             if page == "close" {
-                self.actions
-                    .execute(TelegramAction::DeleteMessage {
-                        chat_id,
-                        message_id,
-                    })
-                    .map_err(DispatchError::Action)?;
+                self.delete_best_effort("callback", chat_id, message_id, None);
             } else {
                 let (text, keyboard) = render_config_page(&current_config, locale, is_group, page);
                 self.actions
@@ -7661,6 +7656,7 @@ mod tests {
         DeleteMessage,
         AnswerCallback,
         SetCommands,
+        Ephemeral,
     }
 
     impl ActionKind {
@@ -7671,6 +7667,7 @@ mod tests {
                 Self::DeleteMessage => matches!(action, TelegramAction::DeleteMessage { .. }),
                 Self::AnswerCallback => matches!(action, TelegramAction::AnswerCallback { .. }),
                 Self::SetCommands => matches!(action, TelegramAction::SetCommands { .. }),
+                Self::Ephemeral => matches!(action, TelegramAction::Ephemeral { .. }),
             }
         }
     }
@@ -14214,6 +14211,34 @@ mod tests {
             a,
             TelegramAction::EditMessage { .. } | TelegramAction::DeleteMessage { .. }
         )));
+    }
+
+    #[test]
+    fn closing_settings_twice_does_not_fail_the_second_tap() {
+        let mut dispatcher = dispatcher();
+        dispatcher.actions = failing_actions(
+            ActionKind::DeleteMessage,
+            usize::MAX,
+            "synthetic permanent failure",
+            true,
+        );
+        assert_eq!(
+            dispatcher.dispatch(callback_update("cfg:page:close", "private", Some("en"))),
+            Ok(DispatchOutcome::Handled)
+        );
+        assert!(
+            dispatcher
+                .actions
+                .0
+                .contains(&TelegramAction::DeleteMessage {
+                    chat_id: ChatId(-42),
+                    message_id: MessageId(7),
+                })
+        );
+        assert_eq!(
+            dispatcher.state_diagnostics(),
+            ["callback delete failed chat_id=-42 message_id=7: synthetic permanent failure"]
+        );
     }
 
     #[test]
@@ -22018,6 +22043,38 @@ mod tests {
     }
 
     #[test]
+    fn a_link_whose_original_cannot_be_deleted_is_fixed_once_and_remembered() {
+        // The second error is not permanent: failing the update would send the
+        // fixed link again on every retry.
+        for error in ["synthetic permanent failure", "synthetic timeout"] {
+            let mut dispatcher = configured(
+                ChatConfig {
+                    link_mode: "delete".to_owned(),
+                    ..english()
+                },
+                failing_actions(ActionKind::DeleteMessage, usize::MAX, error, false),
+            )
+            .with_link_replacement_source(Box::new(links(true)));
+            assert_eq!(
+                dispatcher.dispatch(update("https://x.com/a/status/1", Some("en"))),
+                Ok(DispatchOutcome::Handled)
+            );
+            assert!(
+                only_sent(&dispatcher.actions.0)
+                    .text
+                    .starts_with("https://fixupx.com/a/status/1")
+            );
+            assert_eq!(dispatcher.state.outgoing.len(), 1);
+            assert_eq!(
+                dispatcher.state_diagnostics(),
+                [format!(
+                    "fixed link original delete failed chat_id=-42 message_id=7: {error}"
+                )]
+            );
+        }
+    }
+
+    #[test]
     fn failed_supported_preview_is_suppressed_and_stored_as_user_context() {
         let config = Config {
             value: Ok(ChatConfig::default()),
@@ -26879,6 +26936,36 @@ mod tests {
         assert!(
             matches!(&bot.actions.0[0],TelegramAction::Ephemeral{receiver_user_id:42,action,..} if matches!(action.as_ref(),TelegramAction::SendMessage(m) if m.text.contains("Top-up complete")))
         );
+    }
+
+    #[test]
+    fn a_payment_result_the_group_refuses_reaches_the_payers_own_chat() {
+        for (error, expected) in [
+            ("synthetic permanent failure", Ok(DispatchOutcome::Handled)),
+            (
+                "synthetic timeout",
+                Err(DispatchError::Action("synthetic timeout")),
+            ),
+        ] {
+            let mut bot = dispatcher().with_payment_sink(Box::new(Payments {
+                result: Ok(StarPaymentReceipt {
+                    inserted: true,
+                    user_balance: 5300,
+                }),
+                records: Rc::default(),
+            }));
+            bot.actions = failing_actions(ActionKind::Ephemeral, 1, error, false);
+            let update = successful_payment_update_in_chat("p50", 42, 25, Some("en"), "supergroup");
+            assert_eq!(bot.dispatch(update), expected);
+            if expected.is_ok() {
+                let notice = only_sent(&bot.actions.0);
+                assert_eq!(notice.chat_id, ChatId(42));
+                assert_eq!(notice.reply_to_message_id, None);
+                assert!(notice.text.contains("Top-up complete"));
+            } else {
+                assert!(bot.actions.0.is_empty());
+            }
+        }
     }
 
     #[test]

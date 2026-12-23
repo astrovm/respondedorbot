@@ -18,7 +18,8 @@ use bot_core::telegram_input::{ChatId, MessageId};
 use bot_core::telegram_payments::BillingPackTerms;
 
 use crate::background::BackgroundWorker;
-use crate::dispatcher::{ActionSink, LightningCheckout};
+use crate::dispatcher::{ActionSink, LightningCheckout, send_group_member_notice};
+use crate::failure_streak::FailureStreak;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenNodeOptions {
@@ -30,7 +31,6 @@ pub struct OpenNodeOptions {
 const POLL_BATCH: i64 = 50;
 /// How long past expiry a charge is still polled before it is closed locally.
 const EXPIRY_GRACE_MINUTES: i32 = 10;
-const FAILURE_REPORT_THRESHOLD: usize = 3;
 
 /// Charge creation, kept separate from storage so tests can fake either.
 pub trait LightningProvider: Send {
@@ -158,7 +158,7 @@ pub struct LightningPaymentWorker<P, L, A> {
     provider: P,
     ledger: L,
     actions: A,
-    consecutive_failed_cycles: usize,
+    failures: FailureStreak,
 }
 
 impl<P, L, A> LightningPaymentWorker<P, L, A> {
@@ -167,7 +167,7 @@ impl<P, L, A> LightningPaymentWorker<P, L, A> {
             provider,
             ledger,
             actions,
-            consecutive_failed_cycles: 0,
+            failures: FailureStreak::new(),
         }
     }
 }
@@ -199,21 +199,14 @@ where
                 message.reply_to_message_id = charge.message_id.map(MessageId);
                 // The credit is already committed; a failed notice only
                 // loses the message, never the credits.
-                self.actions
-                    .execute(if charge.chat_id < 0 {
-                        message.reply_to_message_id = None;
-                        TelegramAction::Ephemeral {
-                            receiver_user_id: charge.user_id,
-                            ephemeral_message_id: None,
-                            callback_query_id: None,
-                            reply_to_ephemeral_message_id: None,
-                            action: Box::new(TelegramAction::SendMessage(message)),
-                        }
-                    } else {
-                        TelegramAction::SendMessage(message)
-                    })
-                    .map(|_receipt| ())
-                    .map_err(|error| format!("payment notice: {error}"))
+                if charge.chat_id < 0 {
+                    message.reply_to_message_id = None;
+                    send_group_member_notice(&mut self.actions, message, charge.user_id)
+                } else {
+                    self.actions.execute(TelegramAction::SendMessage(message))
+                }
+                .map(|_receipt| ())
+                .map_err(|error| format!("payment notice: {error}"))
             }
             ChargeStatus::Closed => self.ledger.close(id),
             ChargeStatus::Pending if charge.overdue => self.ledger.close(id),
@@ -241,23 +234,11 @@ where
             Err(error) => vec![format!("pending charges: {error}")],
         };
         if failures.is_empty() {
-            self.consecutive_failed_cycles = 0;
+            self.failures.reset();
             return Ok(());
         }
-        self.consecutive_failed_cycles = self.consecutive_failed_cycles.saturating_add(1);
-        let message = failures.join("; ");
-        if self.consecutive_failed_cycles >= FAILURE_REPORT_THRESHOLD {
-            Err(format!(
-                "{} consecutive Lightning poll cycles failed: {message}",
-                self.consecutive_failed_cycles
-            ))
-        } else {
-            eprintln!(
-                "transient Lightning poll failure ({}/{FAILURE_REPORT_THRESHOLD}): {message}",
-                self.consecutive_failed_cycles
-            );
-            Ok(())
-        }
+        self.failures
+            .fail("Lightning poll cycles", &failures.join("; "))
     }
 }
 
@@ -294,6 +275,8 @@ mod tests {
     use bot_core::telegram_actions::TelegramAction;
     use bot_core::telegram_input::{ChatId, MessageId};
     use bot_core::telegram_payments::default_billing_pack;
+
+    use crate::failure_streak::FailureStreak;
 
     use super::{
         LightningLedger, LightningPaymentWorker, LightningProvider, OpenNodeProvider,
@@ -379,6 +362,8 @@ mod tests {
     struct FakeActions {
         sent: Arc<Mutex<Vec<TelegramAction>>>,
         fail: bool,
+        /// Answers BOT_NOT_ADMIN to messages only one group member would see.
+        not_admin: bool,
     }
 
     impl ActionSink for FakeActions {
@@ -388,11 +373,18 @@ mod tests {
             if self.fail {
                 return Err("telegram down".to_owned());
             }
+            if self.not_admin && matches!(action, TelegramAction::Ephemeral { .. }) {
+                return Err("Bad Request: BOT_NOT_ADMIN".to_owned());
+            }
             self.sent
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(action);
             Ok(ActionReceipt { message_id: None })
+        }
+
+        fn is_permanent_failure(&self, error: &Self::Error) -> bool {
+            error.starts_with("Bad Request")
         }
     }
 
@@ -648,7 +640,7 @@ mod tests {
         // A clean cycle resets the count.
         broken.ledger.pending_error = None;
         assert_eq!(broken.run_once(1), Ok(()));
-        assert_eq!(broken.consecutive_failed_cycles, 0);
+        assert_eq!(broken.failures, FailureStreak::new());
     }
 
     struct CannedTransport(Result<HttpResponse, TransportFailureKind>);
@@ -782,10 +774,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn group_payment_notice_is_ephemeral_for_the_charge_owner() {
-        let actions = FakeActions::default();
-        let sent = Arc::clone(&actions.sent);
+    fn run_paid_group_charge(actions: FakeActions) -> Result<(), String> {
         let mut charge = pending("paid-group", "en", Some(5), false);
         charge.chat_id = -7;
         let provider = FakeProvider {
@@ -803,13 +792,31 @@ mod tests {
             )]),
             ..FakeLedger::default()
         };
-        assert_eq!(
-            LightningPaymentWorker::new(provider, ledger, actions).run_once(1),
-            Ok(())
-        );
+        LightningPaymentWorker::new(provider, ledger, actions).run_once(1)
+    }
+
+    #[test]
+    fn group_payment_notice_is_ephemeral_for_the_charge_owner() {
+        let actions = FakeActions::default();
+        let sent = Arc::clone(&actions.sent);
+        assert_eq!(run_paid_group_charge(actions), Ok(()));
         let sent = sent.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(
             matches!(sent.as_slice(),[TelegramAction::Ephemeral{receiver_user_id:42,action,..}] if matches!(action.as_ref(),TelegramAction::SendMessage(m) if m.chat_id==ChatId(-7) && m.reply_to_message_id.is_none() && m.text.contains("75.00")))
+        );
+    }
+
+    #[test]
+    fn a_notice_the_group_refuses_reaches_the_payers_own_chat() {
+        let actions = FakeActions {
+            not_admin: true,
+            ..FakeActions::default()
+        };
+        let sent = Arc::clone(&actions.sent);
+        assert_eq!(run_paid_group_charge(actions), Ok(()));
+        let sent = sent.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            matches!(sent.as_slice(),[TelegramAction::SendMessage(m)] if m.chat_id==ChatId(42) && m.reply_to_message_id.is_none() && m.text.contains("75.00"))
         );
     }
 }

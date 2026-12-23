@@ -15,6 +15,7 @@ pub mod config;
 pub mod conversation;
 pub mod conversation_adapters;
 pub mod dispatcher;
+mod failure_streak;
 pub mod firecrawl_tool;
 pub mod hacker_news_tool;
 pub mod image_tool;

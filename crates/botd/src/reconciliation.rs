@@ -15,14 +15,12 @@ use bot_core::ai_usage::{
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
+use crate::failure_streak::FailureStreak;
+
 const DEFAULT_BATCH_LIMIT: i64 = 500;
 const DEFAULT_RETRY_WINDOW_SECONDS: i64 = 3_600;
 const DEFAULT_SAFETY_CREDIT_UNITS: i64 = 10;
 const DEFAULT_STALE_SECONDS: i64 = 300;
-/// Consecutive failed reads of the unsettled operations before a run is
-/// reported. A short database stall fails one read, and the next run picks up
-/// the same operations.
-const LISTING_FAILURE_REPORT_THRESHOLD: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconciliationSettings {
@@ -152,7 +150,7 @@ pub struct AiBillingReconciler<Store, Generations> {
     generations: Generations,
     active: ActiveOperationRegistry,
     settings: ReconciliationSettings,
-    consecutive_failed_listings: usize,
+    failed_listings: FailureStreak,
 }
 
 impl<Store, Generations> AiBillingReconciler<Store, Generations> {
@@ -168,7 +166,7 @@ impl<Store, Generations> AiBillingReconciler<Store, Generations> {
             generations,
             active,
             settings: settings.normalized(),
-            consecutive_failed_listings: 0,
+            failed_listings: FailureStreak::new(),
         }
     }
 
@@ -212,32 +210,21 @@ where
     }
 
     /// Runs once for the background worker, which reports a failed read of
-    /// the unsettled operations only after it keeps failing.
+    /// the unsettled operations only after it keeps failing. A short database
+    /// stall fails one read, and the next run picks up the same operations.
     pub fn run_background_cycle(
         &mut self,
         now_epoch_seconds: i64,
     ) -> Result<ReconciliationReport, String> {
         match self.run_once(now_epoch_seconds) {
             Ok(report) => {
-                self.consecutive_failed_listings = 0;
+                self.failed_listings.reset();
                 Ok(report)
             }
-            Err(error) => {
-                self.consecutive_failed_listings =
-                    self.consecutive_failed_listings.saturating_add(1);
-                if self.consecutive_failed_listings >= LISTING_FAILURE_REPORT_THRESHOLD {
-                    Err(format!(
-                        "{} consecutive reconciliation reads failed: {error}",
-                        self.consecutive_failed_listings
-                    ))
-                } else {
-                    eprintln!(
-                        "transient reconciliation read failure ({}/{LISTING_FAILURE_REPORT_THRESHOLD}): {error}",
-                        self.consecutive_failed_listings
-                    );
-                    Ok(ReconciliationReport::default())
-                }
-            }
+            Err(error) => self
+                .failed_listings
+                .fail("reconciliation reads", &error)
+                .map(|()| ReconciliationReport::default()),
         }
     }
 

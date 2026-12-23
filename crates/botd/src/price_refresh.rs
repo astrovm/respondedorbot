@@ -17,8 +17,7 @@ use bot_adapters::yahoo_finance::{
 };
 
 use crate::background::BackgroundWorker;
-
-const FAILURE_REPORT_THRESHOLD: usize = 3;
+use crate::failure_streak::FailureStreak;
 
 trait PriceRefreshJob: Send {
     fn refresh(&mut self, now_epoch_seconds: i64) -> Result<(), String>;
@@ -112,14 +111,14 @@ struct NamedJob {
 /// Runs every refresh even when an earlier provider or cache fails.
 pub struct PriceCacheRefreshWorker {
     jobs: Vec<NamedJob>,
-    consecutive_failed_cycles: usize,
+    failures: FailureStreak,
 }
 
 impl PriceCacheRefreshWorker {
     fn new(jobs: Vec<NamedJob>) -> Self {
         Self {
             jobs,
-            consecutive_failed_cycles: 0,
+            failures: FailureStreak::new(),
         }
     }
 }
@@ -137,23 +136,10 @@ impl BackgroundWorker for PriceCacheRefreshWorker {
             })
             .collect::<Vec<_>>();
         if failures.is_empty() {
-            self.consecutive_failed_cycles = 0;
+            self.failures.reset();
             Ok(())
         } else {
-            self.consecutive_failed_cycles = self.consecutive_failed_cycles.saturating_add(1);
-            let message = failures.join("; ");
-            if self.consecutive_failed_cycles >= FAILURE_REPORT_THRESHOLD {
-                Err(format!(
-                    "{} consecutive refresh cycles failed: {message}",
-                    self.consecutive_failed_cycles
-                ))
-            } else {
-                eprintln!(
-                    "transient price-cache refresh failure ({}/{}): {message}",
-                    self.consecutive_failed_cycles, FAILURE_REPORT_THRESHOLD
-                );
-                Ok(())
-            }
+            self.failures.fail("refresh cycles", &failures.join("; "))
         }
     }
 }
@@ -240,6 +226,7 @@ mod tests {
         BcraJob, CryptoJob, DollarJob, NamedJob, OilJob, PriceCacheRefreshWorker, PriceRefreshJob,
         construction_error, production_price_refresh_worker, refresh_oil,
     };
+    use crate::failure_streak::FailureStreak;
 
     struct ClosureJob<F>(F);
 
@@ -504,9 +491,8 @@ mod tests {
         }]);
         assert_eq!(worker.run_once(1), Ok(()));
         assert_eq!(worker.run_once(2), Ok(()));
-        assert_eq!(worker.consecutive_failed_cycles, 2);
         assert_eq!(worker.run_once(3), Ok(()));
-        assert_eq!(worker.consecutive_failed_cycles, 0);
+        assert_eq!(worker.failures, FailureStreak::new());
         assert_eq!(worker.run_once(4), Ok(()));
         assert_eq!(worker.run_once(5), Ok(()));
         assert_eq!(
@@ -519,6 +505,19 @@ mod tests {
                 .map(|script| script.is_empty())
                 .unwrap_or(false)
         );
+    }
+
+    /// The admin got one message per cycle for the 8 hours BCRA was down.
+    #[test]
+    fn a_long_outage_is_reported_each_time_it_doubles_instead_of_every_cycle() {
+        let mut worker = PriceCacheRefreshWorker::new(vec![NamedJob {
+            name: "bcra",
+            job: Box::new(ClosureJob(|_now| Err("synthetic outage".to_owned()))),
+        }]);
+        let reported = (1..=16)
+            .filter(|cycle| worker.run_once(*cycle).is_err())
+            .collect::<Vec<_>>();
+        assert_eq!(reported, [3, 6, 12]);
     }
 
     #[test]
