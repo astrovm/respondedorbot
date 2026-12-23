@@ -1,5 +1,8 @@
 //! Update dispatch for commands, callbacks, payments, media, and AI messages.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use bot_adapters::telegram_polling::{IncomingEvent, IncomingMessage, IncomingUpdate};
 use bot_core::admin_commands::{
     CreditLogEntry, CreditLogPlan, PrintCreditsContext, PrintCreditsPlan, plan_creditlog_command,
@@ -1456,15 +1459,18 @@ pub struct NativeDispatcher<Config, Actions, State, Values, Random, Authorizatio
     /// Why parts of the current update failed or degraded.
     state_diagnostics: Vec<String>,
     diagnostic_log: Option<DiagnosticLog>,
-    /// The random reply draws of recent messages, by chat and message id.
-    /// A failed update is retried within seconds, and the retry must make
-    /// the same choice, or a paid reply that Telegram failed to take is
-    /// never resent.
-    recent_reply_draws: std::collections::VecDeque<((i64, i64), f64)>,
+    recent_reply_draws: RecentReplyDraws,
 }
 
 /// How many random reply draws are kept for retries.
-const RECENT_REPLY_DRAWS: usize = 64;
+const RECENT_REPLY_DRAWS: usize = 512;
+
+/// The random reply draws of recent messages, by chat and message id. A
+/// failed update is retried within seconds, and the retry must make the same
+/// choice, or a paid reply that Telegram failed to take is never resent. Any
+/// worker can get the retry, so they all share one of these.
+#[derive(Debug, Clone, Default)]
+pub struct RecentReplyDraws(Arc<Mutex<VecDeque<((i64, i64), f64)>>>);
 
 impl<Config, Actions, State, Values, Random, Authorization>
     NativeDispatcher<Config, Actions, State, Values, Random, Authorization>
@@ -1529,12 +1535,18 @@ where
             last_outcome: None,
             state_diagnostics: Vec::new(),
             diagnostic_log: None,
-            recent_reply_draws: std::collections::VecDeque::new(),
+            recent_reply_draws: RecentReplyDraws::default(),
         }
     }
 
     /// Where [`UpdateHandler::handle`] writes each update's diagnostics.
     /// Without one they are only kept until the next update.
+    #[must_use]
+    pub fn with_recent_reply_draws(mut self, draws: RecentReplyDraws) -> Self {
+        self.recent_reply_draws = draws;
+        self
+    }
+
     #[must_use]
     pub fn with_diagnostic_log(mut self, log: Option<DiagnosticLog>) -> Self {
         self.diagnostic_log = log;
@@ -1834,20 +1846,25 @@ where
 
     /// Draws whether to reply on its own to a message once, so a retry of
     /// the same message makes the same choice.
-    fn reply_draw(&mut self, chat_id: i64, message_id: i64) -> Result<f64, Random::Error> {
+    pub(crate) fn reply_draw(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+    ) -> Result<f64, Random::Error> {
         let key = (chat_id, message_id);
-        if let Some((_, draw)) = self
+        let mut draws = self
             .recent_reply_draws
-            .iter()
-            .find(|(seen, _)| *seen == key)
-        {
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, draw)) = draws.iter().find(|(seen, _)| *seen == key) {
             return Ok(*draw);
         }
         let draw = self.random.unit_interval()?;
-        if self.recent_reply_draws.len() == RECENT_REPLY_DRAWS {
-            self.recent_reply_draws.pop_front();
+        if draws.len() == RECENT_REPLY_DRAWS {
+            draws.pop_front();
         }
-        self.recent_reply_draws.push_back((key, draw));
+        draws.push_back((key, draw));
         Ok(draw)
     }
 
@@ -24479,13 +24496,13 @@ mod tests {
             Ok(DispatchOutcome::Handled)
         );
         assert_eq!(prepared.borrow().len(), 2);
-        // Only the latest 64 draws are kept: 65 more push out the group
+        // Only the latest 512 draws are kept: 513 more push out the group
         // message and the first of them.
-        for message_id in 0..=64 {
+        for message_id in 0..=512 {
             assert_eq!(dispatcher.reply_draw(-1, message_id), Ok(0.9));
         }
         dispatcher.random.choice_index = 0;
-        assert_eq!(dispatcher.reply_draw(-1, 64), Ok(0.9));
+        assert_eq!(dispatcher.reply_draw(-1, 512), Ok(0.9));
         assert_eq!(dispatcher.reply_draw(-1, 0), Ok(0.0));
 
         let (source, _observations) = ai_source(Ok(AiPreparation::silent()));
