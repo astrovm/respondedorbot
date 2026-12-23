@@ -37,7 +37,7 @@ Scheduled tasks use canonical JSON records plus atomic Redis ownership and occur
 
 ## Process lifecycle
 
-Startup validates all required configuration before contacting Telegram. The runtime constructs adapters, starts supervised background workers, publishes the command menu, recovers durable updates, and then polls. Each new update is stored in Redis before its Telegram offset advances. Eight workers process updates independently while polling continues; failures are retried from the durable queue and terminal failures are quarantined. Polling transport and API failures retain the offset and use bounded retry delays. Shutdown stops polling and drains the accepted update backlog before joining background workers.
+Startup validates all required configuration before contacting Telegram. The runtime constructs adapters, starts supervised background workers, publishes the command menu, recovers durable updates, and then polls. Each new update is stored in Redis before its Telegram offset advances. Eight workers process updates independently while polling continues; failures are retried from the durable queue and terminal failures are quarantined. A failure that will be retried is only logged; the admin hears about an update once it is quarantined. Polling transport and API failures retain the offset and use bounded retry delays. Shutdown stops polling and drains the accepted update backlog before joining background workers.
 
 Maintenance and task verification use the same binary:
 

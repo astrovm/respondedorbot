@@ -272,7 +272,7 @@ mod tests {
     };
     use bot_core::lightning_topup::LightningInvoice;
     use bot_core::locale::Locale;
-    use bot_core::telegram_actions::TelegramAction;
+    use bot_core::telegram_actions::{SendMessage, TelegramAction};
     use bot_core::telegram_input::{ChatId, MessageId};
     use bot_core::telegram_payments::default_billing_pack;
 
@@ -283,7 +283,9 @@ mod tests {
         ProviderCheckout, opennode_provider,
     };
     use crate::background::BackgroundWorker;
-    use crate::dispatcher::{ActionReceipt, ActionSink, LightningCheckout};
+    use crate::dispatcher::{
+        ActionReceipt, ActionSink, LightningCheckout, send_group_payment_notice,
+    };
 
     type Log = Arc<Mutex<Vec<String>>>;
 
@@ -364,8 +366,8 @@ mod tests {
         fail: bool,
         /// Answers BOT_NOT_ADMIN to messages only one group member would see.
         not_admin: bool,
-        /// The payer never opened a private chat with the bot.
-        no_private_chat: bool,
+        /// What Telegram answers to a message in the payer's private chat.
+        private_error: Option<&'static str>,
     }
 
     impl ActionSink for FakeActions {
@@ -378,8 +380,10 @@ mod tests {
             if self.not_admin && matches!(action, TelegramAction::Ephemeral { .. }) {
                 return Err("Bad Request: BOT_NOT_ADMIN".to_owned());
             }
-            if self.no_private_chat && matches!(action, TelegramAction::SendMessage(_)) {
-                return Err("Forbidden: bot can't initiate conversation with a user".to_owned());
+            if let Some(error) = self.private_error
+                && matches!(action, TelegramAction::SendMessage(_))
+            {
+                return Err(error.to_owned());
             }
             self.sent
                 .lock()
@@ -814,12 +818,27 @@ mod tests {
     fn a_notice_nobody_accepts_is_not_reported_as_a_failed_payment() {
         let mut worker = paid_group_worker(FakeActions {
             not_admin: true,
-            no_private_chat: true,
+            private_error: Some("Forbidden: bot can't initiate conversation with a user"),
             ..FakeActions::default()
         });
         for cycle in 1..=3 {
             assert_eq!(worker.run_once(cycle), Ok(()));
         }
+    }
+
+    /// Unlike a refusal, a send that timed out can work on the next try.
+    #[test]
+    fn a_private_notice_that_only_failed_for_now_is_returned_as_an_error() {
+        let mut actions = FakeActions {
+            not_admin: true,
+            private_error: Some("telegram timed out"),
+            ..FakeActions::default()
+        };
+        let notice = SendMessage::new(ChatId(-7), "synthetic notice");
+        assert_eq!(
+            send_group_payment_notice(&mut actions, notice, 42, true),
+            Err("telegram timed out".to_owned())
+        );
     }
 
     #[test]
