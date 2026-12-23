@@ -17,10 +17,13 @@ use bot_adapters::yahoo_finance::{
 };
 
 use crate::background::BackgroundWorker;
-use crate::failure_streak::{FailureStreak, join_reports};
+use crate::failure_streak::FailureStreaks;
+
+/// What a job could not refresh, and why.
+type RefreshFailures = Vec<(&'static str, String)>;
 
 trait PriceRefreshJob: Send {
-    fn refresh(&mut self, now_epoch_seconds: i64) -> Result<(), String>;
+    fn refresh(&mut self, now_epoch_seconds: i64) -> RefreshFailures;
 }
 
 /// Refreshes the persistent CriptoYa dollar snapshot.
@@ -34,11 +37,11 @@ where
     Transport: DollarTransport + Send,
     Cache: DollarCache + Send,
 {
-    fn refresh(&mut self, now_epoch_seconds: i64) -> Result<(), String> {
-        diagnostics(
+    fn refresh(&mut self, now_epoch_seconds: i64) -> RefreshFailures {
+        failures([(
             "dollar refresh",
             refresh_dollar_snapshot(&self.transport, &mut self.cache, now_epoch_seconds),
-        )
+        )])
     }
 }
 
@@ -55,8 +58,8 @@ where
     Transport: CoinMarketCapMarketTransport + Send,
     Cache: RequestCache + Send,
 {
-    fn refresh(&mut self, now_epoch_seconds: i64) -> Result<(), String> {
-        diagnostics(
+    fn refresh(&mut self, now_epoch_seconds: i64) -> RefreshFailures {
+        failures([(
             "CoinMarketCap refresh",
             refresh_market_snapshot(
                 &self.transport,
@@ -65,7 +68,7 @@ where
                 self.currency,
                 now_epoch_seconds,
             ),
-        )
+        )])
     }
 }
 
@@ -86,9 +89,13 @@ where
     Transport: BcraTransport + Send,
     Cache: RequestCache + Send,
 {
-    fn refresh(&mut self, now_epoch_seconds: i64) -> Result<(), String> {
+    fn refresh(&mut self, now_epoch_seconds: i64) -> RefreshFailures {
         let load = load_dollar_references(&self.transport, &mut self.cache, now_epoch_seconds);
-        diagnostics("BCRA dollar references refresh", load.diagnostics)
+        // BCRA serves the ITCRM workbook from another site than its API.
+        failures([
+            ("BCRA dollar references refresh", load.diagnostics),
+            ("ITCRM refresh", load.itcrm_diagnostics),
+        ])
     }
 }
 
@@ -97,7 +104,7 @@ where
     Transport: YahooFinanceTransport + Send,
     Cache: RequestCache + Send,
 {
-    fn refresh(&mut self, now_epoch_seconds: i64) -> Result<(), String> {
+    fn refresh(&mut self, now_epoch_seconds: i64) -> RefreshFailures {
         let (transport, cache) = (&self.transport, &mut self.cache);
         refresh_oil(|symbol| load_quote(transport, cache, symbol, now_epoch_seconds))
     }
@@ -106,49 +113,54 @@ where
 struct NamedJob {
     name: &'static str,
     job: Box<dyn PriceRefreshJob>,
-    failures: FailureStreak,
 }
 
 impl NamedJob {
     const fn new(name: &'static str, job: Box<dyn PriceRefreshJob>) -> Self {
-        Self {
-            name,
-            job,
-            failures: FailureStreak::new(),
-        }
+        Self { name, job }
     }
 }
 
 /// Runs every refresh even when an earlier provider or cache fails.
 pub struct PriceCacheRefreshWorker {
     jobs: Vec<NamedJob>,
+    failures: FailureStreaks,
 }
 
 impl PriceCacheRefreshWorker {
     const fn new(jobs: Vec<NamedJob>) -> Self {
-        Self { jobs }
+        Self {
+            jobs,
+            failures: FailureStreaks::new(),
+        }
     }
 }
 
 impl BackgroundWorker for PriceCacheRefreshWorker {
     fn run_once(&mut self, now_epoch_seconds: i64) -> Result<(), String> {
-        join_reports(self.jobs.iter_mut().map(|job| {
-            let failure = job
-                .job
-                .refresh(now_epoch_seconds)
-                .err()
-                .map(|error| format!("{}: {error}", job.name));
-            job.failures.record("refresh cycles", failure.as_slice())
-        }))
+        let failures = self
+            .jobs
+            .iter_mut()
+            .flat_map(|job| {
+                let name = job.name;
+                job.job
+                    .refresh(now_epoch_seconds)
+                    .into_iter()
+                    .map(move |(what, error)| (format!("{name}: {what}"), error))
+            })
+            .collect::<Vec<_>>();
+        self.failures
+            .record("refresh cycles", now_epoch_seconds, &failures)
     }
 }
 
-fn diagnostics(label: &str, diagnostics: Vec<String>) -> Result<(), String> {
-    if diagnostics.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("{label}: {}", diagnostics.join("; ")))
-    }
+/// The refreshes that left diagnostics.
+fn failures<const N: usize>(refreshes: [(&'static str, Vec<String>); N]) -> RefreshFailures {
+    refreshes
+        .into_iter()
+        .filter(|(_, diagnostics)| !diagnostics.is_empty())
+        .map(|(what, diagnostics)| (what, diagnostics.join("; ")))
+        .collect()
 }
 
 pub fn production_price_refresh_worker(
@@ -199,20 +211,21 @@ fn construction_error<E: Debug>(provider: &'static str) -> impl FnOnce(E) -> Str
     move |error| format!("could not construct {provider} transport: {error:?}")
 }
 
-fn refresh_oil(mut load_quote: impl FnMut(&str) -> YahooQuoteLoad) -> Result<(), String> {
-    let mut failures = Vec::new();
+fn refresh_oil(mut load_quote: impl FnMut(&str) -> YahooQuoteLoad) -> RefreshFailures {
+    let mut diagnostics = Vec::new();
     for symbol in ["BZ=F", "CL=F"] {
         let load = load_quote(symbol);
         if load.quote.is_none() {
-            failures.extend(load.diagnostics);
+            diagnostics.extend(load.diagnostics);
         }
     }
-    diagnostics("Yahoo oil refresh", failures)
+    failures([("Yahoo oil refresh", diagnostics)])
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use bot_adapters::bcra::{BcraRequest, BcraTransport, HttpResponse, TransportFailureKind};
@@ -223,18 +236,23 @@ mod tests {
 
     use super::{
         BcraJob, CryptoJob, DollarJob, NamedJob, OilJob, PriceCacheRefreshWorker, PriceRefreshJob,
-        construction_error, production_price_refresh_worker, refresh_oil,
+        RefreshFailures, construction_error, production_price_refresh_worker, refresh_oil,
     };
-    use crate::failure_streak::FailureStreak;
+    use crate::failure_streak::FailureStreaks;
 
+    /// A job that fails with the error its closure returns.
     struct ClosureJob<F>(F);
 
     impl<F> PriceRefreshJob for ClosureJob<F>
     where
         F: FnMut(i64) -> Result<(), String> + Send,
     {
-        fn refresh(&mut self, now_epoch_seconds: i64) -> Result<(), String> {
-            (self.0)(now_epoch_seconds)
+        fn refresh(&mut self, now_epoch_seconds: i64) -> RefreshFailures {
+            let failure = (self.0)(now_epoch_seconds).err();
+            failure
+                .map(|error| ("test refresh", error))
+                .into_iter()
+                .collect()
         }
     }
     use crate::background::BackgroundWorker;
@@ -282,8 +300,8 @@ mod tests {
             ]
         );
         let error = result.err().unwrap_or_default();
-        assert!(error.contains("second: synthetic failure"));
-        assert!(error.contains("third: synthetic failure"));
+        assert!(error.contains("second: test refresh: synthetic failure"));
+        assert!(error.contains("third: test refresh: synthetic failure"));
     }
 
     #[test]
@@ -437,6 +455,49 @@ mod tests {
         Ok(())
     }
 
+    /// BCRA's site refuses the ITCRM workbook. Its API can fail apart.
+    struct BlockedItcrm(Arc<AtomicBool>);
+
+    impl BcraTransport for BlockedItcrm {
+        fn get(&self, request: &BcraRequest) -> Result<HttpResponse, TransportFailureKind> {
+            if self.0.load(Ordering::Relaxed) {
+                return Err(TransportFailureKind::Connection);
+            }
+            BcraFake(Arc::default()).get(request)
+        }
+    }
+
+    #[test]
+    fn a_blocked_itcrm_does_not_hide_a_bcra_api_outage() -> crate::test_env::TestResult {
+        let start = 1_758_297_600;
+        let mut cache = MemoryCache::default();
+        let copy = serde_json::json!({
+            "timestamp": start - 49 * 3_600, "data": [[start / 86_400, 100.0]]
+        });
+        cache.set("itcrm_full_history:v2", &copy.to_string(), 1800)?;
+        let api_down = Arc::new(AtomicBool::new(false));
+        let mut worker = PriceCacheRefreshWorker::new(vec![NamedJob::new(
+            "bcra",
+            Box::new(BcraJob {
+                transport: BlockedItcrm(Arc::clone(&api_down)),
+                cache,
+            }),
+        )]);
+        let mut reported = Vec::new();
+        for cycle in 1..=60 {
+            api_down.store(cycle >= 50, Ordering::Relaxed);
+            let result = worker.run_once(start + (cycle - 1) * 1_800);
+            reported.extend(result.err().map(|error| (cycle, error)));
+        }
+        let cycles = reported.iter().map(|(cycle, _)| *cycle).collect::<Vec<_>>();
+        assert_eq!(cycles, [3, 5, 9, 17, 33, 52, 54, 58]);
+        for (cycle, error) in &reported {
+            assert_eq!(error.contains("ITCRM transport"), *cycle < 50, "{error}");
+            assert_eq!(error.contains("BCRA Variables"), *cycle > 50, "{error}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn bcra_failure_does_not_stop_later_jobs() {
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -461,7 +522,7 @@ mod tests {
         assert_eq!(worker.run_once(2), Ok(()));
         let error = worker.run_once(3).err().unwrap_or_default();
         assert!(
-            error.contains("bcra: BCRA dollar references refresh:"),
+            error.contains("failed: bcra: ITCRM refresh: ITCRM transport"),
             "{error}"
         );
         assert!(error.contains("Request"), "{error}");
@@ -489,12 +550,15 @@ mod tests {
         assert_eq!(worker.run_once(1), Ok(()));
         assert_eq!(worker.run_once(2), Ok(()));
         assert_eq!(worker.run_once(3), Ok(()));
-        assert_eq!(worker.jobs[0].failures, FailureStreak::new());
+        assert_eq!(worker.failures, FailureStreaks::new());
         assert_eq!(worker.run_once(4), Ok(()));
         assert_eq!(worker.run_once(5), Ok(()));
         assert_eq!(
             worker.run_once(6),
-            Err("3 consecutive refresh cycles failed: flaky: synthetic outage".to_owned())
+            Err(
+                "3 consecutive refresh cycles failed: flaky: test refresh: synthetic outage"
+                    .to_owned()
+            )
         );
         assert!(
             outcomes
@@ -506,15 +570,15 @@ mod tests {
 
     /// The admin got one message per cycle for the 8 hours BCRA was down.
     #[test]
-    fn a_long_outage_is_reported_each_time_it_doubles_instead_of_every_cycle() {
+    fn a_long_outage_is_reported_as_its_age_doubles_instead_of_every_cycle() {
         let mut worker = PriceCacheRefreshWorker::new(vec![NamedJob::new(
             "bcra",
             Box::new(ClosureJob(|_now| Err("synthetic outage".to_owned()))),
         )]);
         let reported = (1..=16)
-            .filter(|cycle| worker.run_once(*cycle).is_err())
+            .filter(|cycle| worker.run_once(*cycle * 1_800).is_err())
             .collect::<Vec<_>>();
-        assert_eq!(reported, [3, 6, 12]);
+        assert_eq!(reported, [3, 5, 9]);
     }
 
     #[test]
@@ -527,7 +591,7 @@ mod tests {
             NamedJob::new(
                 "crypto-usd",
                 Box::new(ClosureJob(|now| {
-                    if now < 13 {
+                    if now < 13 * 1_800 {
                         Ok(())
                     } else {
                         Err("synthetic key expired".to_owned())
@@ -536,23 +600,28 @@ mod tests {
             ),
         ]);
         let reported = (1..=16)
-            .filter_map(|cycle| worker.run_once(cycle).err().map(|error| (cycle, error)))
+            .filter_map(|cycle| {
+                let error = worker.run_once(cycle * 1_800).err()?;
+                Some((cycle, error))
+            })
             .collect::<Vec<_>>();
         let bcra = |count: i64| {
             (
                 count,
-                format!("{count} consecutive refresh cycles failed: bcra: synthetic outage"),
+                format!(
+                    "{count} consecutive refresh cycles failed: bcra: test refresh: synthetic outage"
+                ),
             )
         };
         assert_eq!(
             reported,
             [
                 bcra(3),
-                bcra(6),
-                bcra(12),
+                bcra(5),
+                bcra(9),
                 (
                     15,
-                    "3 consecutive refresh cycles failed: crypto-usd: synthetic key expired"
+                    "3 consecutive refresh cycles failed: crypto-usd: test refresh: synthetic key expired"
                         .to_owned()
                 ),
             ]
@@ -582,7 +651,10 @@ mod tests {
         assert_eq!(requested, ["BZ=F", "CL=F"]);
         assert_eq!(
             result,
-            Err("Yahoo oil refresh: synthetic diagnostic for CL=F".to_owned())
+            [(
+                "Yahoo oil refresh",
+                "synthetic diagnostic for CL=F".to_owned()
+            )]
         );
 
         let healthy = refresh_oil(|symbol| YahooQuoteLoad {
@@ -599,7 +671,7 @@ mod tests {
             }),
             diagnostics: vec!["ignored when the quote is usable".to_owned()],
         });
-        assert_eq!(healthy, Ok(()));
+        assert!(healthy.is_empty(), "{healthy:?}");
     }
 
     /// Rejects every provider request, as when the network is down.
@@ -690,18 +762,20 @@ mod tests {
             cache: unreachable_cache()?,
         };
         let failures = [
-            (dollar.refresh(1_700_000_000), "dollar refresh: "),
+            (dollar.refresh(1_700_000_000), &["dollar refresh"][..]),
             (
                 bcra.refresh(1_700_000_000),
-                "BCRA dollar references refresh: ",
+                &["BCRA dollar references refresh", "ITCRM refresh"],
             ),
-            (crypto.refresh(1_700_000_000), "CoinMarketCap refresh: "),
-            (oil.refresh(1_700_000_000), "Yahoo oil refresh: "),
+            (crypto.refresh(1_700_000_000), &["CoinMarketCap refresh"]),
+            (oil.refresh(1_700_000_000), &["Yahoo oil refresh"]),
         ];
-        for (result, label) in failures {
-            let error = result.err().unwrap_or_default();
-            assert!(error.starts_with(label), "{error}");
-            assert!(error.contains("Connection"), "{error}");
+        for (failures, labels) in failures {
+            let failed = failures.iter().map(|(what, _)| *what).collect::<Vec<_>>();
+            assert_eq!(failed, labels);
+            for (_, error) in failures {
+                assert!(error.contains("Connection"), "{error}");
+            }
         }
         let search = bot_adapters::yahoo_finance::YahooFinanceTransport::search(
             &OfflineTransport,

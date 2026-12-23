@@ -174,6 +174,8 @@ pub struct DollarReferencesLoad {
     pub bands: Option<BcraBands>,
     pub itcrm: Option<ItcrmDetails>,
     pub diagnostics: Vec<String>,
+    /// Apart from the rest: BCRA serves the ITCRM workbook from another site.
+    pub itcrm_diagnostics: Vec<String>,
 }
 
 fn norm(value: &str) -> String {
@@ -580,6 +582,7 @@ pub fn load_dollar_references<T: BcraTransport, C: RequestCache>(
     now: i64,
 ) -> DollarReferencesLoad {
     let mut diagnostics = Vec::new();
+    let mut itcrm_diagnostics = Vec::new();
     let list = request_json(
         transport,
         cache,
@@ -591,10 +594,10 @@ pub fn load_dollar_references<T: BcraTransport, C: RequestCache>(
     let variables = latest(&items);
     let bands = bands(transport, cache, &items, now, &mut diagnostics);
     let today = ba_day(now);
-    let indices = itcrm_series(transport, cache, now, &mut diagnostics);
+    let indices = itcrm_series(transport, cache, now, &mut itcrm_diagnostics);
     let itcrm = indices
         .as_ref()
-        .and_then(|values| latest_itcrm(values, today, &mut diagnostics));
+        .and_then(|values| latest_itcrm(values, today, &mut itcrm_diagnostics));
     persist_market(cache, &variables, itcrm.as_ref(), now, &mut diagnostics);
     let tcrm_100 = calculate_tcrm(&variables, itcrm.as_ref(), today);
     let tcrm_100_rejected = tcrm_100.is_none() && tcrm_rejected(&variables, itcrm.as_ref(), today);
@@ -613,6 +616,7 @@ pub fn load_dollar_references<T: BcraTransport, C: RequestCache>(
         bands,
         itcrm,
         diagnostics,
+        itcrm_diagnostics,
     }
 }
 
@@ -717,21 +721,22 @@ fn itcrm_series<T: BcraTransport, C: RequestCache>(
     d: &mut Vec<String>,
 ) -> Option<BTreeMap<i64, f64>> {
     if let Some(cached) = read(cache, ITCRM_DAILY_HISTORY_KEY, d) {
-        let values = series(&cached);
-        if !values.is_empty() {
+        let failure = itcrm_failure(&cached);
+        let values = Some(series(&cached)).filter(|values| !values.is_empty());
+        if values.is_some() || failure.is_some() {
             // Each reader repeats the failure, so a command that asked BCRA
             // first cannot hide an outage from the refresh worker.
-            d.extend(
-                cached
-                    .get("failure")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            );
-            return Some(values);
+            d.extend(failure.map(str::to_owned));
+            return values;
         }
     }
     let copy = itcrm_copy(cache, d);
     download_itcrm(transport, cache, copy, now, d)
+}
+
+/// The lasting failure of the last download, kept in the daily key.
+fn itcrm_failure(daily: &Value) -> Option<&str> {
+    daily.get("failure").and_then(Value::as_str)
 }
 
 /// Downloads the ITCRM workbook and keeps the whole series, or answers with
@@ -771,19 +776,23 @@ fn download_itcrm<T: BcraTransport, C: RequestCache>(
             (values, None)
         }
         Err(error) => {
-            let Some((timestamp, values)) = copy else {
-                d.push(error);
-                return None;
+            let (failure, lasting, values) = match copy {
+                Some((timestamp, values)) => {
+                    let age = now.saturating_sub(timestamp);
+                    (
+                        format!("{error}, using the copy from {} hours ago", age / 3_600),
+                        age >= ITCRM_REPORT_AFTER_SECONDS,
+                        values,
+                    )
+                }
+                None => (error, true, BTreeMap::new()),
             };
-            let age = now.saturating_sub(timestamp);
-            let message = format!("{error}, using the copy from {} hours ago", age / 3_600);
-            if age < ITCRM_REPORT_AFTER_SECONDS {
-                eprintln!("{message}");
-                (values, None)
+            if lasting {
+                d.push(failure.clone());
             } else {
-                d.push(message.clone());
-                (values, Some(message))
+                eprintln!("{failure}");
             }
+            (values, lasting.then_some(failure))
         }
     };
     let rows = values
@@ -792,16 +801,22 @@ fn download_itcrm<T: BcraTransport, C: RequestCache>(
         .take(32)
         .map(|(day, value)| json!({"fecha":iso(*day),"valor":value}))
         .collect::<Vec<_>>();
+    let values = Some(values).filter(|values| !values.is_empty());
     if let Err(error) = cache.set(
         ITCRM_DAILY_HISTORY_KEY,
         &json!({"results":[{"detalle":rows}],"failure":failure}).to_string(),
-        ITCRM_CACHE_TTL_SECONDS,
+        // With nothing to show meanwhile, BCRA is asked again sooner.
+        if values.is_some() {
+            ITCRM_CACHE_TTL_SECONDS
+        } else {
+            TTL
+        },
     ) {
         d.push(format!(
             "could not write BCRA cache {ITCRM_DAILY_HISTORY_KEY}: {error}"
         ));
     }
-    Some(values)
+    values
 }
 
 /// The kept copy of the whole ITCRM series and when it was downloaded.
@@ -840,13 +855,16 @@ fn full_itcrm_series<T: BcraTransport, C: RequestCache>(
     now: i64,
     d: &mut Vec<String>,
 ) -> Option<BTreeMap<i64, f64>> {
-    match itcrm_copy(cache, d) {
+    let copy = itcrm_copy(cache, d);
+    let asked = read(cache, ITCRM_DAILY_HISTORY_KEY, d);
+    match copy {
         Some((timestamp, values))
-            if now.saturating_sub(timestamp) < ITCRM_FULL_HISTORY_FRESH_SECONDS
-                || read(cache, ITCRM_DAILY_HISTORY_KEY, d).is_some() =>
+            if asked.is_some()
+                || now.saturating_sub(timestamp) < ITCRM_FULL_HISTORY_FRESH_SECONDS =>
         {
             Some(values)
         }
+        None if asked.as_ref().and_then(itcrm_failure).is_some() => None,
         copy => download_itcrm(transport, cache, copy, now, d),
     }
 }
@@ -1475,12 +1493,42 @@ mod tests {
         for minutes in [1, 2] {
             let load = load_dollar_references(&transport, &mut cache, now + minutes * 60);
             assert_eq!(
-                load.diagnostics,
+                load.itcrm_diagnostics,
                 ["ITCRM transport Timeout, using the copy from 49 hours ago"]
             );
+            assert!(load.diagnostics.is_empty(), "{:?}", load.diagnostics);
             assert_eq!(load.itcrm.map(|itcrm| itcrm.value), Some(82.5));
         }
         assert_eq!(transport.downloads.get(), 1);
+    }
+
+    #[test]
+    fn without_a_kept_copy_commands_wait_for_one_failed_download_and_repeat_it() {
+        let now = days_from_civil(2026, 12, 23) * 86_400 + 15 * 3_600;
+        let mut cache = Cache::default();
+        let transport = ItcrmOutage::default();
+        for _ in 0..2 {
+            let references = load_dollar_references(&transport, &mut cache, now);
+            assert_eq!(references.itcrm_diagnostics, ["ITCRM transport Timeout"]);
+            assert_eq!(references.itcrm, None);
+            let baselines = load_dollar_baselines(&transport, &mut cache, now - 7 * 86_400, now);
+            assert_eq!(baselines.wholesale, Some(1400.0));
+            assert_eq!(baselines.tcrm_100, None);
+        }
+        assert_eq!(transport.downloads.get(), 1);
+        // There is nothing to show, so BCRA is asked again after 5 minutes.
+        assert_eq!(cache.ttls.get(ITCRM_DAILY_HISTORY_KEY), Some(&300));
+    }
+
+    #[test]
+    fn the_bcra_command_shows_the_kept_itcrm_during_an_outage() {
+        let now = days_from_civil(2026, 12, 23) * 86_400 + 15 * 3_600;
+        let mut cache = cache_with_itcrm_copy(now, 3_600);
+        let load = load_bcra(&ItcrmOutage::default(), &mut cache, Locale::En, now);
+        let text = load.text.unwrap_or_default();
+        assert!(text.contains("82.5"), "{text}");
+        assert!(text.contains("21/12/26"), "{text}");
+        assert!(cache.values.contains_key(TCRM_100_KEY));
     }
 
     #[test]
@@ -2166,7 +2214,11 @@ mod tests {
                 diagnostics[0].starts_with("ITCRM workbook"),
                 "{diagnostics:?}"
             );
-            assert!(cache.values.is_empty(), "{:?}", cache.values);
+            // The failure is remembered, never as a copy of the series.
+            assert_eq!(
+                cache.values.keys().collect::<Vec<_>>(),
+                [ITCRM_DAILY_HISTORY_KEY]
+            );
         }
         Ok(())
     }

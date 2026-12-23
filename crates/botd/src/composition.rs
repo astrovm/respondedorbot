@@ -1073,6 +1073,7 @@ impl<T: DollarTransport, B: BcraTransport, C: DollarCache> DollarMarketSource
             baselines.as_ref(),
         );
         load.diagnostics.extend(references.diagnostics);
+        load.diagnostics.extend(references.itcrm_diagnostics);
         if let Some(baselines) = baselines {
             load.diagnostics.extend(baselines.diagnostics);
         }

@@ -751,6 +751,7 @@ mod tests {
             tcrm_100_rejected: false,
             itcrm: None,
             diagnostics: Vec::new(),
+            itcrm_diagnostics: Vec::new(),
             bands: Some(bot_core::bcra::BcraBands {
                 lower: 950.0,
                 upper: 1550.0,
@@ -796,6 +797,7 @@ mod tests {
                     lower_change: None,
                     upper_change: None,
                 }),
+                itcrm_diagnostics: Vec::new(),
             };
             let load = super::load_dollar_market_with_references(
                 &transport,
@@ -918,6 +920,7 @@ mod tests {
             bands: None,
             itcrm: None,
             diagnostics: Vec::new(),
+            itcrm_diagnostics: Vec::new(),
         }
     }
 
@@ -1765,6 +1768,7 @@ mod tests {
                 date: "01/07/24".to_owned(),
             }),
             diagnostics: vec!["ITCRM data is 60 days old (latest 01/07/24)".to_owned()],
+            itcrm_diagnostics: Vec::new(),
         };
         let load = super::load_dollar_market_with_references(
             &transport(),
@@ -1789,6 +1793,7 @@ mod tests {
                 date: "30/08/24".to_owned(),
             }),
             diagnostics: vec!["BCRA Variables transport Timeout".to_owned()],
+            itcrm_diagnostics: Vec::new(),
         };
         let load = super::load_dollar_market_with_references(
             &transport(),

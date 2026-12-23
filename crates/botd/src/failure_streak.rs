@@ -1,36 +1,85 @@
 //! Decides when a run of failed worker cycles is worth an admin report.
 
+use std::collections::BTreeMap;
+
 /// Failed cycles in a row before the admin hears about it.
 const REPORT_THRESHOLD: usize = 3;
+/// A failure that goes on is reported again once its age has doubled, but not
+/// sooner or later than this after the last report.
+const SHORTEST_REMINDER_SECONDS: i64 = 15 * 60;
+const LONGEST_REMINDER_SECONDS: i64 = 86_400;
 
-/// Counts the failed cycles of one worker. A short failure stays in the
-/// container log. A lasting one is reported at the third cycle and then each
-/// time the count doubles, so an outage of hours sends a few messages instead
-/// of one per cycle.
+#[derive(Debug, PartialEq, Eq)]
+struct Streak {
+    cycles: usize,
+    started_at: i64,
+    reported_at: Option<i64>,
+}
+
+/// What failed in a cycle, and how. Each source is counted on its own, so a
+/// long failure does not delay the report of a new one.
+pub(crate) type Failure = (String, String);
+
+/// Counts the failed cycles in a row of each thing one worker depends on. A
+/// short failure stays in the container log. One that lasts is reported at
+/// the third cycle and then less and less often, down to once a day.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct FailureStreak(usize);
+pub(crate) struct FailureStreaks(BTreeMap<String, Streak>);
 
-impl FailureStreak {
+impl FailureStreaks {
     pub(crate) const fn new() -> Self {
-        Self(0)
+        Self(BTreeMap::new())
     }
 
-    /// Records one cycle and what failed in it. A clean cycle ends the run.
-    /// `cycles` names them, like "refresh cycles". Returns the error to
-    /// report, or logs it when it is not due.
-    pub(crate) fn record(&mut self, cycles: &str, failures: &[String]) -> Result<(), String> {
-        if failures.is_empty() {
-            self.0 = 0;
-            return Ok(());
+    /// Records a cycle that checked every source, so those that did not fail
+    /// start over. `cycles` names the cycles, like "refresh cycles". Returns
+    /// the failures to report and logs the others.
+    pub(crate) fn record(
+        &mut self,
+        cycles: &str,
+        now: i64,
+        failures: &[Failure],
+    ) -> Result<(), String> {
+        self.0
+            .retain(|source, _| failures.iter().any(|(failed, _)| failed == source));
+        let due = failures
+            .iter()
+            .filter_map(|(source, error)| self.fail(cycles, now, source, error).err())
+            .collect::<Vec<_>>();
+        if due.is_empty() {
+            Ok(())
+        } else {
+            Err(due.join("; "))
         }
-        self.0 = self.0.saturating_add(1);
+    }
+
+    /// Records one failure that kept the cycle from checking the other
+    /// sources, which stay as they were.
+    pub(crate) fn fail(
+        &mut self,
+        cycles: &str,
+        now: i64,
+        source: &str,
+        error: &str,
+    ) -> Result<(), String> {
+        let streak = self.0.entry(source.to_owned()).or_insert(Streak {
+            cycles: 0,
+            started_at: now,
+            reported_at: None,
+        });
+        streak.cycles = streak.cycles.saturating_add(1);
         let message = format!(
-            "{} consecutive {cycles} failed: {}",
-            self.0,
-            failures.join("; ")
+            "{} consecutive {cycles} failed: {source}: {error}",
+            streak.cycles
         );
-        if self.0.is_multiple_of(REPORT_THRESHOLD) && (self.0 / REPORT_THRESHOLD).is_power_of_two()
-        {
+        let due = streak.cycles >= REPORT_THRESHOLD
+            && streak.reported_at.is_none_or(|reported_at| {
+                now - reported_at
+                    >= (reported_at - streak.started_at)
+                        .clamp(SHORTEST_REMINDER_SECONDS, LONGEST_REMINDER_SECONDS)
+            });
+        if due {
+            streak.reported_at = Some(now);
             Err(message)
         } else {
             eprintln!("{message}");
@@ -39,50 +88,77 @@ impl FailureStreak {
     }
 }
 
-/// Joins the reports that are due in one cycle of a worker that keeps several
-/// streaks, so a long failure in one does not delay a new one in another.
-pub(crate) fn join_reports(
-    reports: impl IntoIterator<Item = Result<(), String>>,
-) -> Result<(), String> {
-    let due = reports
-        .into_iter()
-        .filter_map(Result::err)
-        .collect::<Vec<_>>();
-    if due.is_empty() {
-        Ok(())
-    } else {
-        Err(due.join("; "))
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{FailureStreak, join_reports};
+    use super::{Failure, FailureStreaks};
 
-    #[test]
-    fn a_run_of_failures_is_reported_at_the_third_and_at_each_doubling() {
-        let mut streak = FailureStreak::new();
-        let mut reported = Vec::new();
-        let failures = ["outage".to_owned(), "refused".to_owned()];
-        for _ in 0..50 {
-            reported.extend(streak.record("synthetic cycles", &failures).err());
-        }
-        assert_eq!(
-            reported,
-            [3, 6, 12, 24, 48].map(|count| format!(
-                "{count} consecutive synthetic cycles failed: outage; refused"
-            ))
-        );
-        assert_eq!(streak.record("synthetic cycles", &[]), Ok(()));
-        assert_eq!(streak, FailureStreak::default());
-        assert_eq!(streak.record("synthetic cycles", &failures), Ok(()));
+    fn failure(source: &str) -> Failure {
+        (source.to_owned(), "outage".to_owned())
+    }
+
+    /// The seconds after the first failure at which a failure that never ends
+    /// is reported.
+    fn reports(cycle_seconds: i64, cycles: i64) -> Vec<i64> {
+        let mut streaks = FailureStreaks::new();
+        (0..cycles)
+            .map(|cycle| 1_700_000_000 + cycle * cycle_seconds)
+            .filter(|now| streaks.record("cycles", *now, &[failure("a")]).is_err())
+            .map(|now| now - 1_700_000_000)
+            .collect()
     }
 
     #[test]
-    fn reports_due_in_the_same_cycle_are_joined() {
-        let due = |text: &str| Err(text.to_owned());
-        assert_eq!(join_reports([Ok(()), Ok(())]), Ok(()));
-        assert_eq!(join_reports([Ok(()), due("one")]), due("one"));
-        assert_eq!(join_reports([due("one"), due("two")]), due("one; two"));
+    fn a_lasting_failure_is_reported_when_its_age_doubles_and_then_daily() {
+        const HOUR: i64 = 3_600;
+        assert_eq!(
+            reports(HOUR / 2, 24 * 2 * 4),
+            [1, 2, 4, 8, 16, 32, 56, 80].map(|hours| hours * HOUR)
+        );
+        // A worker that runs every 5 seconds starts at 15 minutes apart.
+        assert_eq!(
+            reports(5, 12 * 60 * 2),
+            [10, 910, 1_820, 3_640].map(i64::from)
+        );
+    }
+
+    #[test]
+    fn each_source_has_its_own_streak() {
+        let mut streaks = FailureStreaks::new();
+        let both = [failure("a"), failure("b")];
+        assert_eq!(streaks.record("cycles", 0, &both), Ok(()));
+        assert_eq!(streaks.record("cycles", 1, &both), Ok(()));
+        // `b` works again, so it starts over.
+        assert_eq!(
+            streaks.record("cycles", 2, &both[..1]),
+            Err("3 consecutive cycles failed: a: outage".to_owned())
+        );
+        assert_eq!(streaks.record("cycles", 3, &both), Ok(()));
+        assert_eq!(streaks.record("cycles", 4, &both), Ok(()));
+        assert_eq!(
+            streaks.record("cycles", 5, &both),
+            Err("3 consecutive cycles failed: b: outage".to_owned())
+        );
+        // Failures due in the same cycle share one report.
+        assert_eq!(
+            streaks.record("cycles", 90_000, &both),
+            Err(
+                "7 consecutive cycles failed: a: outage; 4 consecutive cycles failed: b: outage"
+                    .to_owned()
+            )
+        );
+        assert_eq!(streaks.record("cycles", 90_001, &[]), Ok(()));
+        assert_eq!(streaks, FailureStreaks::default());
+    }
+
+    #[test]
+    fn a_failure_that_stops_the_cycle_keeps_the_other_streaks() {
+        let mut streaks = FailureStreaks::new();
+        assert_eq!(streaks.record("cycles", 0, &[failure("a")]), Ok(()));
+        assert_eq!(streaks.fail("cycles", 1, "list", "stalled"), Ok(()));
+        assert_eq!(streaks.record("cycles", 2, &[failure("a")]), Ok(()));
+        assert_eq!(
+            streaks.record("cycles", 3, &[failure("a")]),
+            Err("3 consecutive cycles failed: a: outage".to_owned())
+        );
     }
 }

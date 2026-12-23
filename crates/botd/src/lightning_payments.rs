@@ -19,7 +19,7 @@ use bot_core::telegram_payments::BillingPackTerms;
 
 use crate::background::BackgroundWorker;
 use crate::dispatcher::{ActionSink, LightningCheckout, send_group_payment_notice};
-use crate::failure_streak::{FailureStreak, join_reports};
+use crate::failure_streak::FailureStreaks;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenNodeOptions {
@@ -158,10 +158,7 @@ pub struct LightningPaymentWorker<P, L, A> {
     provider: P,
     ledger: L,
     actions: A,
-    failed_polls: FailureStreak,
-    /// Apart from the polls, so an OpenNode outage cannot delay the report of
-    /// a payment that was not credited.
-    failed_settlements: FailureStreak,
+    failures: FailureStreaks,
 }
 
 impl<P, L, A> LightningPaymentWorker<P, L, A> {
@@ -170,8 +167,7 @@ impl<P, L, A> LightningPaymentWorker<P, L, A> {
             provider,
             ledger,
             actions,
-            failed_polls: FailureStreak::new(),
-            failed_settlements: FailureStreak::new(),
+            failures: FailureStreaks::new(),
         }
     }
 }
@@ -182,40 +178,41 @@ where
     L: LightningLedger,
     A: ActionSink + Send,
 {
-    /// Closes a dead charge. Returns whether the charge is paid.
-    fn poll(&mut self, charge: &PendingLightningCharge) -> Result<bool, String> {
-        match self.provider.status(&charge.charge_id)? {
-            ChargeStatus::Paid => return Ok(true),
-            ChargeStatus::Pending if !charge.overdue => {}
-            ChargeStatus::Closed | ChargeStatus::Pending => self.ledger.close(&charge.charge_id)?,
+    fn poll(&mut self, charge: &PendingLightningCharge) -> Result<(), String> {
+        let id = &charge.charge_id;
+        match self.provider.status(id)? {
+            ChargeStatus::Paid => {
+                let Some(settlement) = self.ledger.settle(id)? else {
+                    return Ok(());
+                };
+                let locale = if charge.locale == "en" {
+                    Locale::En
+                } else {
+                    Locale::Es
+                };
+                let text = lightning_paid_reply(
+                    settlement.credits_awarded,
+                    settlement.user_balance,
+                    locale,
+                );
+                let mut message = SendMessage::new(ChatId(charge.chat_id), &text);
+                message.reply_to_message_id = charge.message_id.map(MessageId);
+                // The credit is already committed; a failed notice only
+                // loses the message, never the credits.
+                if charge.chat_id < 0 {
+                    message.reply_to_message_id = None;
+                    send_group_payment_notice(&mut self.actions, message, charge.user_id, true)
+                } else {
+                    self.actions
+                        .execute(TelegramAction::SendMessage(message))
+                        .map(|_receipt| ())
+                }
+                .map_err(|error| format!("payment notice: {error}"))
+            }
+            ChargeStatus::Closed => self.ledger.close(id),
+            ChargeStatus::Pending if charge.overdue => self.ledger.close(id),
+            ChargeStatus::Pending => Ok(()),
         }
-        Ok(false)
-    }
-
-    /// Credits a paid charge once and tells the buyer.
-    fn settle(&mut self, charge: &PendingLightningCharge) -> Result<(), String> {
-        let Some(settlement) = self.ledger.settle(&charge.charge_id)? else {
-            return Ok(());
-        };
-        let locale = if charge.locale == "en" {
-            Locale::En
-        } else {
-            Locale::Es
-        };
-        let text =
-            lightning_paid_reply(settlement.credits_awarded, settlement.user_balance, locale);
-        let mut message = SendMessage::new(ChatId(charge.chat_id), &text);
-        // The credit is already committed; a failed notice only
-        // loses the message, never the credits.
-        if charge.chat_id < 0 {
-            send_group_payment_notice(&mut self.actions, message, charge.user_id)
-        } else {
-            message.reply_to_message_id = charge.message_id.map(MessageId);
-            self.actions
-                .execute(TelegramAction::SendMessage(message))
-                .map(|_receipt| ())
-        }
-        .map_err(|error| format!("payment notice: {error}"))
     }
 }
 
@@ -225,27 +222,24 @@ where
     L: LightningLedger + 'static,
     A: ActionSink + Send + 'static,
 {
-    fn run_once(&mut self, _now_epoch_seconds: i64) -> Result<(), String> {
-        let mut polls = Vec::new();
-        let mut settlements = Vec::new();
-        match self.ledger.pending() {
-            Ok(pending) => {
-                for charge in &pending {
-                    let named = |error| format!("{}: {error}", charge.charge_id);
-                    match self.poll(charge) {
-                        Ok(true) => settlements.extend(self.settle(charge).err().map(named)),
-                        Ok(false) => {}
-                        Err(error) => polls.push(named(error)),
-                    }
-                }
+    fn run_once(&mut self, now_epoch_seconds: i64) -> Result<(), String> {
+        const CYCLES: &str = "Lightning poll cycles";
+        let pending = match self.ledger.pending() {
+            Ok(pending) => pending,
+            Err(error) => {
+                return self
+                    .failures
+                    .fail(CYCLES, now_epoch_seconds, "pending charges", &error);
             }
-            Err(error) => polls.push(format!("pending charges: {error}")),
-        }
-        join_reports([
-            self.failed_polls.record("Lightning poll cycles", &polls),
-            self.failed_settlements
-                .record("Lightning payment cycles", &settlements),
-        ])
+        };
+        let failures = pending
+            .iter()
+            .filter_map(|charge| {
+                let error = self.poll(charge).err()?;
+                Some((charge.charge_id.clone(), error))
+            })
+            .collect::<Vec<_>>();
+        self.failures.record(CYCLES, now_epoch_seconds, &failures)
     }
 }
 
@@ -283,7 +277,7 @@ mod tests {
     use bot_core::telegram_input::{ChatId, MessageId};
     use bot_core::telegram_payments::default_billing_pack;
 
-    use crate::failure_streak::FailureStreak;
+    use crate::failure_streak::FailureStreaks;
 
     use super::{
         LightningLedger, LightningPaymentWorker, LightningProvider, OpenNodeProvider,
@@ -626,8 +620,9 @@ mod tests {
             worker.run_once(3),
             Err(
                 "3 consecutive Lightning poll cycles failed: lookup: provider down; \
-                 3 consecutive Lightning payment cycles failed: \
-                 unsettled: settle failed; notice: payment notice: telegram down"
+                 3 consecutive Lightning poll cycles failed: unsettled: settle failed; \
+                 3 consecutive Lightning poll cycles failed: \
+                 notice: payment notice: telegram down"
                     .to_owned()
             )
         );
@@ -653,7 +648,7 @@ mod tests {
         // A clean cycle resets the count.
         broken.ledger.pending_error = None;
         assert_eq!(broken.run_once(1), Ok(()));
-        assert_eq!(broken.failed_polls, FailureStreak::new());
+        assert_eq!(broken.failures, FailureStreaks::new());
     }
 
     struct CannedTransport(Result<HttpResponse, TransportFailureKind>);
@@ -848,14 +843,44 @@ mod tests {
                 let paid = pending("unsettled", "en", None, false);
                 worker.ledger.pending.push(paid);
             }
-            reported.extend(worker.run_once(cycle).err().map(|error| (cycle, error)));
+            reported.extend(worker.run_once(cycle * 5).err().map(|error| (cycle, error)));
         }
-        assert_eq!(reported.len(), 3, "{reported:?}");
-        assert_eq!((reported[0].0, reported[1].0, reported[2].0), (3, 6, 9));
-        assert!(
-            reported[2].1.ends_with("failed: unsettled: settle failed"),
-            "{reported:?}"
+        let report = |cycle: i64, failure: &str| {
+            (
+                cycle,
+                format!("3 consecutive Lightning poll cycles failed: {failure}"),
+            )
+        };
+        assert_eq!(
+            reported,
+            [
+                report(3, "lookup: provider down"),
+                report(9, "unsettled: settle failed"),
+            ]
         );
+    }
+
+    /// A stalling database can fail the list on one cycle and the credit on
+    /// the next. The person waiting for credits is still waiting.
+    #[test]
+    fn a_failed_credit_still_counts_when_the_charges_cannot_be_listed_in_between() {
+        let provider = FakeProvider {
+            statuses: HashMap::from([("unsettled".to_owned(), Ok(ChargeStatus::Paid))]),
+            ..FakeProvider::default()
+        };
+        let ledger = FakeLedger {
+            pending: vec![pending("unsettled", "en", None, false)],
+            ..FakeLedger::default()
+        };
+        let mut worker = LightningPaymentWorker::new(provider, ledger, FakeActions::default());
+        let mut reported = Vec::new();
+        for cycle in 1..=6 {
+            worker.ledger.pending_error = (cycle % 2 == 0).then(|| "database stalled".to_owned());
+            reported.extend(worker.run_once(cycle * 5).err().map(|error| (cycle, error)));
+        }
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert_eq!(reported[0].0, 5);
+        assert!(reported[0].1.contains("unsettled: settle failed"));
     }
 
     #[test]

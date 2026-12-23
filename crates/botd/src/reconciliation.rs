@@ -15,7 +15,7 @@ use bot_core::ai_usage::{
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
-use crate::failure_streak::FailureStreak;
+use crate::failure_streak::FailureStreaks;
 
 const DEFAULT_BATCH_LIMIT: i64 = 500;
 const DEFAULT_RETRY_WINDOW_SECONDS: i64 = 3_600;
@@ -150,7 +150,7 @@ pub struct AiBillingReconciler<Store, Generations> {
     generations: Generations,
     active: ActiveOperationRegistry,
     settings: ReconciliationSettings,
-    failed_listings: FailureStreak,
+    failed_listings: FailureStreaks,
 }
 
 impl<Store, Generations> AiBillingReconciler<Store, Generations> {
@@ -166,7 +166,7 @@ impl<Store, Generations> AiBillingReconciler<Store, Generations> {
             generations,
             active,
             settings: settings.normalized(),
-            failed_listings: FailureStreak::new(),
+            failed_listings: FailureStreaks::new(),
         }
     }
 
@@ -217,9 +217,14 @@ where
         now_epoch_seconds: i64,
     ) -> Result<ReconciliationReport, String> {
         let report = self.run_once(now_epoch_seconds);
+        let failure = report
+            .as_ref()
+            .err()
+            .map(|error| ("unsettled operations".to_owned(), error.clone()));
         self.failed_listings.record(
             "reconciliation reads",
-            report.as_ref().err().map_or(&[], std::slice::from_ref),
+            now_epoch_seconds,
+            failure.as_slice(),
         )?;
         Ok(report.unwrap_or_default())
     }
@@ -1190,7 +1195,9 @@ mod tests {
         assert_eq!(
             run(),
             Err(
-                "3 consecutive reconciliation reads failed: synthetic statement timeout".to_owned()
+                "3 consecutive reconciliation reads failed: unsettled operations: \
+                 synthetic statement timeout"
+                    .to_owned()
             )
         );
         assert_eq!(run(), Ok(()));
