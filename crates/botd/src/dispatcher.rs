@@ -174,6 +174,13 @@ pub trait ActionSink {
         false
     }
 
+    /// Whether a group refused a message only one person would see because
+    /// the bot is not an admin there. Telegram then takes one only within 15
+    /// seconds of that person's tap or hidden command.
+    fn is_private_message_refusal(&self, _error: &Self::Error) -> bool {
+        false
+    }
+
     fn try_edit(&mut self, action: TelegramAction) -> Result<bool, Self::Error> {
         self.execute(action).map(|_receipt| true)
     }
@@ -4708,10 +4715,7 @@ where
                 .transpose();
             let callback_id = context.callback_id.as_deref();
             match opened {
-                Err(error)
-                    if context.chat_type != "private"
-                        && self.actions.is_permanent_failure(&error) =>
-                {
+                Err(error) if self.actions.is_private_message_refusal(&error) => {
                     self.answer_refused_tap(
                         "top-up menu",
                         &error,
@@ -5387,7 +5391,7 @@ where
             Err(error) => {
                 let unsent = serde_json::json!(invoice).to_string();
                 self.save_invoice_claim(&claim_key, &invoice.charge_id, &unsent);
-                if private || !self.actions.is_permanent_failure(&error) {
+                if !self.actions.is_private_message_refusal(&error) {
                     return Err(DispatchError::Action(error));
                 }
                 self.answer_refused_tap(
@@ -7441,7 +7445,7 @@ where
                     self.state_diagnostics
                         .push(format!("incoming command state: {error}"));
                 }
-                let response_text = match &action {
+                let mut response_text = match &action {
                     TelegramAction::SendMessage(message) => Some(message.text.clone()),
                     _ => None,
                 };
@@ -7456,18 +7460,21 @@ where
                     // command privately, but it may answer a button tap. A
                     // hidden command stays unanswered: a public reply would
                     // show the group who sent it.
-                    let button = (matches!(&action, TelegramAction::Ephemeral { .. })
-                        && message.ephemeral_message_id.is_none())
-                    .then(|| topup_button_reply(chat_id, message_id, &parsed.message_text, locale));
-                    match (self.actions.execute(action), button) {
-                        (Err(error), Some(button)) if self.actions.is_permanent_failure(&error) => {
+                    match self.actions.execute(action) {
+                        Err(error)
+                            if message.ephemeral_message_id.is_none()
+                                && self.actions.is_private_message_refusal(&error) =>
+                        {
                             self.state_diagnostics.push(format!(
                                 "private top-up menu refused chat_id={}: {error}",
                                 chat_id.0
                             ));
-                            self.actions.execute(button)
+                            let amount = &parsed.message_text;
+                            let button = topup_button_reply(chat_id, message_id, amount, locale);
+                            response_text = Some(button.text.clone());
+                            self.actions.execute(TelegramAction::SendMessage(button))
                         }
-                        (result, _) => result,
+                        result => result,
                     }
                     .map_err(DispatchError::Action)?
                 };
@@ -7861,7 +7868,11 @@ mod tests {
         type Error = &'static str;
 
         fn is_permanent_failure(&self, error: &Self::Error) -> bool {
-            *error == "synthetic permanent failure"
+            ["synthetic permanent failure", "synthetic not admin"].contains(error)
+        }
+
+        fn is_private_message_refusal(&self, error: &Self::Error) -> bool {
+            *error == "synthetic not admin"
         }
 
         fn execute(&mut self, action: TelegramAction) -> Result<ActionReceipt, Self::Error> {
@@ -24434,6 +24445,7 @@ mod tests {
         assert_eq!(sink.try_photo(message()), Ok(confirmed));
         assert_eq!(sink.0.len(), 5);
         assert!(!sink.is_permanent_failure(&"synthetic failure"));
+        assert!(!sink.is_private_message_refusal(&"synthetic failure"));
     }
 
     fn configured(
@@ -26892,12 +26904,7 @@ mod tests {
                     language: language.to_owned(),
                     ..ChatConfig::default()
                 },
-                failing_actions(
-                    ActionKind::Ephemeral,
-                    1,
-                    "synthetic permanent failure",
-                    false,
-                ),
+                failing_actions(ActionKind::Ephemeral, 1, "synthetic not admin", false),
             );
             let command = message_update(command, Some(language), |message| {
                 message.chat_type = Some("supergroup".to_owned());
@@ -26913,6 +26920,9 @@ mod tests {
                     inline_keyboard: vec![vec![bot_core::menu_ui::button(label, data)]],
                 })
             );
+            // A reply to the button is a reply to a command, not to the AI.
+            let outgoing = bot.state.outgoing.last();
+            assert!(outgoing.is_some_and(|plan| format!("{plan:?}").contains(text)));
         }
     }
 
@@ -26947,7 +26957,7 @@ mod tests {
     /// The next tap can work, so the person is told and the admin is not.
     #[test]
     fn a_topup_button_tapped_too_long_ago_asks_for_another_tap() {
-        let refused = "synthetic permanent failure";
+        let refused = "synthetic not admin";
         for (language, text) in [
             ("en", "I couldn't open the menu. Tap the button again"),
             ("es", "No pude abrir el menú. Tocá el botón de nuevo"),
@@ -26969,9 +26979,11 @@ mod tests {
             assert_eq!(topup_wire(&bot.actions.0)[1].0, "sendMessage");
         }
         // Another tap does not help these, so they stay failures.
+        let rejected = "synthetic permanent failure";
         for (chat_type, kind, error) in [
             ("supergroup", ActionKind::Ephemeral, "synthetic timeout"),
-            ("private", ActionKind::SendMessage, refused),
+            ("supergroup", ActionKind::Ephemeral, rejected),
+            ("private", ActionKind::SendMessage, rejected),
         ] {
             let mut bot = configured(english(), failing_actions(kind, 1, error, false));
             assert_eq!(
@@ -26986,12 +26998,7 @@ mod tests {
     fn a_refused_hidden_topup_never_gets_a_public_reply() {
         let mut bot = configured(
             english(),
-            failing_actions(
-                ActionKind::Ephemeral,
-                1,
-                "synthetic permanent failure",
-                false,
-            ),
+            failing_actions(ActionKind::Ephemeral, 1, "synthetic not admin", false),
         );
         let command = message_update("/topup", Some("en"), |message| {
             message.chat_type = Some("supergroup".to_owned());
@@ -26999,7 +27006,7 @@ mod tests {
         });
         assert_eq!(
             bot.dispatch(command),
-            Err(DispatchError::Action("synthetic permanent failure"))
+            Err(DispatchError::Action("synthetic not admin"))
         );
         assert!(
             !bot.actions
@@ -27009,25 +27016,21 @@ mod tests {
         );
     }
 
+    /// A timeout can work later, and the admin must hear about a menu that
+    /// Telegram rejects for any other reason.
     #[test]
-    fn a_group_topup_that_may_work_later_is_retried_without_a_button() {
-        let mut bot = configured(
-            english(),
-            failing_actions(ActionKind::Ephemeral, 1, "synthetic timeout", false),
-        );
-        let command = message_update("/topup", Some("en"), |message| {
-            message.chat_type = Some("supergroup".to_owned());
-        });
-        assert_eq!(
-            bot.dispatch(command),
-            Err(DispatchError::Action("synthetic timeout"))
-        );
-        assert!(
-            !bot.actions
-                .0
-                .iter()
-                .any(|action| matches!(action, TelegramAction::SendMessage(_)))
-        );
+    fn a_group_topup_that_fails_for_another_reason_gets_no_button() {
+        for error in ["synthetic timeout", "synthetic permanent failure"] {
+            let mut bot = configured(
+                english(),
+                failing_actions(ActionKind::Ephemeral, 1, error, false),
+            );
+            let command = message_update("/topup", Some("en"), |message| {
+                message.chat_type = Some("supergroup".to_owned());
+            });
+            assert_eq!(bot.dispatch(command), Err(DispatchError::Action(error)));
+            assert!(sent_messages(&bot.actions.0).is_empty());
+        }
     }
 
     /// The last menu's Stars button as (link, callback).
@@ -27342,7 +27345,7 @@ mod tests {
     /// the bot is not an admin. The person must be able to tap again.
     #[test]
     fn a_group_invoice_telegram_refuses_can_be_requested_again() {
-        let refused = "synthetic permanent failure";
+        let refused = "synthetic not admin";
         for (kind, refusals, error, first, alerted) in [
             (
                 ActionKind::Ephemeral,
@@ -27364,6 +27367,14 @@ mod tests {
                 1,
                 "synthetic timeout",
                 Err(DispatchError::Action("synthetic timeout")),
+                false,
+            ),
+            // The admin must hear about an invoice Telegram rejects.
+            (
+                ActionKind::Ephemeral,
+                1,
+                "synthetic permanent failure",
+                Err(DispatchError::Action("synthetic permanent failure")),
                 false,
             ),
         ] {

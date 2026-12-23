@@ -126,10 +126,11 @@ impl FakeState {
                 .is_none_or(|tap| has(&self.old_taps, &tap.to_owned()))
     }
 
-    /// The buttons of the last message sent to a chat with this text in it.
+    /// The buttons of the last message a chat took with this text in it.
     fn keyboard(&self, chat_id: i64, text: &str) -> Value {
         self.telegram_calls("sendMessage")
             .iter()
+            .filter(|body| self.refusal("/sendMessage", body).is_none())
             .rfind(|body| {
                 body["chat_id"].as_i64() == Some(chat_id)
                     && body["text"]
@@ -940,6 +941,10 @@ fn exercise_group_topup(
     server.wait_for("the answer to the new tap", |state| {
         state.tap_answer(first_update + 32).is_some()
     })?;
+    assert_eq!(
+        server.state.tap_answer(first_update + 32),
+        Some(Value::Null)
+    );
     let menu = server.state.keyboard(group_id, "50 créditos").to_string();
     let lightning = "topup:ln:c50";
     assert!(menu.contains(lightning), "{menu}");
@@ -964,6 +969,10 @@ fn exercise_group_topup(
         Some(json!(
             "No pude armar la factura Lightning. Probá de nuevo en un rato"
         ))
+    );
+    assert_eq!(
+        server.state.tap_answer(first_update + 34),
+        Some(Value::Null)
     );
     let charges = server
         .state
@@ -1020,6 +1029,8 @@ fn keep_bcra_copies(redis_host: &str, redis_port: &str) -> TestResult {
         port: redis_port.parse()?,
         password: None,
     })?;
+    // Another run may have left its last answer or failure here.
+    cache.take("itcrm_daily_history:v2")?;
     let today = now() / 86_400;
     let itcrm = json!({"timestamp": now() - 3_600, "data": [[today - 2, 82.5]]});
     cache.set("itcrm_full_history:v2", &itcrm.to_string(), Some(3_600))?;

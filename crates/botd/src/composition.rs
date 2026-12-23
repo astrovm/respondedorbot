@@ -2978,6 +2978,16 @@ impl<Transport: TelegramTransport> ActionSink for TelegramActionSink<Transport> 
         )
     }
 
+    fn is_private_message_refusal(&self, error: &Self::Error) -> bool {
+        matches!(
+            error,
+            TelegramActionSinkError::Failed {
+                status_code: Some(400),
+                description,
+            } if description.contains("BOT_NOT_ADMIN")
+        )
+    }
+
     fn execute(&mut self, action: TelegramAction) -> Result<ActionReceipt, Self::Error> {
         match self.execute_with_retry(action)? {
             ActionOutcome::Completed { message_id } => Ok(ActionReceipt {
@@ -7043,6 +7053,24 @@ mod tests {
         ] {
             assert!(!sink.is_permanent_failure(&retryable), "{retryable:?}");
         }
+    }
+
+    #[test]
+    fn only_a_missing_admin_right_refuses_a_private_group_message() {
+        let sink = TelegramActionSink::new(Transport::with(Vec::new()), "token");
+        for (status_code, description, refused) in [
+            (Some(400), "Bad Request: BOT_NOT_ADMIN", true),
+            (Some(400), "Bad Request: can't parse entities", false),
+            (Some(500), "BOT_NOT_ADMIN", false),
+        ] {
+            let error = TelegramActionSinkError::Failed {
+                status_code,
+                description: description.to_owned(),
+            };
+            assert_eq!(sink.is_private_message_refusal(&error), refused, "{error}");
+        }
+        let error = TelegramActionSinkError::Transport(TransportFailureKind::Timeout);
+        assert!(!sink.is_private_message_refusal(&error));
     }
 
     #[test]

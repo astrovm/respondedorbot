@@ -292,7 +292,7 @@ pub fn topup_button_reply(
     message_id: MessageId,
     amount: &str,
     locale: Locale,
-) -> TelegramAction {
+) -> SendMessage {
     let mut message = SendMessage::new(
         chat_id,
         match locale {
@@ -307,7 +307,7 @@ pub fn topup_button_reply(
             format!("{TOPUP_OPEN}:{}", topup_command_credits(amount)),
         )]],
     });
-    TelegramAction::SendMessage(message)
+    message
 }
 
 /// Shown when a group refuses the menu because the tap is too old.
@@ -1144,7 +1144,7 @@ mod tests {
                 });
                 assert_eq!(
                     super::topup_button_reply(ChatId(-42), MessageId(7), amount, locale),
-                    TelegramAction::SendMessage(expected)
+                    expected
                 );
             }
             assert_eq!(super::topup_open_command(data).as_deref(), Some(command));
@@ -1156,6 +1156,13 @@ mod tests {
         for other in ["topup:c100", "topup:opened", "help:home"] {
             assert_eq!(super::topup_open_command(other), None, "{other}");
         }
+        assert_eq!(
+            [Locale::Es, Locale::En].map(super::topup_menu_refused),
+            [
+                "No pude abrir el menú. Tocá el botón de nuevo",
+                "I couldn't open the menu. Tap the button again",
+            ]
+        );
     }
 
     #[test]
