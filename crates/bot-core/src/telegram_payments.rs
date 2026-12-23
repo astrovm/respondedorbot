@@ -310,12 +310,12 @@ pub fn topup_button_reply(
     message
 }
 
-/// Shown when a group refuses the menu because the tap is too old.
+/// Shown when Telegram rejects the menu a tap asked for.
 #[must_use]
 pub const fn topup_menu_refused(locale: Locale) -> &'static str {
     match locale {
-        Locale::Es => "No pude abrir el menú. Tocá el botón de nuevo",
-        Locale::En => "I couldn't open the menu. Tap the button again",
+        Locale::Es => "No pude abrir el menú. Probá de nuevo en un rato",
+        Locale::En => "I couldn't open the menu. Try again in a bit",
     }
 }
 
@@ -1159,8 +1159,8 @@ mod tests {
         assert_eq!(
             [Locale::Es, Locale::En].map(super::topup_menu_refused),
             [
-                "No pude abrir el menú. Tocá el botón de nuevo",
-                "I couldn't open the menu. Tap the button again",
+                "No pude abrir el menú. Probá de nuevo en un rato",
+                "I couldn't open the menu. Try again in a bit",
             ]
         );
     }

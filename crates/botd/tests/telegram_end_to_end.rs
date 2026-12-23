@@ -920,7 +920,7 @@ fn exercise_group_topup(
     assert_eq!(button["text"], "Cargar créditos");
     let open = button["callback_data"].as_str().unwrap_or_default();
 
-    // A tap Telegram got too long ago asks for another one, which opens the
+    // A tap Telegram got too long ago shows an alert. The next one opens the
     // private menu on the amount the person asked for.
     let tap = |update_id: i64, data: &str| {
         let mut tap = button_press(update_id, payer_id, data);
@@ -935,7 +935,7 @@ fn exercise_group_topup(
     })?;
     assert_eq!(
         server.state.tap_answer(first_update + 31),
-        Some(json!("No pude abrir el menú. Tocá el botón de nuevo"))
+        Some(json!("No pude abrir el menú. Probá de nuevo en un rato"))
     );
     server.queue_update(tap(first_update + 32, open));
     server.wait_for("the answer to the new tap", |state| {

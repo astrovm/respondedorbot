@@ -26947,11 +26947,11 @@ mod tests {
 
     /// The next tap can work, so the person is told and the admin is not.
     #[test]
-    fn a_topup_button_tapped_too_long_ago_asks_for_another_tap() {
+    fn a_topup_button_tapped_too_long_ago_can_be_tapped_again() {
         let refused = "synthetic not admin";
         for (language, text) in [
-            ("en", "I couldn't open the menu. Tap the button again"),
-            ("es", "No pude abrir el menú. Tocá el botón de nuevo"),
+            ("en", "I couldn't open the menu. Try again in a bit"),
+            ("es", "No pude abrir el menú. Probá de nuevo en un rato"),
         ] {
             let mut bot = configured(
                 ChatConfig {
@@ -26972,7 +26972,7 @@ mod tests {
         // The admin must hear about any other rejection, and a timeout is
         // retried before the person hears anything.
         let rejected = "synthetic permanent failure";
-        let text = "I couldn't open the menu. Tap the button again";
+        let text = "I couldn't open the menu. Try again in a bit";
         for (chat_type, kind, error) in [
             ("supergroup", ActionKind::Ephemeral, "synthetic timeout"),
             ("supergroup", ActionKind::Ephemeral, rejected),
