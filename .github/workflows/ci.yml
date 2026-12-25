@@ -11,15 +11,20 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  # Pull requests can only restore caches saved on main, and one that saves its
+  # own pushes main's out of the 10 GB the repository gets. So only main saves.
+  SAVE_CACHES: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci/faster-ci' }}
+  # Nothing reads debug info here. Without it, builds are faster and their
+  # caches smaller.
+  CARGO_PROFILE_DEV_DEBUG: none
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # Pull requests can only restore build caches saved on main, so the Rust jobs
-  # also run on main and only main saves. Otherwise every pull request starts
-  # from a cold build.
+  # The Rust jobs also run on main, to save the build caches pull requests
+  # start from.
   quality:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -34,9 +39,17 @@ jobs:
         run: rustup show
 
       - name: Cache Rust build
+        id: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ env.SAVE_CACHES }}
+
+      # When Cargo.lock changed, rust-cache removes every crate built more than
+      # a week ago, even ones still in use (Swatinem/rust-cache#408). Pull
+      # requests would then rebuild them all, so main saves a new build.
+      - name: Start the saved build clean
+        if: env.SAVE_CACHES == 'true' && steps.cache.outputs.cache-hit != 'true'
+        run: rm -rf target
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -91,9 +104,17 @@ jobs:
         run: rustup show
 
       - name: Cache Rust build
+        id: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ env.SAVE_CACHES }}
+
+      # When Cargo.lock changed, rust-cache removes every crate built more than
+      # a week ago, even ones still in use (Swatinem/rust-cache#408). Pull
+      # requests would then rebuild them all, so main saves a new build.
+      - name: Start the saved build clean
+        if: env.SAVE_CACHES == 'true' && steps.cache.outputs.cache-hit != 'true'
+        run: rm -rf target
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
@@ -158,10 +179,18 @@ jobs:
         run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
 
       - name: Cache fuzz build
+        id: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ env.SAVE_CACHES }}
+
+      # When Cargo.lock changed, rust-cache removes every crate built more than
+      # a week ago, even ones still in use (Swatinem/rust-cache#408). Pull
+      # requests would then rebuild them all, so main saves a new build.
+      - name: Start the saved build clean
+        if: env.SAVE_CACHES == 'true' && steps.cache.outputs.cache-hit != 'true'
+        run: rm -rf fuzz/target
 
       - name: Install cargo-fuzz
         uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
@@ -247,8 +276,9 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.created=${{ steps.image-metadata.outputs.created }}
+          # Only publish-latest saves this cache, on main. A copy from every
+          # pull request took 4 GB of the 10 GB limit.
           cache-from: type=gha,scope=respondedorbot
-          cache-to: type=gha,mode=max,scope=respondedorbot
 
       - name: Verify image
         run: |
