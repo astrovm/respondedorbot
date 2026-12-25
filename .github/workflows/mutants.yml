@@ -22,7 +22,8 @@ on:
       - scripts/tests/mutants.sh
       - .github/workflows/mutants.yml
   schedule:
-    - cron: '0 5 * * 6'
+    # Off the hour, when fewer scheduled runs wait for the same runners.
+    - cron: '53 5 * * 6'
   workflow_dispatch:
     inputs:
       quarter:
@@ -31,6 +32,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # Nothing reads debug info here, and without it each mutant builds faster.
+  CARGO_PROFILE_DEV_DEBUG: none
 
 concurrency:
   # A newer push replaces a pull request's run; full runs never cancel.
