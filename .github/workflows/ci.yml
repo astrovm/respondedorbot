@@ -13,7 +13,7 @@ env:
   IMAGE_NAME: ${{ github.repository }}
   # Pull requests can only restore caches saved on main, and one that saves its
   # own pushes main's out of the 10 GB the repository gets. So only main saves.
-  SAVE_CACHES: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci/faster-ci' }}
+  SAVE_CACHES: ${{ github.ref == 'refs/heads/main' }}
   # Nothing reads debug info here. Without it, builds are faster and their
   # caches smaller.
   CARGO_PROFILE_DEV_DEBUG: none
