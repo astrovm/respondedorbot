@@ -1,0 +1,8 @@
+data: {"id":"chatcmpl-1","model":"synthetic/model","choices":[{"delta":{"reasoning_content":"hmm","tool_calls":null}}],"usage":null}
+
+data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"hola"},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-1","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":6},"cost":{"usd":0.0001,"diem":0}}
+
+data: [DONE]
+
