@@ -1182,7 +1182,7 @@ mod tests {
         let provider = venice_provider(venice_frames(&[
             json!({
                 "id": "chatcmpl-1",
-                "model": "deepseek-v4-1-flash-1017-uncensored",
+                "model": "deepseek-v4-1-flash-1214-unrestricted",
                 "choices": [{"delta": {"reasoning_content": "checking"}}]
             }),
             json!({"choices": [{"delta": {"content": "hola"}, "finish_reason": "stop"}]}),
@@ -1202,7 +1202,7 @@ mod tests {
             result.billing_segment,
             Some(json!({
                 "kind": "chat",
-                "model": "deepseek-v4-1-flash-1017-uncensored",
+                "model": "deepseek-v4-1-flash-1214-unrestricted",
                 "usage": {"prompt_tokens": 612, "completion_tokens": 146, "cost": "0.000200000000"},
                 "source": "venice",
                 "metadata": {
@@ -1218,7 +1218,7 @@ mod tests {
         );
         assert_eq!(request.bearer_token, "synthetic-venice-key");
         let body: Value = serde_json::from_str(&request.body)?;
-        assert_eq!(body["model"], "deepseek-v4-1-flash-1017-uncensored");
+        assert_eq!(body["model"], "deepseek-v4-1-flash-1214-unrestricted");
         assert_eq!(body["max_tokens"], 8_192);
         assert_eq!(body["stream"], true);
         assert_eq!(
@@ -1247,7 +1247,7 @@ mod tests {
             error.partial.billing_segment,
             Some(json!({
                 "kind": "chat",
-                "model": "deepseek-v4-1-flash-1017-uncensored",
+                "model": "deepseek-v4-1-flash-1214-unrestricted",
                 "usage": {},
                 "source": "venice",
                 "metadata": {

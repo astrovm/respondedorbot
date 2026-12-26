@@ -1853,7 +1853,7 @@ mod tests {
             billing_segments: vec![
                 json!({
                     "kind": "chat",
-                    "model": "deepseek/deepseek-v4.1-flash-1017",
+                    "model": "deepseek/deepseek-v4.1-flash-1214",
                     "usage": {"prompt_tokens": 10, "completion_tokens": 5},
                     "source": "openrouter",
                     "metadata": {
@@ -1865,7 +1865,7 @@ mod tests {
                 // A priced call in the same reply doesn't close it early.
                 json!({
                     "kind": "chat",
-                    "model": "deepseek-v4-1-flash-1017-uncensored",
+                    "model": "deepseek-v4-1-flash-1214-unrestricted",
                     "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": "0.0003"},
                     "source": "venice",
                     "metadata": {"provider": "venice"}

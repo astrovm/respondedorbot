@@ -41,7 +41,7 @@ const UNCENSORED_REPLY: &str = "Respuesta sintética sin censura";
 const UNCENSORED_TASK_REPLY: &str = "Tarea sintética sin censura";
 /// A message with this text makes the fake Venice schedule a task first.
 const TASK_PROMPT: &str = "e2e task check";
-const UNCENSORED_MODEL: &str = "deepseek-v4-1-flash-1017-uncensored";
+const UNCENSORED_MODEL: &str = "deepseek-v4-1-flash-1214-unrestricted";
 /// Every fake Venice call costs US$0.0051, which is 1.02 credits.
 const VENICE_CALL_UNITS: i64 = 102;
 const STARTING_CREDITS: i32 = 1_000;
@@ -360,7 +360,7 @@ fn route(path: &str, body: &Value, state: &FakeState) -> (&'static str, String) 
     if path_only.ends_with("/models") {
         let pricing = json!({"prompt": "0.0000003", "completion": "0.0000012"});
         let models = [
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "deepseek/deepseek-v4-flash",
             "microsoft/mai-transcribe-2",
         ]

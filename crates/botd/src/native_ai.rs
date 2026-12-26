@@ -1346,7 +1346,7 @@ mod tests {
             transport,
             "synthetic-key",
             "https://synthetic.invalid/api/v1",
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "synthetic persona",
         )
         .with_web_search(Box::new(Search));
@@ -1439,7 +1439,7 @@ mod tests {
             },
             "synthetic-key",
             "https://synthetic.invalid/api/v1",
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "synthetic persona",
         )
         .with_openrouter_pricing(Arc::new(catalog))
@@ -1494,14 +1494,14 @@ mod tests {
                 (
                     "https://venice.example.test/api/v1/chat/completions",
                     "synthetic-venice-key",
-                    "deepseek-v4-1-flash-1017-uncensored".to_owned(),
+                    "deepseek-v4-1-flash-1214-unrestricted".to_owned(),
                     Some(8_192),
                     json!({"include_venice_system_prompt": false}),
                 ),
                 (
                     "https://synthetic.invalid/api/v1/chat/completions",
                     "synthetic-key",
-                    "deepseek/deepseek-v4.1-flash-1017".to_owned(),
+                    "deepseek/deepseek-v4.1-flash-1214".to_owned(),
                     Some(8_192),
                     Value::Null,
                 ),
@@ -1527,7 +1527,7 @@ mod tests {
             },
             "synthetic-key",
             "https://synthetic.invalid/api/v1",
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "synthetic persona",
         )
         .with_uncensored_model(&venice_options());
@@ -1556,7 +1556,7 @@ mod tests {
         let catalog = OpenRouterPricingCache::new("synthetic-key", "not-a-url");
         let Ok(catalog) = catalog else { panic!() };
         let mut billing =
-            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017")
+            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1214")
                 .with_openrouter_pricing(Arc::new(catalog));
         assert_eq!(
             billing.reserve(
@@ -1574,9 +1574,12 @@ mod tests {
         );
         let charges = billing.store.charges.borrow();
         assert_eq!(charges.len(), 1);
-        assert_eq!(charges[0].4["model"], "deepseek-v4-1-flash-1017-uncensored");
-        // 8,192 output tokens at US$0.66 per million are over 1 credit.
-        assert!((100..400).contains(&charges[0].1), "{}", charges[0].1);
+        assert_eq!(
+            charges[0].4["model"],
+            "deepseek-v4-1-flash-1214-unrestricted"
+        );
+        // 8,192 output tokens at US$0.30 per million are almost 50 units.
+        assert!((50..100).contains(&charges[0].1), "{}", charges[0].1);
     }
 
     #[test]
@@ -1610,7 +1613,7 @@ mod tests {
             transport,
             "synthetic-key",
             "https://synthetic.invalid/api/v1",
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "synthetic persona",
         )
         .with_openrouter_pricing(pricing);
@@ -1681,7 +1684,7 @@ mod tests {
             transport,
             "synthetic-key",
             "https://synthetic.invalid/api/v1",
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "synthetic persona",
         )
         .with_web_search(Box::new(Search));
@@ -1752,7 +1755,7 @@ mod tests {
             transport,
             "synthetic-key",
             "https://synthetic.invalid/api/v1",
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "synthetic persona",
         )
         .with_web_search(Box::new(Search));
@@ -1906,7 +1909,7 @@ mod tests {
     #[test]
     fn billing_uses_stable_personal_reservation_and_persists_segments_before_settlement() {
         let mut billing =
-            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017");
+            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1214");
         let prompt = [TaskPromptMessage {
             role: "user",
             content: "synthetic prompt".to_owned(),
@@ -1924,7 +1927,7 @@ mod tests {
 
         let segment = json!({
             "kind": "chat",
-            "model": "deepseek/deepseek-v4.1-flash-1017",
+            "model": "deepseek/deepseek-v4.1-flash-1214",
             "usage": {
                 "prompt_tokens": 10_000,
                 "completion_tokens": 5_000,
@@ -1955,7 +1958,7 @@ mod tests {
     fn task_settlement_includes_usage_persisted_by_an_earlier_attempt() {
         let earlier_segment = json!({
             "kind": "chat",
-            "model": "deepseek/deepseek-v4.1-flash-1017",
+            "model": "deepseek/deepseek-v4.1-flash-1214",
             "usage": {"cost": "0.001"},
             "source": "openrouter",
             "metadata": {
@@ -1965,7 +1968,7 @@ mod tests {
         });
         let current_segment = json!({
             "kind": "chat",
-            "model": "deepseek/deepseek-v4.1-flash-1017",
+            "model": "deepseek/deepseek-v4.1-flash-1214",
             "usage": {"cost": "0.002"},
             "source": "openrouter",
             "metadata": {
@@ -1981,7 +1984,7 @@ mod tests {
             })]),
             ..Store::default()
         };
-        let mut billing = PostgresTaskBilling::new(store, "deepseek/deepseek-v4.1-flash-1017");
+        let mut billing = PostgresTaskBilling::new(store, "deepseek/deepseek-v4.1-flash-1214");
 
         let settled = billing.settle(
             &task("en"),
@@ -2004,7 +2007,7 @@ mod tests {
     fn task_refund_charges_usage_persisted_by_an_earlier_attempt() {
         let earlier_segment = json!({
             "kind": "chat",
-            "model": "deepseek/deepseek-v4.1-flash-1017",
+            "model": "deepseek/deepseek-v4.1-flash-1214",
             "usage": {"cost": "0.001"},
             "source": "openrouter",
             "metadata": {
@@ -2020,7 +2023,7 @@ mod tests {
             })]),
             ..Store::default()
         };
-        let mut billing = PostgresTaskBilling::new(store, "deepseek/deepseek-v4.1-flash-1017");
+        let mut billing = PostgresTaskBilling::new(store, "deepseek/deepseek-v4.1-flash-1214");
 
         let refunded = billing.refund(&task("en"), "task123:1000", "task_error");
         assert_eq!(refunded, Ok(()));
@@ -2039,7 +2042,7 @@ mod tests {
     fn task_keeps_reservation_open_until_provider_cost_is_reconciled() {
         let segment = json!({
             "kind": "chat",
-            "model": "deepseek/deepseek-v4.1-flash-1017",
+            "model": "deepseek/deepseek-v4.1-flash-1214",
             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
             "source": "openrouter",
             "metadata": {
@@ -2049,7 +2052,7 @@ mod tests {
             }
         });
         let mut billing =
-            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017");
+            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1214");
 
         let settled = billing.settle(&task("en"), "task123:1000", &[segment], "task_success");
         assert_eq!(settled, Ok(()));
@@ -2065,14 +2068,14 @@ mod tests {
             content: "synthetic prompt".to_owned(),
         }];
         let mut without_search =
-            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017");
+            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1214");
         let reserved =
             without_search.reserve(&task("en"), "without-search", &prompt, ChatModel::Standard);
         assert_eq!(reserved, Ok(TaskReserveOutcome::Authorized));
         let without_search_amount = without_search.store.charges.borrow()[0].1;
 
         let mut with_search =
-            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017")
+            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1214")
                 .with_web_search(true);
         let reserved =
             with_search.reserve(&task("en"), "with-search", &prompt, ChatModel::Standard);
@@ -2111,7 +2114,7 @@ mod tests {
     ) {
         let mut billing = PostgresTaskBilling::new(
             short_store(hourly_limit),
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
         )
         .with_payer_policy(Box::new(FixedPayer(payer)));
         assert!(
@@ -2167,7 +2170,7 @@ mod tests {
             }
         }
         let mut billing =
-            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017")
+            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1214")
                 .with_payer_policy(Box::new(Broken));
         assert!(matches!(
             billing.reserve(&task("es"), "task123:1000", &[], ChatModel::Standard),
@@ -2188,7 +2191,7 @@ mod tests {
             ..Store::default()
         };
         let mut denied =
-            PostgresTaskBilling::new(denied_store, "deepseek/deepseek-v4.1-flash-1017");
+            PostgresTaskBilling::new(denied_store, "deepseek/deepseek-v4.1-flash-1214");
         let outcome = denied.reserve(&task("en"), "task123:1000", &[], ChatModel::Standard);
         let Ok(outcome) = outcome else { panic!() };
         assert!(
@@ -2206,7 +2209,7 @@ mod tests {
             ..Store::default()
         };
         let mut settled =
-            PostgresTaskBilling::new(settled_store, "deepseek/deepseek-v4.1-flash-1017");
+            PostgresTaskBilling::new(settled_store, "deepseek/deepseek-v4.1-flash-1214");
         assert_eq!(
             settled.reserve(&task("es"), "task123:1000", &[], ChatModel::Standard),
             Ok(TaskReserveOutcome::AlreadySettled)
@@ -2216,7 +2219,7 @@ mod tests {
     #[test]
     fn refund_is_an_exactly_once_zero_cost_settlement() {
         let mut billing =
-            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017");
+            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1214");
         let refunded = billing.refund(&task("es"), "task123:1000", "task_error");
         assert_eq!(refunded, Ok(()));
         let settlement = &billing.store.settlements.borrow()[0];
@@ -2317,7 +2320,7 @@ mod tests {
             transport,
             "synthetic-key",
             "https://synthetic.invalid/api/v1",
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "synthetic persona",
         );
 
@@ -2542,7 +2545,7 @@ mod tests {
             ]),
             "synthetic-key",
             "https://synthetic.invalid/api/v1",
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "synthetic persona",
         )
         .with_tools(Box::new(Factory::new(Ok(()))));
@@ -2597,7 +2600,7 @@ mod tests {
             ]),
             "synthetic-key",
             "https://synthetic.invalid/api/v1",
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "synthetic persona",
         )
         .with_tools(Box::new(Factory::new(Err("redis down".to_owned()))));
@@ -2641,7 +2644,7 @@ mod tests {
             ]),
             "synthetic-key",
             "https://synthetic.invalid/api/v1",
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "synthetic persona",
         )
         .with_tools(Box::new(factory))
@@ -2753,7 +2756,7 @@ mod tests {
     #[test]
     fn task_tools_hold_credits_under_the_run_and_its_payer() {
         let billing: super::SharedTaskBilling<Store> = Arc::new(std::sync::Mutex::new(
-            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017"),
+            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1214"),
         ));
         let task = task("es");
         let mut shared = Arc::clone(&billing);
@@ -2809,7 +2812,7 @@ mod tests {
                     fail_on: Some("extend"),
                     ..Store::default()
                 },
-                "deepseek/deepseek-v4.1-flash-1017",
+                "deepseek/deepseek-v4.1-flash-1214",
             )));
         let mut shared = Arc::clone(&failing);
         assert!(
@@ -2826,7 +2829,7 @@ mod tests {
     #[test]
     fn a_poisoned_task_billing_lock_fails_every_call() {
         let billing: super::SharedTaskBilling<Store> = Arc::new(std::sync::Mutex::new(
-            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017"),
+            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1214"),
         ));
         let holder = Arc::clone(&billing);
         let poisoned = std::thread::spawn(move || {
@@ -2867,7 +2870,7 @@ mod tests {
             })),
             ..Store::default()
         };
-        let mut billing = PostgresTaskBilling::new(store, "deepseek/deepseek-v4.1-flash-1017");
+        let mut billing = PostgresTaskBilling::new(store, "deepseek/deepseek-v4.1-flash-1214");
         assert_eq!(
             billing.reserve(&task("es"), "task123:1000", &[], ChatModel::Standard),
             Ok(TaskReserveOutcome::Denied {
@@ -2896,12 +2899,12 @@ mod tests {
                     fail_on: Some(fail_on),
                     ..Store::default()
                 },
-                "deepseek/deepseek-v4.1-flash-1017",
+                "deepseek/deepseek-v4.1-flash-1214",
             )
         };
         let segment = json!({
             "kind": "chat",
-            "model": "deepseek/deepseek-v4.1-flash-1017",
+            "model": "deepseek/deepseek-v4.1-flash-1214",
             "usage": {"cost": "0.001"},
             "source": "openrouter",
             "metadata": {"provider": "openrouter", "provider_generation_id": "generation-1"}
@@ -2947,7 +2950,7 @@ mod tests {
             ..Store::default()
         };
         let mut billing =
-            PostgresTaskBilling::new(unpriceable, "deepseek/deepseek-v4.1-flash-1017");
+            PostgresTaskBilling::new(unpriceable, "deepseek/deepseek-v4.1-flash-1214");
         assert!(matches!(
             billing.refund(&task("en"), "task123:1000", "task_error"),
             Err(NativeTaskBillingError::Pricing(_))

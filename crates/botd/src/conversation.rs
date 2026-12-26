@@ -6304,7 +6304,7 @@ mod tests {
         assert_eq!(
             diagnostics.last().map(String::as_str),
             Some(
-                "AI provider stream (deepseek-v4-1-flash-1017-uncensored): AI provider returned HTTP 402: Insufficient balance"
+                "AI provider stream (deepseek-v4-1-flash-1214-unrestricted): AI provider returned HTTP 402: Insufficient balance"
             )
         );
         assert_eq!(
@@ -6356,7 +6356,7 @@ mod tests {
         assert_eq!(
             diagnostics,
             [
-                r#"summary provider stream (deepseek/deepseek-v4.1-flash-1017): AI provider stream returned an error: synthetic rejection of Thought("synthetic reasoning")"#
+                r#"summary provider stream (deepseek/deepseek-v4.1-flash-1214): AI provider stream returned an error: synthetic rejection of Thought("synthetic reasoning")"#
             ]
         );
         assert_eq!(

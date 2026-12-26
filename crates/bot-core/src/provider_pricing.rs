@@ -13,9 +13,9 @@ pub const AI_MARKUP_PERCENT: i128 = 30;
 pub const CREDIT_UNIT_USD_MICROS: i128 =
     CREDIT_UNIT_PRICE_USD_MICROS * 100 / (100 + AI_MARKUP_PERCENT);
 
-pub const DEEPSEEK_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017";
+pub const DEEPSEEK_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
 /// Venice's build of [`DEEPSEEK_MODEL`] without content filters.
-pub const VENICE_UNCENSORED_MODEL: &str = "deepseek-v4-1-flash-1017-uncensored";
+pub const VENICE_UNCENSORED_MODEL: &str = "deepseek-v4-1-flash-1214-unrestricted";
 pub const DEEPSEEK_FLASH_MODEL: &str = "deepseek/deepseek-v4-flash";
 pub const OPENROUTER_TRANSCRIPTION_MODEL: &str = "microsoft/mai-transcribe-2";
 
@@ -68,9 +68,9 @@ pub const VENICE_PROVIDER: &str = "venice";
 /// 2026-12-26. It sizes the hold before a call. The charge is the cost Venice
 /// reports, and these rates only replace one that is missing.
 pub const VENICE_UNCENSORED_PRICING: TokenPricing = TokenPricing {
-    input_per_million: 165_000,
-    cached_input_per_million: Some(4_125),
+    input_per_million: 75_000,
+    cached_input_per_million: Some(3_750),
     cache_write_per_million: None,
     audio_input_per_million: None,
-    output_per_million: 660_000,
+    output_per_million: 300_000,
 };

@@ -65,11 +65,11 @@ mod tests {
     fn each_model_has_its_provider_id() {
         assert_eq!(
             ChatModel::Standard.id(),
-            "deepseek/deepseek-v4.1-flash-1017"
+            "deepseek/deepseek-v4.1-flash-1214"
         );
         assert_eq!(
             ChatModel::Uncensored.id(),
-            "deepseek-v4-1-flash-1017-uncensored"
+            "deepseek-v4-1-flash-1214-unrestricted"
         );
     }
 }

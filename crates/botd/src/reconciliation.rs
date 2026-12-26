@@ -977,7 +977,7 @@ mod tests {
     fn venice_segment(usage: &Value) -> Value {
         json!({
             "kind": "chat",
-            "model": "deepseek-v4-1-flash-1017-uncensored",
+            "model": "deepseek-v4-1-flash-1214-unrestricted",
             "source": "venice",
             "usage": usage,
             "metadata": {"provider": "venice", "provider_generation_id": "chatcmpl-1"}
@@ -988,8 +988,8 @@ mod tests {
     fn stale_venice_calls_settle_without_a_lookup() {
         for (usage, units) in [
             (json!({"prompt_tokens": 1_000, "cost": "0.0003"}), 6),
-            // 1,000 x 0.165 + 50 x 0.66 micro-dollars.
-            (json!({"prompt_tokens": 1_000, "completion_tokens": 50}), 4),
+            // 1,000 x 0.075 + 50 x 0.3 micro-dollars.
+            (json!({"prompt_tokens": 1_000, "completion_tokens": 50}), 2),
             (json!({}), 0),
         ] {
             let segment = venice_segment(&usage);

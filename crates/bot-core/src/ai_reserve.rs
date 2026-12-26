@@ -268,7 +268,7 @@ mod tests {
                 &messages,
                 None,
                 0,
-                "deepseek/deepseek-v4.1-flash-1017",
+                "deepseek/deepseek-v4.1-flash-1214",
                 &TokenPricing {
                     input_per_million: 300_000,
                     cached_input_per_million: Some(6_000),
@@ -306,11 +306,11 @@ mod tests {
     #[test]
     fn preserves_model_limits_credit_rounding_and_provider_reserves() {
         assert_eq!(
-            chat_output_token_limit("deepseek/deepseek-v4.1-flash-1017:free"),
+            chat_output_token_limit("deepseek/deepseek-v4.1-flash-1214:free"),
             8_192
         );
         assert_eq!(
-            chat_output_token_limit("deepseek-v4-1-flash-1017-uncensored"),
+            chat_output_token_limit("deepseek-v4-1-flash-1214-unrestricted"),
             8_192
         );
         assert_eq!(chat_output_token_limit("other"), 1_024);

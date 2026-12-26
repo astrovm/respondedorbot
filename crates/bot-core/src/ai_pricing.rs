@@ -173,7 +173,7 @@ impl ExactDecimal {
 /// too many decimals to price. It is cut off, as rounding up in each round of a
 /// reply could also reach the next unit.
 ///
-/// A Venice call costs from US$0.000000004, one cached token, to US$0.26, a
+/// A Venice call costs from US$0.000000004, one cached token, to US$0.12, a
 /// full context. All 12 decimals are right up to a few dollars. From there to
 /// US$1,000 a part, the last one can be one lower but never higher.
 #[must_use]
@@ -820,7 +820,7 @@ mod tests {
     fn openrouter_model_costs_require_provider_reported_settlement() -> Result<(), AiPricingError> {
         let missing = calculate_billing_for_segments(&json!([{
             "kind": "chat",
-            "model": "deepseek/deepseek-v4.1-flash-1017",
+            "model": "deepseek/deepseek-v4.1-flash-1214",
             "usage": {
                 "input_tokens": 1_000,
                 "input_cached_tokens": 100,
@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(missing["model_breakdown"][0]["output_tokens"], 50);
         let settled = calculate_billing_for_segments(&json!([{
             "kind": "chat",
-            "model": "deepseek/deepseek-v4.1-flash-1017",
+            "model": "deepseek/deepseek-v4.1-flash-1214",
             "usage": {
                 "input_tokens": 1_000,
                 "input_cached_tokens": 100,
@@ -868,22 +868,22 @@ mod tests {
                 9,
                 "provider_reported",
             ),
-            // 900 x 0.165 + 100 x 0.004125 + 50 x 0.66 micro-dollars.
+            // 900 x 0.075 + 100 x 0.00375 + 50 x 0.3 micro-dollars.
             (
                 json!({
                     "prompt_tokens": 1_000,
                     "prompt_tokens_details": {"cached_tokens": 100},
                     "completion_tokens": 50
                 }),
-                "181.912500",
-                4,
+                "82.875000",
+                2,
                 "published_rate",
             ),
             // A cost of zero for a call with tokens is not trusted.
             (
                 json!({"prompt_tokens": 1_000, "completion_tokens": 0, "cost": 0}),
-                "165.000000",
-                4,
+                "75.000000",
+                2,
                 "published_rate",
             ),
             // Venice has no later lookup, so a call it never priced is free
@@ -892,7 +892,7 @@ mod tests {
         ] {
             let output = calculate_billing_for_segments(&json!([{
                 "kind": "chat",
-                "model": "deepseek-v4-1-flash-1017-uncensored",
+                "model": "deepseek-v4-1-flash-1214-unrestricted",
                 "usage": usage,
                 "source": "venice",
                 "metadata": {"provider": "venice"}
@@ -1137,13 +1137,13 @@ mod tests {
             let output = calculate_billing_for_segments(&json!([
                 {
                     "kind": "chat",
-                    "model": "deepseek-v4-1-flash-1017-uncensored",
+                    "model": "deepseek-v4-1-flash-1214-unrestricted",
                     "usage": {"prompt_tokens": 100, "completion_tokens": 10, "cost": cost},
                     "metadata": {"provider": "venice"}
                 },
                 {
                     "kind": "chat",
-                    "model": "deepseek/deepseek-v4.1-flash-1017",
+                    "model": "deepseek/deepseek-v4.1-flash-1214",
                     "usage": {"cost": 0.0017},
                     "metadata": {"provider": "openrouter"}
                 }
@@ -1314,7 +1314,7 @@ mod tests {
                     let cost = add_costs(format!("0.{round:015}").parse().unwrap_or(1.0), 0.0);
                     json!({
                         "kind": "chat",
-                        "model": "deepseek-v4-1-flash-1017-uncensored",
+                        "model": "deepseek-v4-1-flash-1214-unrestricted",
                         "usage": {"cost": cost},
                         "metadata": {"provider": "venice"}
                     })
