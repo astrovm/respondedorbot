@@ -974,6 +974,94 @@ mod tests {
         );
     }
 
+    fn venice_segment(usage: &Value) -> Value {
+        json!({
+            "kind": "chat",
+            "model": "deepseek-v4-1-flash-1017-uncensored",
+            "source": "venice",
+            "usage": usage,
+            "metadata": {"provider": "venice", "provider_generation_id": "chatcmpl-1"}
+        })
+    }
+
+    #[test]
+    fn stale_venice_calls_settle_without_a_lookup() {
+        for (usage, units) in [
+            (json!({"prompt_tokens": 1_000, "cost": "0.0003"}), 6),
+            // 1,000 x 0.165 + 50 x 0.66 micro-dollars.
+            (json!({"prompt_tokens": 1_000, "completion_tokens": 50}), 4),
+            (json!({}), 0),
+        ] {
+            let segment = venice_segment(&usage);
+            let store = Store {
+                operations: vec![operation("venice", "2026-08-31T00:00:00Z", Some(segment))],
+                ..Store::default()
+            };
+            let generations = Generations {
+                failure: Some("Venice has no lookup"),
+                ..Generations::default()
+            };
+            let mut reconciler = AiBillingReconciler::new(
+                store,
+                generations,
+                ActiveOperationRegistry::default(),
+                ReconciliationSettings::default(),
+            );
+
+            let report = reconciler.run_once(1_788_134_700).unwrap_or_default();
+
+            assert_eq!(report.settled, 1, "{usage}");
+            let (store, _, _) = reconciler.into_parts();
+            assert_eq!(store.settlements[0].1, units, "{usage}");
+            assert_eq!(store.settlements[0].2["pricing_complete"], json!(true));
+        }
+    }
+
+    #[test]
+    fn a_venice_reply_waits_for_the_openrouter_call_it_was_billed_with() {
+        let mut mixed = operation(
+            "mixed",
+            "2026-08-31T00:00:00Z",
+            Some(venice_segment(
+                &json!({"prompt_tokens": 1_000, "cost": "0.0003"}),
+            )),
+        );
+        mixed.segments.push(json!({
+            "segment_id": "openrouter:generation-1",
+            "segment": pending_segment()
+        }));
+        let store = Store {
+            operations: vec![mixed],
+            ..Store::default()
+        };
+        let generation = json!({"upstream_inference_cost": 0.00005, "total_cost": 0.00005});
+        let generations = Generations {
+            values: HashMap::from([(
+                "generation-1".to_owned(),
+                VecDeque::from([None, generation.as_object().cloned()]),
+            )]),
+            ..Generations::default()
+        };
+        let mut reconciler = AiBillingReconciler::new(
+            store,
+            generations,
+            ActiveOperationRegistry::default(),
+            ReconciliationSettings::default(),
+        );
+
+        let waiting = reconciler.run_once(1_788_134_700).unwrap_or_default();
+        assert_eq!((waiting.pending, waiting.settled), (1, 0));
+        let priced = reconciler.run_once(1_788_134_700).unwrap_or_default();
+        assert_eq!((priced.pending, priced.settled), (0, 1));
+
+        let (store, _, _) = reconciler.into_parts();
+        assert_eq!(store.updates.len(), 1);
+        assert_eq!(store.updates[0].1, "openrouter:generation-1");
+        assert_eq!(store.settlements.len(), 1);
+        // US$0.0003 from Venice and US$0.00005 from OpenRouter.
+        assert_eq!(store.settlements[0].1, 7);
+    }
+
     #[test]
     fn finalized_zero_cost_generation_refunds_without_waiting_for_timeout() {
         let store = Store {

@@ -1850,17 +1850,27 @@ mod tests {
             actual_credit_units: 0,
             delivered: true,
             reason: "synthetic".to_owned(),
-            billing_segments: vec![json!({
-                "kind": "chat",
-                "model": "deepseek/deepseek-v4.1-flash-1017",
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-                "source": "openrouter",
-                "metadata": {
-                    "provider": "openrouter",
-                    "provider_generation_id": "generation-pending",
-                    "provider_usage_pending": true
-                }
-            })],
+            billing_segments: vec![
+                json!({
+                    "kind": "chat",
+                    "model": "deepseek/deepseek-v4.1-flash-1017",
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    "source": "openrouter",
+                    "metadata": {
+                        "provider": "openrouter",
+                        "provider_generation_id": "generation-pending",
+                        "provider_usage_pending": true
+                    }
+                }),
+                // A priced call in the same reply doesn't close it early.
+                json!({
+                    "kind": "chat",
+                    "model": "deepseek-v4-1-flash-1017-uncensored",
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": "0.0003"},
+                    "source": "venice",
+                    "metadata": {"provider": "venice"}
+                }),
+            ],
         });
 
         assert_eq!(result, Ok(()));

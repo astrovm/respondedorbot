@@ -43,6 +43,8 @@ Rust is the sole billing reader and writer. PostgreSQL remains the system of rec
 
 Schema creation and upgrades are additive and idempotent. Existing account scopes, ledger metadata, timestamps, usage tags, and payment identifiers remain readable. Rollbacks use an immutable previously verified container image and never permit two billing writers at once.
 
+To stop using the uncensored model, unset `VENICE_API_KEY` and restart; chats keep their choice and nothing needs migrating. Before going back to an image that doesn't know this model, unset the key first and let open operations settle: the older reconciler would charge the whole hold for a Venice call that has no reported cost.
+
 ## Verification
 
 Rust unit, property, failure-path, and PostgreSQL integration tests cover account creation, payer selection, insufficient credit, concurrent mutations, duplicate payments and segments, reserve/settle/refund/debt paths, interrupted operations, reconciliation, history, and retention. Synthetic test identities use reserved ranges and are removed before each integration run.
