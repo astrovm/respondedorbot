@@ -6270,6 +6270,19 @@ mod tests {
     }
 
     #[test]
+    fn task_commands_check_credits_for_the_model_the_chat_picked() {
+        let mut service = uncensored_conversation(vec![Ok(venice_round("uncensored"))])
+            .with_openrouter_pricing(unreachable_catalog());
+        service.billing.personal_balance = Some(1_000);
+        let (text, ..) = reply(service.prepare(AiConversationInput {
+            command: "/task".to_owned(),
+            message_text: "synthetic reminder".to_owned(),
+            ..uncensored_input()
+        }));
+        assert_eq!(text, "uncensored");
+    }
+
+    #[test]
     fn a_failed_uncensored_reply_is_refunded_and_never_answered_by_the_standard_model() {
         let failed = || {
             Err(ChatRoundError {
