@@ -44,7 +44,7 @@ use crate::task_payer::{
     TaskFunds, TaskPayer, TaskPayerPolicy, TaskShortfall, group_chat_id, task_shortfall_message,
 };
 use crate::tool_requests::{ExternalToolRequest, validate_request};
-use crate::venice::{ChatModelSource, VeniceOptions};
+use crate::venice::VeniceOptions;
 
 pub const PRIMARY_CHAT_MODEL: &str = DEEPSEEK_MODEL;
 pub const VISION_MODEL: &str = DEEPSEEK_MODEL;
@@ -161,8 +161,8 @@ struct ModelEndpoint {
 pub struct OpenRouterTaskProvider<Transport> {
     transport: Transport,
     endpoint: ModelEndpoint,
-    /// The uncensored model, and which chats picked it.
-    uncensored: Option<(ModelEndpoint, ChatModelSource)>,
+    /// Where the uncensored model runs.
+    uncensored: Option<ModelEndpoint>,
     persona: String,
     pricing: Option<Arc<OpenRouterPricingCache>>,
     web_search: Option<Box<dyn ScheduledWebSearch>>,
@@ -200,32 +200,22 @@ impl<Transport> OpenRouterTaskProvider<Transport> {
         self
     }
 
-    /// Runs the tasks of chats that picked the uncensored model on Venice.
+    /// Runs the uncensored model on Venice.
     #[must_use]
-    pub fn with_uncensored_model(
-        mut self,
-        options: &VeniceOptions,
-        models: ChatModelSource,
-    ) -> Self {
-        self.uncensored = Some((
-            ModelEndpoint {
-                gateway: ChatGateway::Venice,
-                api_key: options.api_key.clone(),
-                base_url: options.base_url.clone(),
-                model: ChatModel::Uncensored.id().to_owned(),
-            },
-            models,
-        ));
+    pub fn with_uncensored_model(mut self, options: &VeniceOptions) -> Self {
+        self.uncensored = Some(ModelEndpoint {
+            gateway: ChatGateway::Venice,
+            api_key: options.api_key.clone(),
+            base_url: options.base_url.clone(),
+            model: ChatModel::Uncensored.id().to_owned(),
+        });
         self
     }
 
-    /// The model a chat's tasks run with, and where.
-    fn endpoint(&self, chat_id: &str) -> (ChatModel, &ModelEndpoint) {
-        match &self.uncensored {
-            Some((endpoint, models)) if models(chat_id) == ChatModel::Uncensored => {
-                (ChatModel::Uncensored, endpoint)
-            }
-            _ => (ChatModel::Standard, &self.endpoint),
+    fn endpoint(&self, model: ChatModel) -> &ModelEndpoint {
+        match (model, &self.uncensored) {
+            (ChatModel::Uncensored, Some(endpoint)) => endpoint,
+            _ => &self.endpoint,
         }
     }
 
@@ -336,10 +326,10 @@ impl<Transport: OpenRouterTransport> TaskAiProvider for OpenRouterTaskProvider<T
         messages: &[TaskPromptMessage],
         task: &ScheduledTask,
         execution_id: &str,
+        model: ChatModel,
     ) -> Result<TaskProviderReply, TaskProviderFailure<Self::Error>> {
         let trace_id = operation_id(execution_id);
-        let (model, endpoint) = self.endpoint(&task.chat_id);
-        let endpoint = endpoint.clone();
+        let endpoint = self.endpoint(model).clone();
         let (mut tools, replay) = self.tools.as_mut().map_or((None, false), |factory| {
             // A failed check counts as a retry: the run may then skip a
             // picture, but it never posts one twice.
@@ -759,9 +749,6 @@ pub struct PostgresTaskBilling<Store> {
     model: String,
     pricing: Option<Arc<OpenRouterPricingCache>>,
     web_search_enabled: bool,
-    /// Which chats picked the uncensored model. Without it every run uses
-    /// `model`.
-    chat_models: Option<ChatModelSource>,
     /// Without it every run is paid from the creator's personal credits.
     payer_policy: Option<Box<dyn TaskPayerPolicy>>,
     /// The payer of each authorized run until it settles, so a tool's hold
@@ -777,7 +764,6 @@ impl<Store> PostgresTaskBilling<Store> {
             model: model.to_owned(),
             pricing: None,
             web_search_enabled: false,
-            chat_models: None,
             payer_policy: None,
             payers: HashMap::new(),
         }
@@ -787,20 +773,6 @@ impl<Store> PostgresTaskBilling<Store> {
     pub fn with_openrouter_pricing(mut self, pricing: Arc<OpenRouterPricingCache>) -> Self {
         self.pricing = Some(pricing);
         self
-    }
-
-    #[must_use]
-    pub fn with_chat_models(mut self, models: ChatModelSource) -> Self {
-        self.chat_models = Some(models);
-        self
-    }
-
-    /// The model a chat's tasks run with, to price their hold.
-    fn model(&self, chat_id: &str) -> &str {
-        match &self.chat_models {
-            Some(models) if models(chat_id) == ChatModel::Uncensored => ChatModel::Uncensored.id(),
-            _ => &self.model,
-        }
     }
 
     #[must_use]
@@ -972,6 +944,7 @@ impl<Store: TaskCreditStore> TaskBilling for PostgresTaskBilling<Store> {
         task: &ScheduledTask,
         execution_id: &str,
         prompt: &[TaskPromptMessage],
+        model: ChatModel,
     ) -> Result<TaskReserveOutcome, Self::Error> {
         let user_id = task.user_id.ok_or(NativeTaskBillingError::MissingUser)?;
         let estimated_messages = prompt
@@ -982,7 +955,10 @@ impl<Store: TaskCreditStore> TaskBilling for PostgresTaskBilling<Store> {
                 name: TokenEstimateValue::Empty,
             })
             .collect::<Vec<_>>();
-        let model = self.model(&task.chat_id).to_owned();
+        let model = match model {
+            ChatModel::Standard => self.model.clone(),
+            ChatModel::Uncensored => model.id().to_owned(),
+        };
         let pricing = reservation_pricing_for_model(&model, self.pricing.as_deref())
             .map_err(NativeTaskBillingError::Estimate)?;
         let chat_amount = estimate_chat_reserve_credit_units_with_pricing(
@@ -1077,10 +1053,11 @@ impl<Store: TaskCreditStore> TaskBilling for SharedTaskBilling<Store> {
         task: &ScheduledTask,
         execution_id: &str,
         prompt: &[TaskPromptMessage],
+        model: ChatModel,
     ) -> Result<TaskReserveOutcome, Self::Error> {
         self.lock()
             .map_err(|_poisoned| NativeTaskBillingError::Lock)?
-            .reserve(task, execution_id, prompt)
+            .reserve(task, execution_id, prompt, model)
     }
 
     fn settle(
@@ -1265,7 +1242,7 @@ mod tests {
     use bot_core::telegram_actions::TelegramAction;
     use serde_json::{Map, Value, json};
 
-    use crate::venice::{ChatModelSource, VeniceOptions};
+    use crate::venice::VeniceOptions;
 
     use super::{
         ActionTaskMessenger, NativeTaskBillingError, OpenRouterTaskProvider, PostgresTaskBilling,
@@ -1394,6 +1371,7 @@ mod tests {
             ],
             &task("en"),
             "task123:1000",
+            ChatModel::Standard,
         );
         let Ok(reply) = reply else { panic!() };
         assert_eq!(reply.text, "synthetic answer");
@@ -1445,17 +1423,6 @@ mod tests {
         }
     }
 
-    /// Only the chat of [`task`] picked the uncensored model.
-    fn chat_models() -> ChatModelSource {
-        Arc::new(|chat_id| {
-            if chat_id == "-100123" {
-                ChatModel::Uncensored
-            } else {
-                ChatModel::Standard
-            }
-        })
-    }
-
     #[test]
     fn tasks_run_with_the_model_their_chat_picked() {
         let responses = (0..2).map(|_| completion(json!({"content": "synthetic answer"})));
@@ -1477,22 +1444,25 @@ mod tests {
         )
         .with_openrouter_pricing(Arc::new(catalog))
         .with_tools(Box::new(factory))
-        .with_uncensored_model(&venice_options(), chat_models());
+        .with_uncensored_model(&venice_options());
 
-        let reply = provider.complete(&prompt(), &task("en"), "task123:1000");
+        let reply = provider.complete(
+            &prompt(),
+            &task("en"),
+            "task123:1000",
+            ChatModel::Uncensored,
+        );
         let Ok(reply) = reply else { panic!() };
         assert_eq!(reply.billing_segments[0]["source"], "venice");
         assert_eq!(reply.billing_segments[0]["metadata"]["provider"], "venice");
 
-        let mut other_chat = task("en");
-        other_chat.chat_id = "-100999".to_owned();
         assert!(
             provider
-                .complete(&prompt(), &other_chat, "task123:1001")
+                .complete(&prompt(), &task("en"), "task123:1001", ChatModel::Standard)
                 .is_err()
         );
         provider.pricing = None;
-        let reply = provider.complete(&prompt(), &other_chat, "task123:1002");
+        let reply = provider.complete(&prompt(), &task("en"), "task123:1002", ChatModel::Standard);
         let Ok(reply) = reply else { panic!() };
         assert_eq!(reply.billing_segments[0]["source"], "openrouter");
         assert_eq!(
@@ -1560,8 +1530,13 @@ mod tests {
             "deepseek/deepseek-v4.1-flash-1017",
             "synthetic persona",
         )
-        .with_uncensored_model(&venice_options(), chat_models());
-        let reply = provider.complete(&prompt(), &task("en"), "task123:1000");
+        .with_uncensored_model(&venice_options());
+        let reply = provider.complete(
+            &prompt(),
+            &task("en"),
+            "task123:1000",
+            ChatModel::Uncensored,
+        );
         let Ok(reply) = reply else { panic!() };
         assert_eq!(reply.text, "synthetic answer");
         let requests = provider.transport.requests.borrow();
@@ -1582,17 +1557,19 @@ mod tests {
         let Ok(catalog) = catalog else { panic!() };
         let mut billing =
             PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017")
-                .with_openrouter_pricing(Arc::new(catalog))
-                .with_chat_models(chat_models());
+                .with_openrouter_pricing(Arc::new(catalog));
         assert_eq!(
-            billing.reserve(&task("en"), "task123:1000", &prompt()),
+            billing.reserve(
+                &task("en"),
+                "task123:1000",
+                &prompt(),
+                ChatModel::Uncensored
+            ),
             Ok(TaskReserveOutcome::Authorized)
         );
-        let mut other_chat = task("en");
-        other_chat.chat_id = "-100999".to_owned();
         assert!(
             billing
-                .reserve(&other_chat, "task123:1001", &prompt())
+                .reserve(&task("en"), "task123:1001", &prompt(), ChatModel::Standard)
                 .is_err()
         );
         let charges = billing.store.charges.borrow();
@@ -1646,6 +1623,7 @@ mod tests {
                 }],
                 &task("en"),
                 "task123:1000",
+                ChatModel::Standard,
             )
             .err();
         let Some(failure) = failure else { panic!() };
@@ -1715,6 +1693,7 @@ mod tests {
             }],
             &task("en"),
             "task123:1000",
+            ChatModel::Standard,
         );
         let Ok(reply) = reply else { panic!() };
 
@@ -1786,6 +1765,7 @@ mod tests {
                 }],
                 &task("en"),
                 "task123:1000",
+                ChatModel::Standard,
             )
             .err();
         let Some(failure) = failure else { panic!() };
@@ -1932,7 +1912,7 @@ mod tests {
             content: "synthetic prompt".to_owned(),
         }];
         assert_eq!(
-            billing.reserve(&task("es"), "task123:1000", &prompt),
+            billing.reserve(&task("es"), "task123:1000", &prompt, ChatModel::Standard),
             Ok(TaskReserveOutcome::Authorized)
         );
         let charge = billing.store.charges.borrow()[0].clone();
@@ -2086,14 +2066,16 @@ mod tests {
         }];
         let mut without_search =
             PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017");
-        let reserved = without_search.reserve(&task("en"), "without-search", &prompt);
+        let reserved =
+            without_search.reserve(&task("en"), "without-search", &prompt, ChatModel::Standard);
         assert_eq!(reserved, Ok(TaskReserveOutcome::Authorized));
         let without_search_amount = without_search.store.charges.borrow()[0].1;
 
         let mut with_search =
             PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017")
                 .with_web_search(true);
-        let reserved = with_search.reserve(&task("en"), "with-search", &prompt);
+        let reserved =
+            with_search.reserve(&task("en"), "with-search", &prompt, ChatModel::Standard);
         assert_eq!(reserved, Ok(TaskReserveOutcome::Authorized));
         let with_search_amount = with_search.store.charges.borrow()[0].1;
 
@@ -2133,7 +2115,7 @@ mod tests {
         )
         .with_payer_policy(Box::new(FixedPayer(payer)));
         assert!(
-            matches!(billing.reserve(&task(locale), "task123:1000", &[]), Ok(TaskReserveOutcome::Denied { message }) if needles.iter().all(|needle|message.contains(needle)))
+            matches!(billing.reserve(&task(locale), "task123:1000", &[], ChatModel::Standard), Ok(TaskReserveOutcome::Denied { message }) if needles.iter().all(|needle|message.contains(needle)))
         );
     }
 
@@ -2188,7 +2170,7 @@ mod tests {
             PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017")
                 .with_payer_policy(Box::new(Broken));
         assert!(matches!(
-            billing.reserve(&task("es"), "task123:1000", &[]),
+            billing.reserve(&task("es"), "task123:1000", &[], ChatModel::Standard),
             Err(NativeTaskBillingError::Store(_))
         ));
     }
@@ -2207,7 +2189,7 @@ mod tests {
         };
         let mut denied =
             PostgresTaskBilling::new(denied_store, "deepseek/deepseek-v4.1-flash-1017");
-        let outcome = denied.reserve(&task("en"), "task123:1000", &[]);
+        let outcome = denied.reserve(&task("en"), "task123:1000", &[], ChatModel::Standard);
         let Ok(outcome) = outcome else { panic!() };
         assert!(
             matches!(outcome, TaskReserveOutcome::Denied { message } if message.contains("Balance: 1.23"))
@@ -2226,7 +2208,7 @@ mod tests {
         let mut settled =
             PostgresTaskBilling::new(settled_store, "deepseek/deepseek-v4.1-flash-1017");
         assert_eq!(
-            settled.reserve(&task("es"), "task123:1000", &[]),
+            settled.reserve(&task("es"), "task123:1000", &[], ChatModel::Standard),
             Ok(TaskReserveOutcome::AlreadySettled)
         );
     }
@@ -2346,6 +2328,7 @@ mod tests {
             }],
             &task("es"),
             "task123:1000",
+            ChatModel::Standard,
         );
         let Ok(reply) = reply else { panic!() };
 
@@ -2569,7 +2552,7 @@ mod tests {
             role: "user",
             content: "reportá polymarket hasta que haya resultado".to_owned(),
         }];
-        let reply = provider.complete(&prompt, &recurring, "task123:1000");
+        let reply = provider.complete(&prompt, &recurring, "task123:1000", ChatModel::Standard);
         let Ok(reply) = reply else { panic!() };
         assert_eq!(reply.text, "lula 99%");
         assert!(reply.finish);
@@ -2622,7 +2605,7 @@ mod tests {
             role: "user",
             content: "do it".to_owned(),
         }];
-        let reply = provider.complete(&prompt, &task("en"), "task123:1000");
+        let reply = provider.complete(&prompt, &task("en"), "task123:1000", ChatModel::Standard);
         let Ok(reply) = reply else { panic!() };
         assert!(!reply.finish);
         let requests = provider.transport.requests.borrow();
@@ -2676,7 +2659,7 @@ mod tests {
         let factory = Factory::new(Ok(()));
         let marks = Arc::clone(&factory.marks);
         let mut provider = acting_provider(factory);
-        let reply = provider.complete(&prompt(), &task("es"), "task123:1000");
+        let reply = provider.complete(&prompt(), &task("es"), "task123:1000", ChatModel::Standard);
         let Ok(reply) = reply else { panic!() };
         assert!(reply.acted);
         assert_eq!(
@@ -2719,7 +2702,12 @@ mod tests {
             };
             let marks = Arc::clone(&factory.marks);
             let mut provider = acting_provider(factory);
-            let reply = provider.complete(&prompt(), &task(locale), "task123:1000");
+            let reply = provider.complete(
+                &prompt(),
+                &task(locale),
+                "task123:1000",
+                ChatModel::Standard,
+            );
             let Ok(reply) = reply else { panic!() };
             assert!(!reply.acted);
             assert!(marks.lock().is_ok_and(|marks| marks.is_empty()));
@@ -2743,7 +2731,7 @@ mod tests {
             ..Factory::new(Ok(()))
         };
         let mut provider = acting_provider(factory);
-        let reply = provider.complete(&prompt(), &task("en"), "task123:1000");
+        let reply = provider.complete(&prompt(), &task("en"), "task123:1000", ChatModel::Standard);
         let Ok(reply) = reply else { panic!() };
         assert!(!reply.acted);
         let requests = provider.transport.requests.borrow();
@@ -2770,7 +2758,7 @@ mod tests {
         let task = task("es");
         let mut shared = Arc::clone(&billing);
         assert_eq!(
-            shared.reserve(&task, "task123:1000", &[]),
+            shared.reserve(&task, "task123:1000", &[], ChatModel::Standard),
             Ok(TaskReserveOutcome::Authorized)
         );
         let mut credits = super::TaskCredits::new(Arc::clone(&billing), &task, "task123:1000");
@@ -2824,7 +2812,11 @@ mod tests {
                 "deepseek/deepseek-v4.1-flash-1017",
             )));
         let mut shared = Arc::clone(&failing);
-        assert!(shared.reserve(&task, "task123:2000", &[]).is_ok());
+        assert!(
+            shared
+                .reserve(&task, "task123:2000", &[], ChatModel::Standard)
+                .is_ok()
+        );
         assert_eq!(
             super::TaskCredits::new(failing, &task, "task123:2000").hold("image_generation", 1),
             Err("scheduled-task credit storage failed: synthetic extend failure".to_owned())
@@ -2846,7 +2838,7 @@ mod tests {
         let task = task("en");
         let mut shared = Arc::clone(&billing);
         assert_eq!(
-            shared.reserve(&task, "task123:1000", &[]),
+            shared.reserve(&task, "task123:1000", &[], ChatModel::Standard),
             Err(NativeTaskBillingError::Lock)
         );
         assert_eq!(
@@ -2877,7 +2869,7 @@ mod tests {
         };
         let mut billing = PostgresTaskBilling::new(store, "deepseek/deepseek-v4.1-flash-1017");
         assert_eq!(
-            billing.reserve(&task("es"), "task123:1000", &[]),
+            billing.reserve(&task("es"), "task123:1000", &[], ChatModel::Standard),
             Ok(TaskReserveOutcome::Denied {
                 message: "Te quedaste seco de créditos de IA, boludo. Saldo: 1.23\n\
                           Metele /topup si querés que siga laburando"
@@ -2915,7 +2907,7 @@ mod tests {
             "metadata": {"provider": "openrouter", "provider_generation_id": "generation-1"}
         });
         assert_eq!(
-            billing_for("charge").reserve(&task("en"), "task123:1000", &[]),
+            billing_for("charge").reserve(&task("en"), "task123:1000", &[], ChatModel::Standard),
             Err(NativeTaskBillingError::Store(
                 "synthetic charge failure".to_owned()
             ))
@@ -3019,7 +3011,7 @@ mod tests {
         let mut billing = PostgresTaskBilling::new(Store::default(), super::PRIMARY_CHAT_MODEL)
             .with_openrouter_pricing(Arc::clone(&pricing));
         assert!(matches!(
-            billing.reserve(&task("en"), "task123:1000", &[]),
+            billing.reserve(&task("en"), "task123:1000", &[], ChatModel::Standard),
             Err(NativeTaskBillingError::Estimate(_))
         ));
         assert!(billing.store.charges.borrow().is_empty());
@@ -3066,7 +3058,7 @@ mod tests {
                 "persona",
             );
             let reply = provider
-                .complete(&[], &task(locale), "task123:1000")
+                .complete(&[], &task(locale), "task123:1000", ChatModel::Standard)
                 .expect("poll reply");
             assert_eq!(reply.text, "A fictional dilemma");
             assert_eq!(reply.billing_segments.len(), 1);
@@ -3109,7 +3101,7 @@ mod tests {
             "persona",
         );
         let reply = provider
-            .complete(&[], &task("en"), "task123:1000")
+            .complete(&[], &task("en"), "task123:1000", ChatModel::Standard)
             .expect("repaired poll");
         assert!(reply.text.is_empty());
         assert!(reply.poll.is_some());
@@ -3159,7 +3151,7 @@ mod tests {
             "persona",
         );
         let reply = provider
-            .complete(&[], &task("en"), "task123:1000")
+            .complete(&[], &task("en"), "task123:1000", ChatModel::Standard)
             .expect("the answer round replies in text");
         assert_eq!(reply.text, "Could not build a valid poll.");
         assert!(reply.poll.is_none());
@@ -3196,7 +3188,7 @@ mod tests {
             "persona",
         );
         let reply = provider
-            .complete(&[], &task("es"), "task123:1000")
+            .complete(&[], &task("es"), "task123:1000", ChatModel::Standard)
             .expect("the answer round replies");
         assert_eq!(reply.text, "Partial report");
         assert_eq!(reply.billing_segments.len(), rounds + 1);
@@ -3238,7 +3230,7 @@ mod tests {
             "persona",
         );
         let reply = provider
-            .complete(&[], &task("en"), "task123:1000")
+            .complete(&[], &task("en"), "task123:1000", ChatModel::Standard)
             .expect("the answer round ends the loop");
         assert!(reply.text.is_empty());
         assert!(reply.poll.is_none());
@@ -3266,7 +3258,7 @@ mod tests {
             "persona",
         );
         let failure = provider
-            .complete(&[], &task("en"), "task123:1000")
+            .complete(&[], &task("en"), "task123:1000", ChatModel::Standard)
             .expect_err("the answer round has no response");
         assert_eq!(
             failure.source,

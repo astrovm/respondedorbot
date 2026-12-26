@@ -13,6 +13,7 @@ use bot_adapters::task_record::TaskRecordDocument;
 use bot_adapters::telegram_http::{
     HttpResponse as TelegramResponse, TelegramRequest, TelegramTransport, TransportFailureKind,
 };
+use bot_core::chat_model::ChatModel;
 use bot_core::locale::Locale;
 use bot_core::polls::{PollAnswer, PollVote};
 use bot_core::scheduled_tasks::{ScheduledTask, TaskId, TaskSchedule};
@@ -114,6 +115,7 @@ impl TaskBilling for Billing {
         _task: &ScheduledTask,
         _execution_id: &str,
         _prompt: &[TaskPromptMessage],
+        _model: ChatModel,
     ) -> Result<TaskReserveOutcome, String> {
         self.0
             .lock()

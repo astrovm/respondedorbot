@@ -1,7 +1,6 @@
 //! The uncensored model, reached through Venice for the chats that pick it.
 
 use std::fmt;
-use std::sync::Arc;
 
 use bot_adapters::chat_config::ChatConfigRepository;
 use bot_core::chat_model::ChatModel;
@@ -24,19 +23,15 @@ impl fmt::Debug for VeniceOptions {
 }
 
 /// Reads the model a chat picked, for work that starts without a message.
-pub type ChatModelSource = Arc<dyn Fn(&str) -> ChatModel + Send + Sync>;
+pub type ChatModelSource = Box<dyn Fn(&str) -> Result<ChatModel, String> + Send>;
 
-/// Scheduled tasks read the setting on each run, so a change also reaches
-/// the tasks a chat already has. A failed read uses the standard model.
-#[must_use]
 pub fn stored_chat_models(database_url: &str) -> ChatModelSource {
     let configs = ChatConfigRepository::new(database_url);
-    Arc::new(move |chat_id| match configs.get(chat_id) {
-        Ok(config) => config.unwrap_or_default().ai_model,
-        Err(error) => {
-            eprintln!("task model lookup chat_id={chat_id}: {error}");
-            ChatModel::Standard
-        }
+    Box::new(move |chat_id| {
+        configs
+            .get(chat_id)
+            .map(|config| config.unwrap_or_default().ai_model)
+            .map_err(|error| error.to_string())
     })
 }
 
@@ -60,9 +55,9 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_read_uses_the_standard_model() {
+    fn a_failed_read_picks_no_model() {
         let models = stored_chat_models("not a connection string");
-        assert_eq!(models("1"), ChatModel::Standard);
+        assert!(models("1").is_err());
     }
 
     #[test]
@@ -73,7 +68,7 @@ mod tests {
     fn assert_stored_model(url: &str) -> crate::test_env::TestResult {
         let chat = format!("venice-model-{}", rand::random::<u64>());
         let models = stored_chat_models(url);
-        assert_eq!(models(&chat), ChatModel::Standard);
+        assert_eq!(models(&chat), Ok(ChatModel::Standard));
         ChatConfigRepository::new(url).set(
             &chat,
             &ChatConfig {
@@ -81,7 +76,7 @@ mod tests {
                 ..ChatConfig::default()
             },
         )?;
-        assert_eq!(models(&chat), ChatModel::Uncensored);
+        assert_eq!(models(&chat), Ok(ChatModel::Uncensored));
         Ok(())
     }
 }

@@ -5210,7 +5210,12 @@ where
             }
             return Ok(DispatchOutcome::Handled);
         }
-        let (outcome, config) = plan_config_callback(&context.data, &current_config);
+        let (outcome, mut config) = plan_config_callback(&context.data, &current_config);
+        // An older menu can still show the uncensored model after the bot
+        // stops offering it. The standard one always works.
+        if self.chat_model(&config) != config.ai_model {
+            config.ai_model = current_config.ai_model;
+        }
         let (changed, diagnostic) = match outcome {
             ConfigCallbackOutcome::Render {
                 changed,
@@ -12363,6 +12368,29 @@ mod tests {
         );
         let page = format!("{:?}", dispatcher.actions.0.first());
         assert!(page.contains("✓ Sin censura"), "{page}");
+    }
+
+    #[test]
+    fn an_older_menu_cannot_pick_a_model_the_bot_no_longer_offers() {
+        for (stored, button, expected) in [
+            (ChatModel::Standard, "uncensored", ChatModel::Standard),
+            (ChatModel::Uncensored, "uncensored", ChatModel::Uncensored),
+            (ChatModel::Uncensored, "standard", ChatModel::Standard),
+        ] {
+            let mut dispatcher = model_dispatcher(stored, false);
+            assert_eq!(
+                dispatcher.dispatch(callback_update(
+                    &format!("cfg:model:{button}"),
+                    "private",
+                    Some("es")
+                )),
+                Ok(DispatchOutcome::Handled)
+            );
+            let saved = dispatcher.config.value.map(|config| config.ai_model);
+            assert_eq!(saved, Ok(expected), "{stored:?} {button}");
+            let page = format!("{:?}", dispatcher.actions.0);
+            assert!(!page.contains("cfg:model:"), "{page}");
+        }
     }
 
     #[test]

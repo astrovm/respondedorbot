@@ -147,11 +147,8 @@ pub fn build_task_scheduler(
 ) -> Result<ConcreteTaskScheduler, TaskServiceError> {
     let pricing = options.openrouter_pricing;
     let firecrawl_api_key = options.firecrawl_api_key.filter(|key| !key.is_empty());
-    let venice = options
-        .venice
-        .map(|venice| (venice, stored_chat_models(options.database_url)));
-    let billing: ProductionTaskBilling = Arc::new(Mutex::new({
-        let billing = PostgresTaskBilling::new(
+    let billing: ProductionTaskBilling = Arc::new(Mutex::new(
+        PostgresTaskBilling::new(
             PostgresConversationBilling::new(options.database_url)
                 .with_creditless_cap(RedisCreditlessCap::new(options.redis_endpoint)?),
             PRIMARY_CHAT_MODEL,
@@ -166,12 +163,8 @@ pub fn build_task_scheduler(
             )),
         ))
         .with_openrouter_pricing(Arc::clone(&pricing))
-        .with_web_search(firecrawl_api_key.is_some());
-        match &venice {
-            Some((_, models)) => billing.with_chat_models(Arc::clone(models)),
-            None => billing,
-        }
-    }));
+        .with_web_search(firecrawl_api_key.is_some()),
+    ));
     let mut provider = OpenRouterTaskProvider::new(
         ReqwestOpenRouterTransport::new()?,
         options.openrouter_api_key,
@@ -197,8 +190,8 @@ pub fn build_task_scheduler(
             billing: Arc::clone(&billing),
         }),
     ));
-    if let Some((venice, models)) = venice {
-        provider = provider.with_uncensored_model(venice, models);
+    if let Some(venice) = options.venice {
+        provider = provider.with_uncensored_model(venice);
     }
     if let Some(api_key) = firecrawl_api_key {
         provider = provider.with_web_search(Box::new(FirecrawlScheduledWebSearch::new(
@@ -223,7 +216,7 @@ pub fn build_task_scheduler(
         },
     )));
     let journal = RedisTaskStore::new(options.redis_endpoint)?;
-    let executor =
+    let mut executor =
         NativeTaskExecutor::new(provider, billing, messenger, journal, StderrTaskDiagnostics)
             .with_member_filter(Box::new(ChatIgnoredMembers::new(
                 Box::new(ChatBanRepository::new(options.database_url)),
@@ -233,6 +226,10 @@ pub fn build_task_scheduler(
                     options.redis_endpoint,
                 )),
             )));
+    // Without Venice a stored choice waits and tasks use the standard model.
+    if options.venice.is_some() {
+        executor = executor.with_chat_models(stored_chat_models(options.database_url));
+    }
     Ok(TaskScheduler::new(
         RedisTaskStore::new(options.redis_endpoint)?,
         executor,

@@ -4,6 +4,7 @@ use bot_core::ai_prompt::reply_instructions;
 use bot_core::ai_response_cleanup::{
     clean_duplicate_response, remove_gordo_prefix, strip_markdown_formatting,
 };
+use bot_core::chat_model::ChatModel;
 use bot_core::locale::Locale;
 use bot_core::polls::PollRequest;
 use bot_core::scheduled_tasks::{MISFIRE_GRACE_SECONDS, ScheduledTask};
@@ -13,6 +14,7 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 use crate::scheduler::{ScheduledTaskExecutor, TaskExecutionDisposition};
+use crate::venice::ChatModelSource;
 
 const MAX_FALLBACK_RETRIES: usize = 1;
 const MAX_EMPTY_RETRIES: usize = 1;
@@ -66,6 +68,7 @@ pub trait TaskAiProvider {
         messages: &[TaskPromptMessage],
         task: &ScheduledTask,
         execution_id: &str,
+        model: ChatModel,
     ) -> Result<TaskProviderReply, TaskProviderFailure<Self::Error>>;
 }
 
@@ -95,6 +98,7 @@ pub trait TaskBilling {
         task: &ScheduledTask,
         execution_id: &str,
         prompt: &[TaskPromptMessage],
+        model: ChatModel,
     ) -> Result<TaskReserveOutcome, Self::Error>;
 
     fn settle(
@@ -207,6 +211,8 @@ pub enum NativeTaskExecutorError {
     },
     #[error("scheduled-task delivery failed: {message}")]
     Delivery { message: String },
+    #[error("scheduled-task settings read failed: {message}")]
+    Settings { message: String },
     #[error("scheduled-task journal failed during {stage}: {message}")]
     Journal {
         stage: &'static str,
@@ -223,6 +229,9 @@ pub struct NativeTaskExecutor<Provider, Billing, Messenger, Journal, Diagnostics
     now: fn() -> i64,
     pending_poll_retries: HashMap<String, TaskExecutionState>,
     members: Option<Box<dyn TaskMemberFilter + Send>>,
+    /// Which model each chat picked. Without it every run uses the standard
+    /// one.
+    chat_models: Option<ChatModelSource>,
 }
 
 impl<Provider, Billing, Messenger, Journal, Diagnostics>
@@ -251,6 +260,7 @@ where
             now: current_unix_timestamp,
             pending_poll_retries: HashMap::new(),
             members: None,
+            chat_models: None,
         }
     }
 
@@ -259,6 +269,14 @@ where
     #[must_use]
     pub fn with_member_filter(mut self, members: Box<dyn TaskMemberFilter + Send>) -> Self {
         self.members = Some(members);
+        self
+    }
+
+    /// Reads the chat's model on each run, so a change also reaches the tasks
+    /// it already has.
+    #[must_use]
+    pub fn with_chat_models(mut self, models: ChatModelSource) -> Self {
+        self.chat_models = Some(models);
         self
     }
 
@@ -491,10 +509,17 @@ where
             return Ok(TaskExecutionDisposition::Complete);
         }
 
+        // Read once: the hold, the tools and every retry use the same model.
+        // A failed read stops the run, as another model means another provider.
+        let model = self
+            .chat_models
+            .as_ref()
+            .map_or(Ok(ChatModel::Standard), |models| models(chat_id))
+            .map_err(|message| NativeTaskExecutorError::Settings { message })?;
         let mut messages = build_task_messages(&task.text, &task.locale);
         match self
             .billing
-            .reserve(task, execution_id, &messages)
+            .reserve(task, execution_id, &messages, model)
             .map_err(|error| Self::billing_error("reserve", error))?
         {
             TaskReserveOutcome::Authorized => {}
@@ -511,7 +536,7 @@ where
         let mut empty_retries = 0_usize;
         let mut segments = Vec::new();
         loop {
-            let reply = match self.provider.complete(&messages, task, execution_id) {
+            let reply = match self.provider.complete(&messages, task, execution_id, model) {
                 Ok(reply) => reply,
                 Err(error) => {
                     let message = error.to_string();
@@ -763,6 +788,7 @@ mod tests {
     use bot_core::scheduled_tasks::{ScheduledTask, TaskId, TaskSchedule};
     use serde_json::{Value, json};
 
+    use bot_core::chat_model::ChatModel;
     use bot_core::polls::PollRequest;
 
     use super::{
@@ -778,6 +804,7 @@ mod tests {
         replies: VecDeque<Result<TaskProviderReply, TaskProviderFailure<&'static str>>>,
         prompts: Vec<Vec<TaskPromptMessage>>,
         execution_ids: Vec<String>,
+        models: Vec<ChatModel>,
     }
 
     impl TaskAiProvider for Provider {
@@ -788,7 +815,9 @@ mod tests {
             messages: &[TaskPromptMessage],
             _task: &ScheduledTask,
             execution_id: &str,
+            model: ChatModel,
         ) -> Result<TaskProviderReply, TaskProviderFailure<Self::Error>> {
+            self.models.push(model);
             self.prompts.push(messages.to_vec());
             self.execution_ids.push(execution_id.to_owned());
             self.replies.pop_front().unwrap_or(Ok(TaskProviderReply {
@@ -806,6 +835,7 @@ mod tests {
     struct Billing {
         reserve: VecDeque<Result<TaskReserveOutcome, &'static str>>,
         reserve_ids: Vec<String>,
+        models: Vec<ChatModel>,
         settlements: Vec<(String, Vec<Value>, &'static str)>,
         refunds: Vec<(String, &'static str)>,
         fail_settlement: bool,
@@ -820,7 +850,9 @@ mod tests {
             _task: &ScheduledTask,
             execution_id: &str,
             _prompt: &[TaskPromptMessage],
+            model: ChatModel,
         ) -> Result<TaskReserveOutcome, Self::Error> {
+            self.models.push(model);
             self.reserve_ids.push(execution_id.to_owned());
             self.reserve
                 .pop_front()
@@ -1040,6 +1072,70 @@ mod tests {
         assert_eq!(billing.reserve_ids, ["task123:1000"]);
         assert_eq!(billing.settlements[0].2, "task_success");
         assert_eq!(messenger.messages[0].1, "synthetic answer");
+    }
+
+    #[test]
+    fn a_run_keeps_one_model_when_the_chat_changes_it_midway() {
+        let empty = || {
+            Ok(TaskProviderReply {
+                poll: None,
+                text: String::new(),
+                fallback: false,
+                finish: false,
+                acted: false,
+                billing_segments: Vec::new(),
+            })
+        };
+        let provider = Provider {
+            replies: VecDeque::from([empty()]),
+            ..Provider::default()
+        };
+        let reads = std::sync::Mutex::new(VecDeque::from([
+            Ok(ChatModel::Uncensored),
+            Ok(ChatModel::Standard),
+        ]));
+        let mut executor = executor(provider, Billing::default(), Messenger::default())
+            .with_chat_models(Box::new(move |chat_id| {
+                assert_eq!(chat_id, "-100123");
+                let next = reads.lock().ok().and_then(|mut reads| reads.pop_front());
+                next.unwrap_or_else(|| Err("read too often".to_owned()))
+            }));
+        for execution_id in ["task123:1000", "task123:2000"] {
+            assert_eq!(
+                executor.execute(&task("es"), execution_id),
+                Ok(TaskExecutionDisposition::Complete)
+            );
+        }
+        let (provider, billing, ..) = executor.parts();
+        // The first run asks again after an empty reply.
+        assert_eq!(
+            provider.models,
+            [
+                ChatModel::Uncensored,
+                ChatModel::Uncensored,
+                ChatModel::Standard
+            ]
+        );
+        assert_eq!(billing.models, [ChatModel::Uncensored, ChatModel::Standard]);
+    }
+
+    #[test]
+    fn a_failed_model_read_stops_the_run_before_any_charge() {
+        let mut executor = executor(
+            Provider::default(),
+            Billing::default(),
+            Messenger::default(),
+        )
+        .with_chat_models(Box::new(|_| Err("synthetic outage".to_owned())));
+        let outcome = executor.execute(&task("es"), "task123:1000");
+        assert_eq!(
+            outcome.map_err(|error| error.to_string()),
+            Err("scheduled-task settings read failed: synthetic outage".to_owned())
+        );
+        let (provider, billing, messenger, _) = executor.parts();
+        assert!(provider.models.is_empty());
+        assert!(billing.models.is_empty());
+        assert!(messenger.messages.is_empty());
     }
 
     /// Ignores member 42 in the synthetic group.

@@ -1,11 +1,13 @@
 //! Typed blocking OpenRouter chat-completion boundary.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use bot_core::ai_pricing::add_costs;
 use bot_core::provider_pricing::{OPENROUTER_TRANSCRIPTION_MODEL, TokenPricing, VENICE_PROVIDER};
 use bot_core::provider_stream_policy::StreamToolCallFragment;
 use reqwest::blocking::Client;
@@ -979,11 +981,22 @@ pub struct ChatCompletion {
     pub usage: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     pub url: String,
     pub bearer_token: String,
     pub body: String,
+}
+
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HttpRequest")
+            .field("url", &self.url)
+            .field("bearer_token", &"[REDACTED]")
+            .field("body", &self.body)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1182,9 +1195,8 @@ where
 /// Venice reports a call's cost next to `usage` instead of in it, split by
 /// the balance that paid. A DIEM is worth one dollar.
 fn usage_with_cost(mut usage: Map<String, Value>, cost: &Value) -> Map<String, Value> {
-    let part = |currency: &str| cost.get(currency).and_then(Value::as_f64);
-    if let (Some(usd), Some(diem)) = (part("usd"), part("diem")) {
-        usage.insert("cost".to_owned(), json!(usd + diem));
+    if let Some(total) = add_costs(&cost["usd"], &cost["diem"]) {
+        usage.insert("cost".to_owned(), json!(total));
     }
     usage
 }
@@ -2970,11 +2982,25 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_of_a_request_hides_the_key() {
+        let request = HttpRequest {
+            url: "https://venice.example.test/chat/completions".to_owned(),
+            bearer_token: "synthetic-venice-key".to_owned(),
+            body: "{}".to_owned(),
+        };
+        assert_eq!(
+            format!("{request:?}"),
+            "HttpRequest { url: \"https://venice.example.test/chat/completions\", \
+             bearer_token: \"[REDACTED]\", body: \"{}\" }"
+        );
+    }
+
+    #[test]
     fn venice_replies_keep_their_cost_and_accept_null_fields() -> TestResult {
         for (cost, expected) in [
-            (json!({"usd": 0.00042, "diem": 0}), json!(0.00042)),
+            (json!({"usd": 0.00042, "diem": 0}), json!("0.00042")),
             // A balance in DIEM can run out halfway through a call.
-            (json!({"usd": 0.25, "diem": 0.5}), json!(0.75)),
+            (json!({"usd": 0.0001, "diem": 0.0002}), json!("0.0003")),
             (json!({"usd": 0.25}), json!(null)),
             (json!(null), json!(null)),
         ] {
