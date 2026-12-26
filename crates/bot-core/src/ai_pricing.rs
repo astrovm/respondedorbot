@@ -1121,8 +1121,8 @@ mod tests {
     #[test]
     fn a_cost_split_in_two_is_charged_to_the_exact_unit() -> Result<(), AiPricingError> {
         // US$0.0003 is 6 units. As floating-point numbers, the first parts add
-        // up to a little more, and the last ones have too many decimals to
-        // price next to another segment.
+        // up to a little more, and the sum of the last ones has too many
+        // decimals to price.
         for (left, right) in [
             (0.0001, 0.0002),
             (0.000_100_000_000_000_000_03, 0.000_199_999_999_999_999_97),
