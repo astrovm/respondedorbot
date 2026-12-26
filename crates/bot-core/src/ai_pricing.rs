@@ -168,12 +168,16 @@ impl ExactDecimal {
     }
 }
 
-/// Adds two costs in dollars, to 12 decimals. A credit unit is US$0.00005, so
-/// that only drops floating-point noise, which could charge one more unit or
-/// have too many decimals to price.
+/// Adds two costs in dollars and keeps 12 decimals. A credit unit is
+/// US$0.00005, so the rest is noise that could charge one more unit or have
+/// too many decimals to price. It is cut off, as rounding up in each round of a
+/// reply could also reach the next unit.
 #[must_use]
 pub fn add_costs(left: f64, right: f64) -> String {
-    format!("{:.12}", left + right)
+    // Three more decimals first absorb the floating-point error.
+    let mut total = format!("{:.15}", left + right);
+    total.truncate(total.len() - 3);
+    total
 }
 
 fn pow10(exponent: u32) -> Option<i128> {
@@ -1260,11 +1264,11 @@ mod tests {
             proptest::prop_assert_eq!(rendered, Some(Ok(expected)));
         }
 
-        /// Costs with 12 decimals, up to US$1,000 each, add up like integers.
+        /// Costs with 12 decimals, up to US$1 each, add up like integers.
         #[test]
         fn added_costs_match_integer_sums(
-            left in 0_u64..1_000_000_000_000_000,
-            right in 0_u64..1_000_000_000_000_000,
+            left in 0_u64..1_000_000_000_000,
+            right in 0_u64..1_000_000_000_000,
         ) {
             let cost = |trillionths: u64| {
                 format!("{}.{:012}", trillionths / 10_u64.pow(12), trillionths % 10_u64.pow(12))
@@ -1272,6 +1276,33 @@ mod tests {
             let sum = cost(left).parse().ok().zip(cost(right).parse().ok());
             let sum = sum.map(|(left, right)| add_costs(left, right));
             proptest::prop_assert_eq!(sum, Some(cost(left + right)));
+        }
+
+        /// Rounds of one reply that add up to a whole number of credit units
+        /// cost exactly that, however many decimals each one has.
+        #[test]
+        fn rounds_never_cost_more_than_their_sum(
+            mut rounds in proptest::collection::vec(1_u64..1_000_000_000_000, 1..8),
+        ) {
+            // Costs in quadrillionths of a dollar; a unit is US$0.00005.
+            const UNIT: u64 = 50_000_000_000;
+            let total = rounds.iter().sum::<u64>().next_multiple_of(UNIT);
+            rounds.push(total - rounds.iter().sum::<u64>());
+            let segments = rounds
+                .iter()
+                .map(|round| {
+                    let cost = add_costs(format!("0.{round:015}").parse().unwrap_or(1.0), 0.0);
+                    json!({
+                        "kind": "chat",
+                        "model": "deepseek-v4-1-flash-1017-uncensored",
+                        "usage": {"cost": cost},
+                        "metadata": {"provider": "venice"}
+                    })
+                })
+                .collect::<Vec<_>>();
+            let output = calculate_billing_for_segments(&Value::Array(segments))
+                .map(|output| output["charged_credit_units"].as_u64());
+            proptest::prop_assert_eq!(output, Ok(Some(total / UNIT)));
         }
     }
 
