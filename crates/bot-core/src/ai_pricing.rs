@@ -172,6 +172,10 @@ impl ExactDecimal {
 /// US$0.00005, so the rest is noise that could charge one more unit or have
 /// too many decimals to price. It is cut off, as rounding up in each round of a
 /// reply could also reach the next unit.
+///
+/// A Venice call costs from US$0.000000004, one cached token, to US$0.26, a
+/// full context. All 12 decimals are right up to a few dollars. From there to
+/// US$1,000 a part, the last one can be one lower but never higher.
 #[must_use]
 pub fn add_costs(left: f64, right: f64) -> String {
     // Three more decimals first absorb the floating-point error.
@@ -1276,6 +1280,22 @@ mod tests {
             let sum = cost(left).parse().ok().zip(cost(right).parse().ok());
             let sum = sum.map(|(left, right)| add_costs(left, right));
             proptest::prop_assert_eq!(sum, Some(cost(left + right)));
+        }
+
+        /// Up to US$1,000 each, the last decimal can be one lower, never higher.
+        #[test]
+        fn added_costs_never_exceed_integer_sums(
+            left in 0_u64..1_000_000_000_000_000,
+            right in 0_u64..1_000_000_000_000_000,
+        ) {
+            let cost = |trillionths: u64| {
+                format!("{}.{:012}", trillionths / 10_u64.pow(12), trillionths % 10_u64.pow(12))
+            };
+            let sum = cost(left).parse().ok().zip(cost(right).parse().ok());
+            let sum = sum.map(|(left, right)| add_costs(left, right));
+            let total = left + right;
+            let allowed = [Some(cost(total)), Some(cost(total.saturating_sub(1)))];
+            proptest::prop_assert!(allowed.contains(&sum), "{sum:?} for {allowed:?}");
         }
 
         /// Rounds of one reply that add up to a whole number of credit units
