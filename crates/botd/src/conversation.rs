@@ -6202,6 +6202,12 @@ mod tests {
         )
     }
 
+    /// A catalog nobody answers: the standard model has no price then, so a
+    /// turn only works if every hold is sized for the uncensored one.
+    fn unreachable_catalog() -> Arc<OpenRouterPricingCache> {
+        Arc::new(OpenRouterPricingCache::new("synthetic-key", "not-a-url").must())
+    }
+
     fn uncensored_input() -> AiConversationInput {
         AiConversationInput {
             chat_model: ChatModel::Uncensored,
@@ -6211,7 +6217,8 @@ mod tests {
 
     #[test]
     fn a_chat_that_picked_the_uncensored_model_is_answered_and_billed_with_it() {
-        let mut service = uncensored_conversation(vec![Ok(venice_round("uncensored"))]);
+        let mut service = uncensored_conversation(vec![Ok(venice_round("uncensored"))])
+            .with_openrouter_pricing(unreachable_catalog());
         let (text, completion_id, _) = pending(reply(service.prepare(uncensored_input())));
         assert_eq!(text, "uncensored");
         assert!(service.provider.prompts.borrow().is_empty());
@@ -6245,7 +6252,8 @@ mod tests {
 
     #[test]
     fn summaries_use_the_model_the_chat_picked() {
-        let mut service = uncensored_conversation(vec![Ok(venice_round("- uncensored item"))]);
+        let mut service = uncensored_conversation(vec![Ok(venice_round("- uncensored item"))])
+            .with_openrouter_pricing(unreachable_catalog());
         let (text, completion_id, _) = pending(command_reply(
             service.prepare_summary_command_streaming(uncensored_input(), &mut ignore_token),
         ));

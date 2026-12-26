@@ -1260,6 +1260,31 @@ mod tests {
     }
 
     #[test]
+    fn only_openrouter_calls_with_unknown_usage_wait_for_their_cost() {
+        let usage = Map::from_iter([("cost".to_owned(), json!(0.000_1))]);
+        for (gateway, usage, interrupted, pending) in [
+            (super::ChatGateway::OpenRouter, usage.clone(), false, false),
+            (super::ChatGateway::OpenRouter, usage.clone(), true, true),
+            (super::ChatGateway::OpenRouter, Map::new(), false, true),
+            (super::ChatGateway::Venice, usage, true, false),
+            (super::ChatGateway::Venice, Map::new(), false, false),
+        ] {
+            let metadata = super::ProviderRoundMetadata {
+                generation_id: Some("generation-9".to_owned()),
+                ..super::ProviderRoundMetadata::default()
+            };
+            let segment =
+                super::provider_segment(gateway, "requested/model", metadata, usage, interrupted)
+                    .unwrap_or(Value::Null);
+            assert_eq!(
+                segment["metadata"]["provider_usage_pending"] == true,
+                pending,
+                "{segment}"
+            );
+        }
+    }
+
+    #[test]
     fn segments_without_a_resolved_model_are_billed_to_the_requested_model() {
         let metadata = super::ProviderRoundMetadata {
             generation_id: Some("generation-9".to_owned()),
