@@ -168,12 +168,12 @@ impl ExactDecimal {
     }
 }
 
-/// Adds two costs exactly. A floating-point sum can land just above a credit
-/// unit and charge one more.
+/// Adds two costs in dollars, to 12 decimals. A credit unit is US$0.00005, so
+/// that only drops floating-point noise, which could charge one more unit or
+/// have too many decimals to price.
 #[must_use]
-pub fn add_costs(left: &Value, right: &Value) -> Option<String> {
-    let total = ExactDecimal::parse(left)?.add(ExactDecimal::parse(right)?);
-    total.and_then(ExactDecimal::fixed_string).ok()
+pub fn add_costs(left: f64, right: f64) -> String {
+    format!("{:.12}", left + right)
 }
 
 fn pow10(exponent: u32) -> Option<i128> {
@@ -1116,21 +1116,32 @@ mod tests {
 
     #[test]
     fn a_cost_split_in_two_is_charged_to_the_exact_unit() -> Result<(), AiPricingError> {
-        // US$0.0003 is 6 units, but as floating-point numbers the parts add up
-        // to 0.00030000000000000003.
-        let cost = add_costs(&json!(0.0001), &json!(0.0002));
-        assert_eq!(cost.as_deref(), Some("0.0003"));
-        let output = calculate_billing_for_segments(&json!([{
-            "kind": "chat",
-            "model": "deepseek-v4-1-flash-1017-uncensored",
-            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "cost": cost},
-            "metadata": {"provider": "venice"}
-        }]))?;
-        assert_eq!(output["charged_credit_units"], 6);
-        assert_eq!(add_costs(&json!(0.5), &json!(null)), None);
-        assert_eq!(add_costs(&json!(null), &json!(0.5)), None);
-        // Too many digits to add exactly.
-        assert_eq!(add_costs(&json!(1), &json!(1e-60)), None);
+        // US$0.0003 is 6 units. As floating-point numbers, the first parts add
+        // up to a little more, and the last ones have too many decimals to
+        // price next to another segment.
+        for (left, right) in [
+            (0.0001, 0.0002),
+            (0.000_100_000_000_000_000_03, 0.000_199_999_999_999_999_97),
+            (1.355_252_715_606_880_5e-20, 0.0003),
+        ] {
+            let cost = add_costs(left, right);
+            assert_eq!(cost, "0.000300000000");
+            let output = calculate_billing_for_segments(&json!([
+                {
+                    "kind": "chat",
+                    "model": "deepseek-v4-1-flash-1017-uncensored",
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 10, "cost": cost},
+                    "metadata": {"provider": "venice"}
+                },
+                {
+                    "kind": "chat",
+                    "model": "deepseek/deepseek-v4.1-flash-1017",
+                    "usage": {"cost": 0.0017},
+                    "metadata": {"provider": "openrouter"}
+                }
+            ]))?;
+            assert_eq!(output["charged_credit_units"], 6 + 34);
+        }
         Ok(())
     }
 
@@ -1249,19 +1260,18 @@ mod tests {
             proptest::prop_assert_eq!(rendered, Some(Ok(expected)));
         }
 
-        /// Costs in billionths of a dollar add up like the integers they are.
+        /// Costs with 12 decimals, up to US$1,000 each, add up like integers.
         #[test]
         fn added_costs_match_integer_sums(
-            left in 0_u32..1_000_000_000,
-            right in 0_u32..1_000_000_000,
+            left in 0_u64..1_000_000_000_000_000,
+            right in 0_u64..1_000_000_000_000_000,
         ) {
-            let cost = |billionths: u32| json!(f64::from(billionths) / 1e9);
-            let sum = add_costs(&cost(left), &cost(right));
-            let sum = sum.as_deref().and_then(ExactDecimal::parse_str);
-            let billionths = sum
-                .and_then(|sum| sum.multiply_integer(1_000_000_000).ok())
-                .and_then(|sum| sum.floor_i64().ok());
-            proptest::prop_assert_eq!(billionths, Some(i64::from(left) + i64::from(right)));
+            let cost = |trillionths: u64| {
+                format!("{}.{:012}", trillionths / 10_u64.pow(12), trillionths % 10_u64.pow(12))
+            };
+            let sum = cost(left).parse().ok().zip(cost(right).parse().ok());
+            let sum = sum.map(|(left, right)| add_costs(left, right));
+            proptest::prop_assert_eq!(sum, Some(cost(left + right)));
         }
     }
 

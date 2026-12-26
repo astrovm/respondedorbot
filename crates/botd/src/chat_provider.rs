@@ -1203,7 +1203,7 @@ mod tests {
             Some(json!({
                 "kind": "chat",
                 "model": "deepseek-v4-1-flash-1017-uncensored",
-                "usage": {"prompt_tokens": 612, "completion_tokens": 146, "cost": "0.0002"},
+                "usage": {"prompt_tokens": 612, "completion_tokens": 146, "cost": "0.000200000000"},
                 "source": "venice",
                 "metadata": {
                     "provider": "venice",

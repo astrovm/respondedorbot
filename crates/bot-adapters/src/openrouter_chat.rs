@@ -1195,8 +1195,9 @@ where
 /// Venice reports a call's cost next to `usage` instead of in it, split by
 /// the balance that paid. A DIEM is worth one dollar.
 fn usage_with_cost(mut usage: Map<String, Value>, cost: &Value) -> Map<String, Value> {
-    if let Some(total) = add_costs(&cost["usd"], &cost["diem"]) {
-        usage.insert("cost".to_owned(), json!(total));
+    let part = |currency: &str| cost.get(currency).and_then(Value::as_f64);
+    if let Some((usd, diem)) = part("usd").zip(part("diem")) {
+        usage.insert("cost".to_owned(), json!(add_costs(usd, diem)));
     }
     usage
 }
@@ -2998,9 +2999,12 @@ mod tests {
     #[test]
     fn venice_replies_keep_their_cost_and_accept_null_fields() -> TestResult {
         for (cost, expected) in [
-            (json!({"usd": 0.00042, "diem": 0}), json!("0.00042")),
+            (json!({"usd": 0.00042, "diem": 0}), json!("0.000420000000")),
             // A balance in DIEM can run out halfway through a call.
-            (json!({"usd": 0.0001, "diem": 0.0002}), json!("0.0003")),
+            (
+                json!({"usd": 0.0001, "diem": 0.0002}),
+                json!("0.000300000000"),
+            ),
             (json!({"usd": 0.25}), json!(null)),
             (json!(null), json!(null)),
         ] {
