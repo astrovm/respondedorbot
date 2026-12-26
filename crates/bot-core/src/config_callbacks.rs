@@ -3,6 +3,7 @@
 use num_bigint::BigInt;
 
 use crate::chat_config::ChatConfig;
+use crate::chat_model::ChatModel;
 use crate::config_command::{TIMEZONE_OFFSET_MAX, TIMEZONE_OFFSET_MIN};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -37,6 +38,7 @@ pub enum ConfigCallbackEvaluation {
     SetTimezone(i64),
     SetCreditlessLimit(i64),
     SetGroupPaysFirst(bool),
+    SetModel(ChatModel),
 }
 
 pub enum ConfigCallbackDiagnostic {
@@ -112,6 +114,10 @@ pub fn evaluate_config_callback(input: &ConfigCallbackInput) -> ConfigCallbackEv
         ("creditless", _) => evaluate_creditless(input),
         ("payer", "group") => ConfigCallbackEvaluation::SetGroupPaysFirst(true),
         ("payer", "members") => ConfigCallbackEvaluation::SetGroupPaysFirst(false),
+        ("model", key) => ChatModel::from_key(key).map_or(
+            ConfigCallbackEvaluation::NoChange,
+            ConfigCallbackEvaluation::SetModel,
+        ),
         (action, value) => toggle_field(action).zip(input.current_toggle).map_or(
             ConfigCallbackEvaluation::NoChange,
             |(field, current)| ConfigCallbackEvaluation::SetToggle {
@@ -234,6 +240,10 @@ pub fn plan_config_callback(
             config.group_pays_first = value;
             None
         }
+        ConfigCallbackEvaluation::SetModel(value) => {
+            config.ai_model = value;
+            None
+        }
     };
     (
         ConfigCallbackOutcome::Render {
@@ -251,6 +261,7 @@ mod tests {
         ConfigCallbackOutcome, ToggleField, evaluate_config_callback, plan_config_callback,
     };
     use crate::chat_config::ChatConfig;
+    use crate::chat_model::ChatModel;
     use crate::config_command::TIMEZONE_OFFSET_MAX;
 
     fn input(action: &str, value: &str) -> ConfigCallbackInput {
@@ -594,6 +605,26 @@ mod tests {
     }
 
     #[test]
+    fn model_callbacks_pick_a_model_and_ignore_unknown_ones() {
+        let standard = ChatConfig::default();
+        let uncensored = ChatConfig {
+            ai_model: ChatModel::Uncensored,
+            ..standard.clone()
+        };
+        for (data, current, expected, changed) in [
+            ("cfg:model:uncensored", &standard, &uncensored, true),
+            ("cfg:model:standard", &uncensored, &standard, true),
+            ("cfg:model:other", &uncensored, &uncensored, false),
+            ("cfg:model:toggle", &standard, &standard, false),
+        ] {
+            assert!(
+                render_matches(plan_config_callback(data, current), expected, changed, None),
+                "{data}"
+            );
+        }
+    }
+
+    #[test]
     fn derived_traits_cover_every_callback_outcome_shape() {
         let input = input("random", "toggle");
         assert_eq!(input.clone(), input);
@@ -613,6 +644,7 @@ mod tests {
             ConfigCallbackEvaluation::SetTimezone(2),
             ConfigCallbackEvaluation::SetCreditlessLimit(7),
             ConfigCallbackEvaluation::SetGroupPaysFirst(true),
+            ConfigCallbackEvaluation::SetModel(ChatModel::Uncensored),
         ];
         for evaluation in evaluations {
             assert_eq!(evaluation.clone(), evaluation);

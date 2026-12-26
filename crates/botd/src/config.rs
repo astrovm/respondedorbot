@@ -49,6 +49,8 @@ pub struct ProductionConfig {
     giphy_api_key: Option<String>,
     openrouter_api_key: String,
     pub openrouter_base_url: Option<String>,
+    venice_api_key: Option<String>,
+    pub venice_base_url: String,
     firecrawl_api_key: Option<String>,
     supadata_api_key: Option<String>,
     apify_api_key: Option<String>,
@@ -121,6 +123,8 @@ impl fmt::Debug for ProductionConfig {
             .field("coinmarketcap_configured", &true)
             .field("giphy_configured", &self.giphy_api_key.is_some())
             .field("openrouter_configured", &true)
+            .field("venice_configured", &self.venice_api_key.is_some())
+            .field("venice_base_url", &self.venice_base_url)
             .field("firecrawl_configured", &self.firecrawl_api_key.is_some())
             .field("supadata_configured", &self.supadata_api_key.is_some())
             .field("apify_configured", &self.apify_api_key.is_some())
@@ -449,6 +453,10 @@ impl ProductionConfig {
             giphy_api_key: optional_trimmed(&lookup, "GIPHY_API_KEY"),
             openrouter_api_key,
             openrouter_base_url: optional_trimmed(&lookup, "OPENROUTER_BASE_URL"),
+            venice_api_key: optional_trimmed(&lookup, "VENICE_API_KEY"),
+            venice_base_url: optional_trimmed(&lookup, "VENICE_BASE_URL").unwrap_or_else(|| {
+                bot_adapters::openrouter_chat::DEFAULT_VENICE_BASE_URL.to_owned()
+            }),
             firecrawl_api_key: optional_trimmed(&lookup, "FIRECRAWL_API_KEY"),
             supadata_api_key: optional_trimmed(&lookup, "SUPADATA_API_KEY"),
             apify_api_key: optional_trimmed(&lookup, "APIFY_API_KEY"),
@@ -481,6 +489,12 @@ impl ProductionConfig {
     #[must_use]
     pub fn openrouter_api_key(&self) -> &str {
         &self.openrouter_api_key
+    }
+
+    /// The uncensored model is offered only when this key is set.
+    #[must_use]
+    pub fn venice_api_key(&self) -> Option<&str> {
+        self.venice_api_key.as_deref()
     }
 
     #[must_use]
@@ -885,6 +899,7 @@ mod tests {
                 ("COINMARKETCAP_KEY", "cmc-secret"),
                 ("GIPHY_API_KEY", "giphy-secret"),
                 ("OPENROUTER_API_KEY", "openrouter-secret"),
+                ("VENICE_API_KEY", "venice-secret"),
                 ("FIRECRAWL_API_KEY", "firecrawl-secret"),
                 ("SUPADATA_API_KEY", "supadata-secret"),
                 ("APIFY_API_KEY", "apify-secret"),
@@ -908,6 +923,9 @@ mod tests {
         assert_eq!(config.reconciliation_settings.stale_seconds, 30);
         let debug = format!("{config:?}");
         assert!(debug.contains("opennode_configured: true"));
+        assert!(debug.contains("venice_configured: true"));
+        assert_eq!(config.venice_api_key(), Some("venice-secret"));
+        assert_eq!(config.venice_base_url, "https://api.venice.ai/api/v1");
         assert!(debug.contains("bot_name: \"test_bot\""));
         for secret in [
             "opennode-secret",
@@ -917,6 +935,7 @@ mod tests {
             "cmc-secret",
             "giphy-secret",
             "openrouter-secret",
+            "venice-secret",
             "firecrawl-secret",
             "supadata-secret",
             "apify-secret",
@@ -960,6 +979,25 @@ mod tests {
             )),
             Ok((60, 3_600))
         );
+    }
+
+    #[test]
+    fn venice_is_optional_and_its_address_can_change() -> crate::test_env::TestResult {
+        let base = [
+            ("TELEGRAM_TOKEN", "token"),
+            ("TELEGRAM_USERNAME", "bot"),
+            ("DATABASE_URL", SYNTHETIC_DATABASE_URL),
+            ("COINMARKETCAP_KEY", "cmc"),
+            ("OPENROUTER_API_KEY", "openrouter"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            production(&[&base[..], extra].concat(), Some("prompt"))
+        };
+        assert_eq!(with(&[])?.venice_api_key(), None);
+        assert_eq!(with(&[("VENICE_API_KEY", "  ")])?.venice_api_key(), None);
+        let local = with(&[("VENICE_BASE_URL", " http://127.0.0.1:9/api/v1 ")])?;
+        assert_eq!(local.venice_base_url, "http://127.0.0.1:9/api/v1");
+        Ok(())
     }
 
     #[test]

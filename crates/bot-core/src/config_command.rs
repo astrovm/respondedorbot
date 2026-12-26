@@ -1,6 +1,7 @@
 //! Typed rendering and action planning for chat configuration.
 
 use crate::chat_config::ChatConfig;
+use crate::chat_model::ChatModel;
 use crate::command_parsing::parse_command;
 use crate::locale::Locale;
 use crate::menu_ui::{back, button, close, localized};
@@ -11,6 +12,21 @@ use crate::telegram_input::{ChatId, MessageId};
 
 pub const TIMEZONE_OFFSET_MIN: i64 = -12;
 pub const TIMEZONE_OFFSET_MAX: i64 = 14;
+
+/// Where the settings menu is shown and what the bot can offer in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfigMenu {
+    pub is_group: bool,
+    /// The bot can reach the uncensored model, so there is one to pick.
+    pub uncensored_model: bool,
+}
+
+impl ConfigMenu {
+    /// Whether this menu has the page at `index` of [`PAGES`].
+    fn has_page(self, index: usize) -> bool {
+        (self.is_group || index < PRIVATE_PAGES) && (self.uncensored_model || index != MODEL_PAGE)
+    }
+}
 
 #[must_use]
 pub fn offset_text(offset: i64) -> String {
@@ -75,6 +91,14 @@ fn payer_text(group_pays_first: bool, locale: Locale) -> &'static str {
     }
 }
 
+fn model_text(model: ChatModel, locale: Locale) -> &'static str {
+    match model {
+        ChatModel::Standard => localized(locale, "Normal", "Standard"),
+        ChatModel::Uncensored => localized(locale, "Sin censura", "Uncensored"),
+    }
+}
+
+/// The options of every page, in the order of [`PAGES`].
 fn render_config_keyboard(
     config: &ChatConfig,
     locale: Locale,
@@ -135,6 +159,15 @@ fn render_config_keyboard(
                 ),
             ),
         ],
+        ChatModel::ALL
+            .into_iter()
+            .map(|model| {
+                button(
+                    selected_label(config.ai_model == model, model_text(model, locale)),
+                    format!("cfg:model:{}", model.key()),
+                )
+            })
+            .collect(),
     ];
     if is_group {
         rows.push(toggle_buttons("random", config.ai_random_replies, locale));
@@ -175,14 +208,16 @@ fn render_config_keyboard(
 }
 
 /// The first `PRIVATE_PAGES` pages also exist in private chats.
-const PRIVATE_PAGES: usize = 5;
+const PRIVATE_PAGES: usize = 6;
+const MODEL_PAGE: usize = 5;
 
-const PAGES: [&str; 10] = [
+const PAGES: [&str; 11] = [
     "language",
     "link",
     "followups",
     "answerlinks",
     "timezone",
+    "model",
     "random",
     "payer",
     "creditless",
@@ -190,7 +225,7 @@ const PAGES: [&str; 10] = [
     "answermedia",
 ];
 
-fn titles(locale: Locale) -> [&'static str; 10] {
+fn titles(locale: Locale) -> [&'static str; 11] {
     match locale {
         Locale::Es => [
             "Idioma",
@@ -198,6 +233,7 @@ fn titles(locale: Locale) -> [&'static str; 10] {
             "Seguir conversaciones",
             "Contestar replies a links",
             "Zona horaria",
+            "Modelo de IA",
             "Respuestas random",
             "Quién paga primero",
             "Mensajes por hora con créditos del grupo",
@@ -210,6 +246,7 @@ fn titles(locale: Locale) -> [&'static str; 10] {
             "Follow conversations",
             "Answer replies to links",
             "Timezone",
+            "AI model",
             "Random replies",
             "Who pays first",
             "Messages per hour on group credits",
@@ -219,7 +256,7 @@ fn titles(locale: Locale) -> [&'static str; 10] {
     }
 }
 
-fn descriptions(locale: Locale) -> [&'static str; 10] {
+fn descriptions(locale: Locale) -> [&'static str; 11] {
     match locale {
         Locale::Es => [
             "El idioma de mis mensajes, menús y respuestas.",
@@ -227,6 +264,7 @@ fn descriptions(locale: Locale) -> [&'static str; 10] {
             "Si respondés a una respuesta mía de un comando, sigo la conversación sin que tengas que usar /ask.",
             "Si alguien responde a un link que arreglé, lo tomo como una pregunta para mí.\n\n• Activado: contesto.\n• Desactivado: lo ignoro.",
             "La hora que uso para tareas, recordatorios y fechas.",
+            "Qué modelo escribe mis respuestas, los resúmenes y las tareas programadas.\n\n• Normal: DeepSeek.\n• Sin censura: DeepSeek sin filtros, a través de Venice. Puede decir cosas ofensivas o para adultos.",
             "De vez en cuando me meto en la charla del grupo aunque nadie me llame.",
             "Quién paga los mensajes de IA de alguien que tiene créditos propios.\n\n• Grupo: paga el grupo hasta el límite por hora, después sus créditos.\n• Cada uno: paga con sus créditos, y el grupo cuando no le alcanzan.",
             "Cuántos mensajes de IA por hora puede usar cada persona con los créditos del grupo.\n\n0 = nadie, ∞ = sin límite",
@@ -239,6 +277,7 @@ fn descriptions(locale: Locale) -> [&'static str; 10] {
             "When you reply to one of my command answers, I keep the conversation going without /ask.",
             "When someone replies to a link I fixed, I treat it as a question for me.\n\n• On: I answer.\n• Off: I ignore it.",
             "The time I use for tasks, reminders and dates.",
+            "Which model writes my replies, summaries and scheduled tasks.\n\n• Standard: DeepSeek.\n• Uncensored: DeepSeek without filters, through Venice. It may say offensive or adult things.",
             "Every now and then I join the group conversation without being called.",
             "Who pays for the AI messages of someone with their own credits.\n\n• Group: the group pays up to the hourly limit, then their credits.\n• Members: they pay with their credits, and the group when theirs run out.",
             "How many AI messages per hour each person can use from the group credits.\n\n0 = nobody, ∞ = no limit",
@@ -252,16 +291,16 @@ fn descriptions(locale: Locale) -> [&'static str; 10] {
 pub fn render_config(
     config: &ChatConfig,
     locale: Locale,
-    is_group: bool,
+    menu: ConfigMenu,
 ) -> (String, InlineKeyboardMarkup) {
-    render_config_page(config, locale, is_group, "home")
+    render_config_page(config, locale, menu, "home")
 }
 
 #[must_use]
 pub fn render_config_page(
     config: &ChatConfig,
     locale: Locale,
-    is_group: bool,
+    menu: ConfigMenu,
     page: &str,
 ) -> (String, InlineKeyboardMarkup) {
     if page == "help" {
@@ -284,10 +323,10 @@ pub fn render_config_page(
     let index = PAGES
         .iter()
         .position(|name| *name == page)
-        .filter(|index| is_group || *index < PRIVATE_PAGES);
+        .filter(|index| menu.has_page(*index));
     if let Some(index) = index {
         let descriptions = descriptions(locale);
-        let options = render_config_keyboard(config, locale, is_group)
+        let options = render_config_keyboard(config, locale, menu.is_group)
             .inline_keyboard
             .remove(index);
         let mut rows = if index == 1 {
@@ -317,13 +356,15 @@ pub fn render_config_page(
         on_off_text(config.ai_command_followups, locale).to_owned(),
         on_off_text(!config.ignore_link_fix_followups, locale).to_owned(),
         offset_text(config.timezone_offset),
+        model_text(config.ai_model, locale).to_owned(),
         on_off_text(config.ai_random_replies, locale).to_owned(),
         payer_text(config.group_pays_first, locale).to_owned(),
         creditless_text(config.creditless_user_hourly_limit),
         on_off_text(config.group_pays_tasks, locale).to_owned(),
         on_off_text(!config.ignore_media_replies, locale).to_owned(),
     ];
-    let mut rows = (0..if is_group { PAGES.len() } else { PRIVATE_PAGES })
+    let mut rows = (0..PAGES.len())
+        .filter(|index| menu.has_page(*index))
         .map(|i| {
             vec![button(
                 format!("{}: {}", names[i], values[i]),
@@ -336,7 +377,7 @@ pub fn render_config_page(
         close(locale, "cfg:page:close"),
     ]);
     (
-        if is_group {
+        if menu.is_group {
             localized(locale, "Configuración del grupo", "Group settings")
         } else {
             localized(locale, "Configuración", "Settings")
@@ -356,7 +397,7 @@ pub fn plan_config_command(
     bot_name: &str,
     locale: Locale,
     config: &ChatConfig,
-    is_group: bool,
+    menu: ConfigMenu,
 ) -> Option<TelegramAction> {
     let parsed = parse_command(message_text, bot_name);
     if !matches!(
@@ -365,7 +406,7 @@ pub fn plan_config_command(
     ) {
         return None;
     }
-    let (text, reply_markup) = render_config(config, locale, is_group);
+    let (text, reply_markup) = render_config(config, locale, menu);
     let mut message = SendMessage::new(chat_id, &text);
     message.reply_to_message_id = Some(message_id);
     message.reply_markup = Some(reply_markup);
@@ -376,14 +417,35 @@ pub fn plan_config_command(
 mod tests {
     use super::*;
 
+    const GROUP: ConfigMenu = ConfigMenu {
+        is_group: true,
+        uncensored_model: false,
+    };
+    const PRIVATE: ConfigMenu = ConfigMenu {
+        is_group: false,
+        uncensored_model: false,
+    };
+
+    const fn with_models(menu: ConfigMenu) -> ConfigMenu {
+        ConfigMenu {
+            uncensored_model: true,
+            ..menu
+        }
+    }
+
     #[test]
     fn home_is_compact_and_shows_current_values_only_in_buttons() {
         for locale in [Locale::Es, Locale::En] {
-            for group in [false, true] {
-                let (text, keyboard) = render_config(&ChatConfig::default(), locale, group);
+            for (menu, rows) in [
+                (PRIVATE, 6),
+                (GROUP, 11),
+                (with_models(PRIVATE), 7),
+                (with_models(GROUP), 12),
+            ] {
+                let (text, keyboard) = render_config(&ChatConfig::default(), locale, menu);
                 assert!(text.lines().count() <= 3);
                 assert!(!text.contains("UTC"));
-                assert_eq!(keyboard.inline_keyboard.len(), if group { 11 } else { 6 });
+                assert_eq!(keyboard.inline_keyboard.len(), rows);
                 assert!(keyboard.inline_keyboard[4][0].text.contains("UTC-3"));
                 assert_eq!(
                     keyboard.inline_keyboard[0][0].callback_data.as_deref(),
@@ -395,12 +457,16 @@ mod tests {
                         .as_deref(),
                     Some("cfg:page:close")
                 );
-                for page in PAGES
-                    .iter()
-                    .take(if group { PAGES.len() } else { PRIVATE_PAGES })
-                {
+                for row in &keyboard.inline_keyboard[..rows - 1] {
+                    let page = row[0]
+                        .callback_data
+                        .as_deref()
+                        .and_then(|data| data.strip_prefix("cfg:page:"))
+                        .unwrap_or_default();
                     let (detail, keyboard) =
-                        render_config_page(&ChatConfig::default(), locale, group, page);
+                        render_config_page(&ChatConfig::default(), locale, menu, page);
+                    let title = detail.lines().next().unwrap_or_default();
+                    assert!(row[0].text.starts_with(&format!("{title}: ")), "{page}");
                     assert!(!detail.contains("Elegí"));
                     assert!(
                         keyboard
@@ -434,13 +500,13 @@ mod tests {
                 creditless_user_hourly_limit: 0,
                 ..ChatConfig::default()
             };
-            let (_, page) = render_config_page(&config, Locale::En, true, "link");
+            let (_, page) = render_config_page(&config, Locale::En, GROUP, "link");
             assert!(
                 texts(&page).iter().any(|text| text == selected),
                 "{mode}: {:?}",
                 texts(&page)
             );
-            let (_, home) = render_config(&config, Locale::En, true);
+            let (_, home) = render_config(&config, Locale::En, GROUP);
             assert!(
                 home.inline_keyboard[1][0]
                     .text
@@ -464,20 +530,20 @@ mod tests {
             creditless_user_hourly_limit: -1,
             ..ChatConfig::default()
         };
-        let (_, links) = render_config_page(&config, Locale::En, true, "link");
+        let (_, links) = render_config_page(&config, Locale::En, GROUP, "link");
         assert!(links.inline_keyboard[1][0].text.starts_with("✓"));
-        let (_, timezone) = render_config_page(&config, Locale::En, true, "timezone");
+        let (_, timezone) = render_config_page(&config, Locale::En, GROUP, "timezone");
         assert_eq!(
             timezone.inline_keyboard[0][2].callback_data.as_deref(),
             Some("cfg:timezone:14")
         );
-        let (_, home) = render_config(&config, Locale::En, true);
+        let (_, home) = render_config(&config, Locale::En, GROUP);
         assert!(home.inline_keyboard[7][0].text.ends_with('∞'));
         let config = ChatConfig {
             timezone_offset: TIMEZONE_OFFSET_MIN,
             ..config
         };
-        let (_, timezone) = render_config_page(&config, Locale::Es, false, "timezone");
+        let (_, timezone) = render_config_page(&config, Locale::Es, PRIVATE, "timezone");
         assert_eq!(
             timezone.inline_keyboard[0][0].callback_data.as_deref(),
             Some("cfg:timezone:-12")
@@ -504,12 +570,12 @@ mod tests {
                 group_pays_first,
                 ..ChatConfig::default()
             };
-            let (text, page) = render_config_page(&config, Locale::En, true, "payer");
+            let (text, page) = render_config_page(&config, Locale::En, GROUP, "payer");
             assert_eq!(
                 text,
                 "Who pays first\n\nWho pays for the AI messages of someone with their own credits.\n\n• Group: the group pays up to the hourly limit, then their credits.\n• Members: they pay with their credits, and the group when theirs run out."
             );
-            let (spanish, _) = render_config_page(&config, Locale::Es, true, "payer");
+            let (spanish, _) = render_config_page(&config, Locale::Es, GROUP, "payer");
             assert!(spanish.starts_with("Quién paga primero\n\nQuién paga los mensajes de IA"));
             let options = &page.inline_keyboard[0];
             assert_eq!(
@@ -522,7 +588,7 @@ mod tests {
             assert!(options[selected].text.starts_with('✓'));
             assert!(!options[1 - selected].text.starts_with('✓'));
             for (locale, label) in [(Locale::Es, es), (Locale::En, en)] {
-                let (_, home) = render_config(&config, locale, true);
+                let (_, home) = render_config(&config, locale, GROUP);
                 assert_eq!(home.inline_keyboard[6][0].text, label);
             }
         }
@@ -548,9 +614,9 @@ mod tests {
                 ignore_media_replies,
                 ..ChatConfig::default()
             };
-            let (text, page) = render_config_page(&config, Locale::En, true, "answermedia");
+            let (text, page) = render_config_page(&config, Locale::En, GROUP, "answermedia");
             assert!(text.starts_with("Answer media-only replies\n\nWhen someone replies to me"));
-            let (spanish, _) = render_config_page(&config, Locale::Es, true, "answermedia");
+            let (spanish, _) = render_config_page(&config, Locale::Es, GROUP, "answermedia");
             assert!(spanish.starts_with("Contestar replies con solo multimedia\n\nSi alguien me"));
             let options = &page.inline_keyboard[0];
             assert_eq!(
@@ -563,7 +629,7 @@ mod tests {
             assert!(options[selected].text.starts_with('✓'));
             assert!(!options[1 - selected].text.starts_with('✓'));
             for (locale, label) in [(Locale::Es, es), (Locale::En, en)] {
-                let (_, home) = render_config(&config, locale, true);
+                let (_, home) = render_config(&config, locale, GROUP);
                 assert_eq!(home.inline_keyboard[9][0].text, label);
             }
         }
@@ -579,13 +645,13 @@ mod tests {
                 ignore_link_fix_followups: ignore,
                 ..ChatConfig::default()
             };
-            let (_, page) = render_config_page(&config, Locale::En, false, "answerlinks");
+            let (_, page) = render_config_page(&config, Locale::En, PRIVATE, "answerlinks");
             assert!(page.inline_keyboard[0][selected].text.starts_with('✓'));
             assert_eq!(
                 page.inline_keyboard[0][0].callback_data.as_deref(),
                 Some("cfg:answerlinks:on")
             );
-            let (_, home) = render_config(&config, Locale::En, false);
+            let (_, home) = render_config(&config, Locale::En, PRIVATE);
             assert_eq!(home.inline_keyboard[3][0].text, label);
         }
     }
@@ -610,9 +676,9 @@ mod tests {
                 group_pays_tasks,
                 ..ChatConfig::default()
             };
-            let (text, page) = render_config_page(&config, Locale::En, true, "grouptasks");
+            let (text, page) = render_config_page(&config, Locale::En, GROUP, "grouptasks");
             assert!(text.starts_with("Tasks on group credits\n\nWhen on, scheduled tasks"));
-            let (spanish, _) = render_config_page(&config, Locale::Es, true, "grouptasks");
+            let (spanish, _) = render_config_page(&config, Locale::Es, GROUP, "grouptasks");
             assert!(spanish.starts_with("Tareas con créditos del grupo\n\nSi está activado"));
             let options = &page.inline_keyboard[0];
             assert_eq!(
@@ -624,7 +690,7 @@ mod tests {
             );
             assert!(options[selected].text.starts_with('✓'));
             for (locale, label) in [(Locale::Es, es), (Locale::En, en)] {
-                let (_, home) = render_config(&config, locale, true);
+                let (_, home) = render_config(&config, locale, GROUP);
                 assert_eq!(home.inline_keyboard[8][0].text, label);
             }
         }
@@ -641,18 +707,88 @@ mod tests {
                 language: language.to_owned(),
                 ..ChatConfig::default()
             };
-            let (_, page) = render_config_page(&config, Locale::Es, false, "language");
+            let (_, page) = render_config_page(&config, Locale::Es, PRIVATE, "language");
             let options = &page.inline_keyboard[0];
             assert_eq!(
                 options[2].callback_data.as_deref(),
                 Some("cfg:language:auto")
             );
             assert!(options[selected].text.starts_with('✓'));
-            let (_, home) = render_config(&config, Locale::Es, false);
+            let (_, home) = render_config(&config, Locale::Es, PRIVATE);
             assert_eq!(home.inline_keyboard[0][0].text, home_label);
         }
-        let (_, page) = render_config_page(&ChatConfig::default(), Locale::En, false, "language");
+        let (_, page) = render_config_page(&ChatConfig::default(), Locale::En, PRIVATE, "language");
         assert_eq!(page.inline_keyboard[0][2].text, "✓ Automatic");
+    }
+
+    #[test]
+    fn model_page_marks_the_picked_model() {
+        for (ai_model, selected, es, en) in [
+            (
+                ChatModel::Standard,
+                0,
+                "Modelo de IA: Normal",
+                "AI model: Standard",
+            ),
+            (
+                ChatModel::Uncensored,
+                1,
+                "Modelo de IA: Sin censura",
+                "AI model: Uncensored",
+            ),
+        ] {
+            let config = ChatConfig {
+                ai_model,
+                ..ChatConfig::default()
+            };
+            for menu in [with_models(PRIVATE), with_models(GROUP)] {
+                let (text, page) = render_config_page(&config, Locale::En, menu, "model");
+                assert_eq!(
+                    text,
+                    "AI model\n\nWhich model writes my replies, summaries and scheduled tasks.\n\n• Standard: DeepSeek.\n• Uncensored: DeepSeek without filters, through Venice. It may say offensive or adult things."
+                );
+                let (spanish, _) = render_config_page(&config, Locale::Es, menu, "model");
+                assert_eq!(
+                    spanish,
+                    "Modelo de IA\n\nQué modelo escribe mis respuestas, los resúmenes y las tareas programadas.\n\n• Normal: DeepSeek.\n• Sin censura: DeepSeek sin filtros, a través de Venice. Puede decir cosas ofensivas o para adultos."
+                );
+                let options = &page.inline_keyboard[0];
+                assert_eq!(
+                    options
+                        .iter()
+                        .map(|b| b.callback_data.as_deref())
+                        .collect::<Vec<_>>(),
+                    [Some("cfg:model:standard"), Some("cfg:model:uncensored")]
+                );
+                assert!(options[selected].text.starts_with('✓'));
+                assert!(!options[1 - selected].text.starts_with('✓'));
+                for (locale, label) in [(Locale::Es, es), (Locale::En, en)] {
+                    let (_, home) = render_config(&config, locale, menu);
+                    assert_eq!(home.inline_keyboard[5][0].text, label);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn without_the_uncensored_model_there_is_no_model_page() {
+        let config = ChatConfig {
+            ai_model: ChatModel::Uncensored,
+            ..ChatConfig::default()
+        };
+        for menu in [PRIVATE, GROUP] {
+            let (text, home) = render_config(&config, Locale::En, menu);
+            assert_eq!(
+                render_config_page(&config, Locale::En, menu, "model"),
+                (text, home.clone())
+            );
+            assert!(
+                home.inline_keyboard
+                    .iter()
+                    .flatten()
+                    .all(|button| button.callback_data.as_deref() != Some("cfg:page:model"))
+            );
+        }
     }
 
     #[test]
@@ -667,8 +803,8 @@ mod tests {
             "unknown",
         ] {
             assert_eq!(
-                render_config_page(&config, Locale::En, false, page),
-                render_config(&config, Locale::En, false)
+                render_config_page(&config, Locale::En, PRIVATE, page),
+                render_config(&config, Locale::En, PRIVATE)
             );
         }
     }
@@ -683,7 +819,7 @@ mod tests {
                 "@mybot",
                 Locale::Es,
                 &ChatConfig::default(),
-                true,
+                GROUP,
             );
             assert!(
                 matches!(
@@ -703,7 +839,7 @@ mod tests {
                 "@mybot",
                 Locale::Es,
                 &ChatConfig::default(),
-                true
+                GROUP
             )
             .is_none()
         );
@@ -724,7 +860,7 @@ mod tests {
                 "‹ Back",
             ),
         ] {
-            let (text, keyboard) = render_config_page(&config, locale, true, "help");
+            let (text, keyboard) = render_config_page(&config, locale, GROUP, "help");
             assert!(text.starts_with(heading), "{text}");
             let buttons = keyboard
                 .inline_keyboard

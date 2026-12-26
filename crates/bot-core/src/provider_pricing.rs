@@ -1,6 +1,6 @@
 //! Provider model identifiers and non-catalog service pricing constants.
 
-pub const PRICING_VERSION: &str = "2026-10-17";
+pub const PRICING_VERSION: &str = "2026-12-26";
 /// What Telegram pays out per Star, in millionths of a US dollar.
 pub const STAR_PAYOUT_USD_MICROS: i128 = 13_000;
 /// What one credit unit sells for at the Stars payout: 25 Stars buy 5,000
@@ -14,6 +14,8 @@ pub const CREDIT_UNIT_USD_MICROS: i128 =
     CREDIT_UNIT_PRICE_USD_MICROS * 100 / (100 + AI_MARKUP_PERCENT);
 
 pub const DEEPSEEK_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017";
+/// Venice's build of [`DEEPSEEK_MODEL`] without content filters.
+pub const VENICE_UNCENSORED_MODEL: &str = "deepseek-v4-1-flash-1017-uncensored";
 pub const DEEPSEEK_FLASH_MODEL: &str = "deepseek/deepseek-v4-flash";
 pub const OPENROUTER_TRANSCRIPTION_MODEL: &str = "microsoft/mai-transcribe-2";
 
@@ -58,3 +60,17 @@ pub struct TokenPricing {
     pub audio_input_per_million: Option<i128>,
     pub output_per_million: i128,
 }
+
+/// The provider name in the billing segments of Venice calls.
+pub const VENICE_PROVIDER: &str = "venice";
+
+/// What Venice charges for [`VENICE_UNCENSORED_MODEL`], as published on
+/// 2026-12-26. It sizes the hold before a call. The charge is the cost Venice
+/// reports, and these rates only replace one that is missing.
+pub const VENICE_UNCENSORED_PRICING: TokenPricing = TokenPricing {
+    input_per_million: 165_000,
+    cached_input_per_million: Some(4_125),
+    cache_write_per_million: None,
+    audio_input_per_million: None,
+    output_per_million: 660_000,
+};

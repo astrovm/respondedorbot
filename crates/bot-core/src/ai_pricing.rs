@@ -5,6 +5,7 @@ use thiserror::Error;
 
 use crate::provider_pricing::{
     CREDIT_UNIT_USD_MICROS, FIRECRAWL_STANDARD_USD_MICROS_PER_CREDIT, PRICING_VERSION,
+    TokenPricing, VENICE_PROVIDER, VENICE_UNCENSORED_PRICING,
     YOUTUBE_TRANSCRIPT_USD_MICROS_PER_SUCCESS,
 };
 
@@ -321,34 +322,44 @@ fn reported_cost(
     Ok(upstream_cost)
 }
 
+/// What a call's tokens cost at `pricing`, in millionths of a dollar.
+fn token_cost(tokens: &TokenUsage, pricing: &TokenPricing) -> ExactDecimal {
+    let input = i128::from(tokens.input_non_cached_tokens) * pricing.input_per_million;
+    let cached = i128::from(tokens.input_cached_tokens)
+        * pricing
+            .cached_input_per_million
+            .unwrap_or(pricing.input_per_million);
+    let output = i128::from(tokens.output_tokens) * pricing.output_per_million;
+    ExactDecimal {
+        coefficient: input + cached + output,
+        // The rates are per million tokens.
+        scale: 6,
+    }
+}
+
+/// The cost the provider reported, or the tokens at `published` rates for a
+/// provider whose missing costs can't be looked up later.
 fn model_cost(
     usage: &Map<String, Value>,
     accept_reported_zero: bool,
+    published: Option<&TokenPricing>,
 ) -> Result<ModelCost, AiPricingError> {
     let tokens = token_usage(usage)?;
-    if usage.is_empty() {
-        return Ok(ModelCost {
-            usd_micros: 0,
-            exact: ExactDecimal::ZERO,
-            pricing_basis: "missing",
-            tokens,
-        });
-    }
-    if let Some(exact) = reported_cost(usage, accept_reported_zero)? {
-        return Ok(ModelCost {
-            usd_micros: exact.floor_i64()?,
-            exact,
-            pricing_basis: "provider_reported",
-            tokens,
-        });
-    }
+    let (exact, pricing_basis) = if let Some(exact) = reported_cost(usage, accept_reported_zero)? {
+        (exact, "provider_reported")
+    } else if let Some(pricing) = published {
+        (token_cost(&tokens, pricing), "published_rate")
+    } else {
+        (ExactDecimal::ZERO, "missing")
+    };
     Ok(ModelCost {
-        usd_micros: 0,
-        exact: ExactDecimal::ZERO,
-        pricing_basis: "missing",
+        usd_micros: exact.floor_i64()?,
+        exact,
+        pricing_basis,
         tokens,
     })
 }
+
 fn firecrawl_cost(
     metadata: &Map<String, Value>,
     kind: &str,
@@ -537,7 +548,8 @@ pub fn calculate_billing_for_segments(segments: &Value) -> Result<Value, AiPrici
             continue;
         }
 
-        let model_cost = model_cost(usage, usage_reconciled)?;
+        let published = (provider == VENICE_PROVIDER).then_some(&VENICE_UNCENSORED_PRICING);
+        let model_cost = model_cost(usage, usage_reconciled, published)?;
         total = total.add(model_cost.exact)?;
         let mut model_item = model_cost.tokens.json_fields();
         model_item.insert("model".to_owned(), json!(model));
@@ -549,7 +561,7 @@ pub fn calculate_billing_for_segments(segments: &Value) -> Result<Value, AiPrici
         if let Some(tool_cost) = tool_cost {
             tool_breakdown.push(tool_cost);
         }
-        let complete = reported.is_some();
+        let complete = reported.is_some() || published.is_some();
         if !complete {
             unsupported_notes.push(format!(
                 "missing_usage_or_cost:segment={segment_index}:provider={}:model={}",
@@ -826,6 +838,55 @@ mod tests {
             "provider_reported"
         );
         assert_eq!(settled["model_breakdown"][0]["usd_micros"], 123);
+        Ok(())
+    }
+
+    #[test]
+    fn venice_calls_settle_at_the_reported_cost_or_the_published_rate() -> Result<(), AiPricingError>
+    {
+        for (usage, exact, units, basis) in [
+            // The reported cost wins over the tokens.
+            (
+                json!({"prompt_tokens": 1_000, "completion_tokens": 50, "cost": 0.00042}),
+                "420.00000",
+                9,
+                "provider_reported",
+            ),
+            // 900 x 0.165 + 100 x 0.004125 + 50 x 0.66 micro-dollars.
+            (
+                json!({
+                    "prompt_tokens": 1_000,
+                    "prompt_tokens_details": {"cached_tokens": 100},
+                    "completion_tokens": 50
+                }),
+                "181.912500",
+                4,
+                "published_rate",
+            ),
+            // A cost of zero for a call with tokens is not trusted.
+            (
+                json!({"prompt_tokens": 1_000, "completion_tokens": 0, "cost": 0}),
+                "165.000000",
+                4,
+                "published_rate",
+            ),
+            // Venice has no later lookup, so a call it never priced is free
+            // instead of waiting for a cost or keeping the whole hold.
+            (json!({}), "0.000000", 0, "published_rate"),
+        ] {
+            let output = calculate_billing_for_segments(&json!([{
+                "kind": "chat",
+                "model": "deepseek-v4-1-flash-1017-uncensored",
+                "usage": usage,
+                "source": "venice",
+                "metadata": {"provider": "venice"}
+            }]))?;
+            assert_eq!(output["raw_usd_micros_exact"], exact);
+            assert_eq!(output["charged_credit_units"], units);
+            assert_eq!(output["pricing_complete"], true);
+            assert_eq!(output["segment_breakdown"][0]["pricing_basis"], basis);
+            assert_eq!(output["segment_breakdown"][0]["provider"], "venice");
+        }
         Ok(())
     }
 

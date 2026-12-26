@@ -27,7 +27,7 @@ const CAPABILITIES_ES: &str = r#"CAPACIDADES DEL BOT:
 - /resumen, /summary, /tldr: resumo el chat, guardo resumen acumulado y recupero mensajes relevantes para responder con contexto
 - /convertbase, /random, /time, /comando, /command, /instance: random, conversión de bases, comandos Telegram, timestamp e instancia
 - /gm, /gn: gif random de buenos días o buenas noches
-- /config, /configs, /settings: config por chat: idioma, links, followups, timezone, replies al azar, quién paga primero, mensajes por hora con créditos del grupo y tareas con créditos del grupo
+- /config, /configs, /settings: config por chat: idioma, modelo de IA (normal o sin censura, si el bot lo ofrece), links, followups, timezone, replies al azar, quién paga primero, mensajes por hora con créditos del grupo y tareas con créditos del grupo
 - /language, /idioma: cambiá entre español, inglés o automático
 - /topup, /balance, /charges, /history, /gastos, /transfer: créditos, historial de gastos, topup con Telegram Stars y transferencia de créditos personales al grupo
 - /printcredits, /creditlog (solo admin): mint y log de créditos, solo admin
@@ -58,7 +58,7 @@ const CAPABILITIES_EN: &str = r#"BOT CAPABILITIES:
 - /resumen, /summary, /tldr: summarize chats and retrieve relevant prior messages
 - /convertbase, /random, /time, /comando, /command, /instance: random selection, base conversion, Telegram commands, timestamps, and instance info
 - /gm, /gn: random good-morning and good-night GIFs
-- /config, /configs, /settings: all chat settings, including language, links, timezone, replies, who pays first, messages per hour on group credits, and tasks on group credits
+- /config, /configs, /settings: all chat settings, including language, AI model (standard or uncensored, if the bot offers it), links, timezone, replies, who pays first, messages per hour on group credits, and tasks on group credits
 - /language, /idioma: switch between Spanish, English or automatic
 - /topup, /balance, /charges, /history, /gastos, /transfer: credits, expense history, Telegram Stars top-ups, and group transfers
 - /printcredits, /creditlog (admin only): mint and inspect credits; admin only

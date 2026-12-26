@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bot_adapters::openrouter_chat::{
-    ChatCompletion, ChatCompletionRequest, ChatMessage, ChatRole, OpenRouterChatError,
+    ChatCompletion, ChatCompletionRequest, ChatGateway, ChatMessage, ChatRole, OpenRouterChatError,
     OpenRouterPricingCache, OpenRouterTransport, complete_with,
 };
 use bot_core::ai_pricing::calculate_billing_for_segments;
@@ -15,12 +15,15 @@ use bot_core::ai_reserve::{
     estimate_chat_reserve_credit_units_with_pricing, estimate_firecrawl_reserve_credit_units,
 };
 use bot_core::ai_usage::stable_provider_segment_id;
+use bot_core::chat_model::ChatModel;
 use bot_core::credit_units::{CreditUnits, display_credit_units};
 use bot_core::locale::{Locale, format_date};
 use bot_core::polls::PollRequest;
 #[cfg(test)]
 use bot_core::provider_pricing::DEEPSEEK_FLASH_MODEL;
-use bot_core::provider_pricing::{DEEPSEEK_MODEL, TokenPricing};
+use bot_core::provider_pricing::{
+    DEEPSEEK_MODEL, TokenPricing, VENICE_UNCENSORED_MODEL, VENICE_UNCENSORED_PRICING,
+};
 use bot_core::scheduled_tasks::{ScheduledTask, TaskSchedule};
 use bot_core::telegram_actions::{SendMessage, TelegramAction};
 use bot_core::telegram_input::ChatId;
@@ -41,6 +44,7 @@ use crate::task_payer::{
     TaskFunds, TaskPayer, TaskPayerPolicy, TaskShortfall, group_chat_id, task_shortfall_message,
 };
 use crate::tool_requests::{ExternalToolRequest, validate_request};
+use crate::venice::{ChatModelSource, VeniceOptions};
 
 pub const PRIMARY_CHAT_MODEL: &str = DEEPSEEK_MODEL;
 pub const VISION_MODEL: &str = DEEPSEEK_MODEL;
@@ -55,9 +59,11 @@ pub const FINISH_TASK_TOOL: &str = "finish_task";
 /// reply gets, except `web_search` and `create_poll`: the task runs those
 /// itself, so it can bill the searches and deliver the poll after billing.
 pub trait TaskToolFactory: Send {
+    /// Builds the tools for a run that uses `model`.
     fn create(
         &mut self,
         task: &ScheduledTask,
+        model: ChatModel,
         execution_id: &str,
     ) -> Result<Box<dyn crate::chat_tool_loop::NativeToolRuntime>, String>;
 
@@ -75,6 +81,9 @@ pub fn reservation_pricing_for_model(
     model: &str,
     pricing: Option<&OpenRouterPricingCache>,
 ) -> Result<TokenPricing, String> {
+    if model == VENICE_UNCENSORED_MODEL {
+        return Ok(VENICE_UNCENSORED_PRICING);
+    }
     if let Some(pricing) = pricing {
         return pricing
             .pricing(model)
@@ -107,6 +116,7 @@ pub fn reservation_pricing_for_model(
 pub fn estimate_task_reserve_credit_units(
     text: &str,
     locale: &str,
+    model: ChatModel,
     pricing: Option<&OpenRouterPricingCache>,
 ) -> Result<i64, String> {
     let estimated_messages = build_task_messages(text, locale)
@@ -117,13 +127,14 @@ pub fn estimate_task_reserve_credit_units(
             name: TokenEstimateValue::Empty,
         })
         .collect::<Vec<_>>();
-    let pricing = reservation_pricing_for_model(PRIMARY_CHAT_MODEL, pricing)?;
+    let model = model.id();
+    let pricing = reservation_pricing_for_model(model, pricing)?;
     estimate_chat_reserve_credit_units_with_pricing(
         None,
         &estimated_messages,
-        Some(chat_output_token_limit(PRIMARY_CHAT_MODEL)),
+        Some(chat_output_token_limit(model)),
         SYSTEM_CONTEXT_EXTRA_TOKENS_ESTIMATE,
-        PRIMARY_CHAT_MODEL,
+        model,
         &pricing,
     )
     .map_err(|error| error.to_string())
@@ -138,11 +149,20 @@ fn add_task_web_search_reserve(chat: i64) -> Result<i64, ReserveEstimateError> {
         .ok_or(ReserveEstimateError::Overflow)
 }
 
-pub struct OpenRouterTaskProvider<Transport> {
-    transport: Transport,
+/// A model and the API that serves it.
+#[derive(Clone)]
+struct ModelEndpoint {
+    gateway: ChatGateway,
     api_key: String,
     base_url: String,
     model: String,
+}
+
+pub struct OpenRouterTaskProvider<Transport> {
+    transport: Transport,
+    endpoint: ModelEndpoint,
+    /// The uncensored model, and which chats picked it.
+    uncensored: Option<(ModelEndpoint, ChatModelSource)>,
     persona: String,
     pricing: Option<Arc<OpenRouterPricingCache>>,
     web_search: Option<Box<dyn ScheduledWebSearch>>,
@@ -160,9 +180,13 @@ impl<Transport> OpenRouterTaskProvider<Transport> {
     ) -> Self {
         Self {
             transport,
-            api_key: api_key.to_owned(),
-            base_url: base_url.to_owned(),
-            model: model.to_owned(),
+            endpoint: ModelEndpoint {
+                gateway: ChatGateway::OpenRouter,
+                api_key: api_key.to_owned(),
+                base_url: base_url.to_owned(),
+                model: model.to_owned(),
+            },
+            uncensored: None,
             persona: persona.to_owned(),
             pricing: None,
             web_search: None,
@@ -174,6 +198,35 @@ impl<Transport> OpenRouterTaskProvider<Transport> {
     pub fn with_openrouter_pricing(mut self, pricing: Arc<OpenRouterPricingCache>) -> Self {
         self.pricing = Some(pricing);
         self
+    }
+
+    /// Runs the tasks of chats that picked the uncensored model on Venice.
+    #[must_use]
+    pub fn with_uncensored_model(
+        mut self,
+        options: &VeniceOptions,
+        models: ChatModelSource,
+    ) -> Self {
+        self.uncensored = Some((
+            ModelEndpoint {
+                gateway: ChatGateway::Venice,
+                api_key: options.api_key.clone(),
+                base_url: options.base_url.clone(),
+                model: ChatModel::Uncensored.id().to_owned(),
+            },
+            models,
+        ));
+        self
+    }
+
+    /// The model a chat's tasks run with, and where.
+    fn endpoint(&self, chat_id: &str) -> (ChatModel, &ModelEndpoint) {
+        match &self.uncensored {
+            Some((endpoint, models)) if models(chat_id) == ChatModel::Uncensored => {
+                (ChatModel::Uncensored, endpoint)
+            }
+            _ => (ChatModel::Standard, &self.endpoint),
+        }
     }
 
     #[must_use]
@@ -190,6 +243,7 @@ impl<Transport> OpenRouterTaskProvider<Transport> {
 
     fn request(
         &self,
+        endpoint: &ModelEndpoint,
         messages: &[TaskPromptMessage],
         task: &ScheduledTask,
         tools: Option<&dyn crate::chat_tool_loop::NativeToolRuntime>,
@@ -206,11 +260,13 @@ impl<Transport> OpenRouterTaskProvider<Transport> {
         if replay {
             request_messages.push(ChatMessage::text(ChatRole::System, replay_note(task)));
         }
-        let mut request = ChatCompletionRequest::new(&self.model, request_messages);
-        if let Some(pricing) = self.pricing.as_ref() {
+        let mut request = ChatCompletionRequest::new(&endpoint.model, request_messages);
+        if endpoint.gateway == ChatGateway::Venice {
+            request.for_venice();
+        } else if let Some(pricing) = self.pricing.as_ref() {
             pricing.apply_to_request(&mut request)?;
         }
-        request.max_tokens = u64::try_from(chat_output_token_limit(&self.model)).ok();
+        request.max_tokens = u64::try_from(chat_output_token_limit(&endpoint.model)).ok();
         if self.web_search.is_some() {
             request.tools = vec![tool_schema(NativeTool::WebSearch)];
         }
@@ -282,6 +338,8 @@ impl<Transport: OpenRouterTransport> TaskAiProvider for OpenRouterTaskProvider<T
         execution_id: &str,
     ) -> Result<TaskProviderReply, TaskProviderFailure<Self::Error>> {
         let trace_id = operation_id(execution_id);
+        let (model, endpoint) = self.endpoint(&task.chat_id);
+        let endpoint = endpoint.clone();
         let (mut tools, replay) = self.tools.as_mut().map_or((None, false), |factory| {
             // A failed check counts as a retry: the run may then skip a
             // picture, but it never posts one twice.
@@ -293,7 +351,7 @@ impl<Transport: OpenRouterTransport> TaskAiProvider for OpenRouterTaskProvider<T
                 true
             });
             let tools = factory
-                .create(task, execution_id)
+                .create(task, model, execution_id)
                 .map_err(|error| {
                     eprintln!(
                         "scheduled task {} tools unavailable: {error}",
@@ -304,7 +362,7 @@ impl<Transport: OpenRouterTransport> TaskAiProvider for OpenRouterTaskProvider<T
             (tools, replay)
         });
         let mut request = self
-            .request(messages, task, tools.as_deref(), replay)
+            .request(&endpoint, messages, task, tools.as_deref(), replay)
             .map_err(|source| TaskProviderFailure::new(source, Vec::new()))?;
         let mut finish = false;
         let mut acted = false;
@@ -316,16 +374,20 @@ impl<Transport: OpenRouterTransport> TaskAiProvider for OpenRouterTaskProvider<T
             Locale::Es
         };
         for round in 1..=crate::chat_tool_loop::DEFAULT_MAX_TOOL_ROUNDS {
-            let completion =
-                complete_with(&self.transport, &self.api_key, &self.base_url, &request)
-                    .map_err(|source| TaskProviderFailure::new(source, billing_segments.clone()))?;
+            let completion = complete_with(
+                &self.transport,
+                &endpoint.api_key,
+                &endpoint.base_url,
+                &request,
+            )
+            .map_err(|source| TaskProviderFailure::new(source, billing_segments.clone()))?;
             crate::chat_tool_loop::trace(
                 &trace_id,
                 round,
                 "provider_round",
                 task_round_trace(&completion),
             );
-            billing_segments.push(task_completion_segment(&completion));
+            billing_segments.push(task_completion_segment(endpoint.gateway, &completion));
             let text = completion.text;
             let calls = completion.tool_calls;
             if calls.is_empty() {
@@ -477,15 +539,20 @@ impl<Transport: OpenRouterTransport> TaskAiProvider for OpenRouterTaskProvider<T
             ChatRole::System,
             crate::chat_tool_loop::TOOL_LIMIT_ANSWER_PROMPT,
         ));
-        let completion = complete_with(&self.transport, &self.api_key, &self.base_url, &request)
-            .map_err(|source| TaskProviderFailure::new(source, billing_segments.clone()))?;
+        let completion = complete_with(
+            &self.transport,
+            &endpoint.api_key,
+            &endpoint.base_url,
+            &request,
+        )
+        .map_err(|source| TaskProviderFailure::new(source, billing_segments.clone()))?;
         crate::chat_tool_loop::trace(
             &trace_id,
             crate::chat_tool_loop::DEFAULT_MAX_TOOL_ROUNDS + 1,
             "provider_round",
             task_round_trace(&completion),
         );
-        billing_segments.push(task_completion_segment(&completion));
+        billing_segments.push(task_completion_segment(endpoint.gateway, &completion));
         // A model that ignores `tool_choice` gets no more tool runs: only its
         // text is used. If that text is empty, the executor's empty-reply
         // retry runs the task again.
@@ -511,13 +578,13 @@ fn task_round_trace(completion: &ChatCompletion) -> Value {
     })
 }
 
-fn task_completion_segment(completion: &ChatCompletion) -> Value {
+fn task_completion_segment(gateway: ChatGateway, completion: &ChatCompletion) -> Value {
     let annotation_types = completion
         .annotations
         .iter()
         .filter_map(|annotation| annotation.get("type").and_then(Value::as_str))
         .collect::<Vec<_>>();
-    let mut metadata = Map::from_iter([("provider".to_owned(), json!("openrouter"))]);
+    let mut metadata = Map::from_iter([("provider".to_owned(), json!(gateway.name()))]);
     optional_string(
         &mut metadata,
         "upstream_provider",
@@ -548,7 +615,7 @@ fn task_completion_segment(completion: &ChatCompletion) -> Value {
         "kind": "chat",
         "model": completion.model,
         "usage": completion.usage,
-        "source": "openrouter",
+        "source": gateway.name(),
         "metadata": metadata,
     })
 }
@@ -692,6 +759,9 @@ pub struct PostgresTaskBilling<Store> {
     model: String,
     pricing: Option<Arc<OpenRouterPricingCache>>,
     web_search_enabled: bool,
+    /// Which chats picked the uncensored model. Without it every run uses
+    /// `model`.
+    chat_models: Option<ChatModelSource>,
     /// Without it every run is paid from the creator's personal credits.
     payer_policy: Option<Box<dyn TaskPayerPolicy>>,
     /// The payer of each authorized run until it settles, so a tool's hold
@@ -707,6 +777,7 @@ impl<Store> PostgresTaskBilling<Store> {
             model: model.to_owned(),
             pricing: None,
             web_search_enabled: false,
+            chat_models: None,
             payer_policy: None,
             payers: HashMap::new(),
         }
@@ -716,6 +787,20 @@ impl<Store> PostgresTaskBilling<Store> {
     pub fn with_openrouter_pricing(mut self, pricing: Arc<OpenRouterPricingCache>) -> Self {
         self.pricing = Some(pricing);
         self
+    }
+
+    #[must_use]
+    pub fn with_chat_models(mut self, models: ChatModelSource) -> Self {
+        self.chat_models = Some(models);
+        self
+    }
+
+    /// The model a chat's tasks run with, to price their hold.
+    fn model(&self, chat_id: &str) -> &str {
+        match &self.chat_models {
+            Some(models) if models(chat_id) == ChatModel::Uncensored => ChatModel::Uncensored.id(),
+            _ => &self.model,
+        }
     }
 
     #[must_use]
@@ -897,14 +982,15 @@ impl<Store: TaskCreditStore> TaskBilling for PostgresTaskBilling<Store> {
                 name: TokenEstimateValue::Empty,
             })
             .collect::<Vec<_>>();
-        let pricing = reservation_pricing_for_model(&self.model, self.pricing.as_deref())
+        let model = self.model(&task.chat_id).to_owned();
+        let pricing = reservation_pricing_for_model(&model, self.pricing.as_deref())
             .map_err(NativeTaskBillingError::Estimate)?;
         let chat_amount = estimate_chat_reserve_credit_units_with_pricing(
             None,
             &estimated_messages,
-            Some(chat_output_token_limit(&self.model)),
+            Some(chat_output_token_limit(&model)),
             SYSTEM_CONTEXT_EXTRA_TOKENS_ESTIMATE,
-            &self.model,
+            &model,
             &pricing,
         )
         .map_err(NativeTaskBillingError::estimate)?;
@@ -925,7 +1011,7 @@ impl<Store: TaskCreditStore> TaskBilling for PostgresTaskBilling<Store> {
             ("execution_id".to_owned(), json!(execution_id)),
             ("chat_id".to_owned(), json!(task.chat_id)),
             ("reserved_credit_units".to_owned(), json!(amount)),
-            ("model".to_owned(), json!(self.model)),
+            ("model".to_owned(), json!(model)),
         ]);
         let payer = match self.payer_policy.as_mut() {
             Some(policy) => policy
@@ -1172,11 +1258,14 @@ mod tests {
     use bot_adapters::openrouter_chat::{
         HttpRequest, HttpResponse, OpenRouterChatError, OpenRouterPricingCache, OpenRouterTransport,
     };
+    use bot_core::chat_model::ChatModel;
     use bot_core::locale::Locale;
     use bot_core::polls::PollRequest;
     use bot_core::scheduled_tasks::{ScheduledTask, TaskId, TaskSchedule};
     use bot_core::telegram_actions::TelegramAction;
     use serde_json::{Map, Value, json};
+
+    use crate::venice::{ChatModelSource, VeniceOptions};
 
     use super::{
         ActionTaskMessenger, NativeTaskBillingError, OpenRouterTaskProvider, PostgresTaskBilling,
@@ -1347,6 +1436,170 @@ mod tests {
             assert_eq!(body["messages"][index + 1]["role"], role);
             assert_eq!(body["messages"][index + 1]["content"], content);
         }
+    }
+
+    fn venice_options() -> VeniceOptions {
+        VeniceOptions {
+            api_key: "synthetic-venice-key".to_owned(),
+            base_url: "https://venice.example.test/api/v1".to_owned(),
+        }
+    }
+
+    /// Only the chat of [`task`] picked the uncensored model.
+    fn chat_models() -> ChatModelSource {
+        Arc::new(|chat_id| {
+            if chat_id == "-100123" {
+                ChatModel::Uncensored
+            } else {
+                ChatModel::Standard
+            }
+        })
+    }
+
+    #[test]
+    fn tasks_run_with_the_model_their_chat_picked() {
+        let responses = (0..2).map(|_| completion(json!({"content": "synthetic answer"})));
+        // The OpenRouter catalog is unreachable, which only matters to the
+        // standard model.
+        let catalog = OpenRouterPricingCache::new("synthetic-key", "not-a-url");
+        let Ok(catalog) = catalog else { panic!() };
+        let factory = Factory::new(Ok(()));
+        let tool_models = Arc::clone(&factory.models);
+        let mut provider = OpenRouterTaskProvider::new(
+            Transport {
+                requests: RefCell::new(Vec::new()),
+                responses: RefCell::new(responses.collect()),
+            },
+            "synthetic-key",
+            "https://synthetic.invalid/api/v1",
+            "deepseek/deepseek-v4.1-flash-1017",
+            "synthetic persona",
+        )
+        .with_openrouter_pricing(Arc::new(catalog))
+        .with_tools(Box::new(factory))
+        .with_uncensored_model(&venice_options(), chat_models());
+
+        let reply = provider.complete(&prompt(), &task("en"), "task123:1000");
+        let Ok(reply) = reply else { panic!() };
+        assert_eq!(reply.billing_segments[0]["source"], "venice");
+        assert_eq!(reply.billing_segments[0]["metadata"]["provider"], "venice");
+
+        let mut other_chat = task("en");
+        other_chat.chat_id = "-100999".to_owned();
+        assert!(
+            provider
+                .complete(&prompt(), &other_chat, "task123:1001")
+                .is_err()
+        );
+        provider.pricing = None;
+        let reply = provider.complete(&prompt(), &other_chat, "task123:1002");
+        let Ok(reply) = reply else { panic!() };
+        assert_eq!(reply.billing_segments[0]["source"], "openrouter");
+        assert_eq!(
+            tool_models.lock().map(|models| models.clone()).ok(),
+            Some(vec![
+                ChatModel::Uncensored,
+                ChatModel::Standard,
+                ChatModel::Standard
+            ])
+        );
+
+        let requests = provider.transport.requests.borrow();
+        let sent = requests
+            .iter()
+            .map(|request| {
+                let body = serde_json::from_str::<Value>(&request.body).unwrap_or_default();
+                (
+                    request.url.as_str(),
+                    request.bearer_token.as_str(),
+                    body["model"].as_str().unwrap_or_default().to_owned(),
+                    body["max_tokens"].as_u64(),
+                    body["venice_parameters"].clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sent,
+            [
+                (
+                    "https://venice.example.test/api/v1/chat/completions",
+                    "synthetic-venice-key",
+                    "deepseek-v4-1-flash-1017-uncensored".to_owned(),
+                    Some(8_192),
+                    json!({"include_venice_system_prompt": false}),
+                ),
+                (
+                    "https://synthetic.invalid/api/v1/chat/completions",
+                    "synthetic-key",
+                    "deepseek/deepseek-v4.1-flash-1017".to_owned(),
+                    Some(8_192),
+                    Value::Null,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_task_that_uses_every_tool_round_answers_with_the_same_model() {
+        let rounds = crate::chat_tool_loop::DEFAULT_MAX_TOOL_ROUNDS;
+        let call = json!([{
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "synthetic_lookup", "arguments": "{}"}
+        }]);
+        let responses = (0..rounds)
+            .map(|_| completion(json!({"content": null, "tool_calls": call})))
+            .chain([completion(json!({"content": "synthetic answer"}))]);
+        let mut provider = OpenRouterTaskProvider::new(
+            Transport {
+                requests: RefCell::new(Vec::new()),
+                responses: RefCell::new(responses.collect()),
+            },
+            "synthetic-key",
+            "https://synthetic.invalid/api/v1",
+            "deepseek/deepseek-v4.1-flash-1017",
+            "synthetic persona",
+        )
+        .with_uncensored_model(&venice_options(), chat_models());
+        let reply = provider.complete(&prompt(), &task("en"), "task123:1000");
+        let Ok(reply) = reply else { panic!() };
+        assert_eq!(reply.text, "synthetic answer");
+        let requests = provider.transport.requests.borrow();
+        assert_eq!(requests.len(), rounds + 1);
+        for request in requests.iter() {
+            assert_eq!(request.bearer_token, "synthetic-venice-key");
+            assert!(request.url.starts_with("https://venice.example.test/"));
+        }
+        for segment in &reply.billing_segments {
+            assert_eq!(segment["source"], "venice");
+        }
+    }
+
+    #[test]
+    fn task_holds_are_priced_for_the_model_the_chat_picked() {
+        // Without the catalog the standard model has no price.
+        let catalog = OpenRouterPricingCache::new("synthetic-key", "not-a-url");
+        let Ok(catalog) = catalog else { panic!() };
+        let mut billing =
+            PostgresTaskBilling::new(Store::default(), "deepseek/deepseek-v4.1-flash-1017")
+                .with_openrouter_pricing(Arc::new(catalog))
+                .with_chat_models(chat_models());
+        assert_eq!(
+            billing.reserve(&task("en"), "task123:1000", &prompt()),
+            Ok(TaskReserveOutcome::Authorized)
+        );
+        let mut other_chat = task("en");
+        other_chat.chat_id = "-100999".to_owned();
+        assert!(
+            billing
+                .reserve(&other_chat, "task123:1001", &prompt())
+                .is_err()
+        );
+        let charges = billing.store.charges.borrow();
+        assert_eq!(charges.len(), 1);
+        assert_eq!(charges[0].4["model"], "deepseek-v4-1-flash-1017-uncensored");
+        // 8,192 output tokens at US$0.66 per million are over 1 credit.
+        assert!((100..400).contains(&charges[0].1), "{}", charges[0].1);
     }
 
     #[test]
@@ -2192,6 +2445,8 @@ mod tests {
         acted: Result<bool, String>,
         mark: Result<(), String>,
         marks: Arc<std::sync::Mutex<Vec<String>>>,
+        /// The model each run's tools were built for.
+        models: Arc<std::sync::Mutex<Vec<ChatModel>>>,
     }
 
     impl Factory {
@@ -2201,6 +2456,7 @@ mod tests {
                 acted: Ok(false),
                 mark: Ok(()),
                 marks: Arc::default(),
+                models: Arc::default(),
             }
         }
     }
@@ -2209,8 +2465,10 @@ mod tests {
         fn create(
             &mut self,
             _task: &ScheduledTask,
+            model: ChatModel,
             _execution_id: &str,
         ) -> Result<Box<dyn crate::chat_tool_loop::NativeToolRuntime>, String> {
+            let _pushed = self.models.lock().map(|mut models| models.push(model));
             self.tools.clone()?;
             Ok(Box::new(SharedTools))
         }
@@ -2748,7 +3006,12 @@ mod tests {
             reservation_pricing_for_model("synthetic/absent", Some(&pricing)),
             Err("OpenRouter catalog has no pricing for synthetic/absent".to_owned())
         );
-        let estimate = super::estimate_task_reserve_credit_units("synthetic", "en", Some(&pricing));
+        let estimate = super::estimate_task_reserve_credit_units(
+            "synthetic",
+            "en",
+            ChatModel::Standard,
+            Some(&pricing),
+        );
         assert!(
             matches!(&estimate, Err(error) if !error.is_empty()),
             "{estimate:?}"

@@ -36,6 +36,7 @@ use crate::task_executor::{
 };
 
 use crate::task_payer::{ChatIgnoredMembers, ChatTaskPayerPolicy};
+use crate::venice::{VeniceOptions, stored_chat_models};
 
 pub(crate) const TASK_EXECUTION_TTL_SECONDS: i64 = 86_400 * 7;
 
@@ -93,6 +94,7 @@ pub struct TaskServiceOptions<'a> {
     pub openrouter_api_key: &'a str,
     pub openrouter_base_url: &'a str,
     pub openrouter_pricing: Arc<OpenRouterPricingCache>,
+    pub venice: Option<&'a VeniceOptions>,
     pub firecrawl_api_key: Option<&'a str>,
     pub coinmarketcap_key: Option<&'a str>,
     pub system_prompt: &'a str,
@@ -145,8 +147,11 @@ pub fn build_task_scheduler(
 ) -> Result<ConcreteTaskScheduler, TaskServiceError> {
     let pricing = options.openrouter_pricing;
     let firecrawl_api_key = options.firecrawl_api_key.filter(|key| !key.is_empty());
-    let billing: ProductionTaskBilling = Arc::new(Mutex::new(
-        PostgresTaskBilling::new(
+    let venice = options
+        .venice
+        .map(|venice| (venice, stored_chat_models(options.database_url)));
+    let billing: ProductionTaskBilling = Arc::new(Mutex::new({
+        let billing = PostgresTaskBilling::new(
             PostgresConversationBilling::new(options.database_url)
                 .with_creditless_cap(RedisCreditlessCap::new(options.redis_endpoint)?),
             PRIMARY_CHAT_MODEL,
@@ -161,8 +166,12 @@ pub fn build_task_scheduler(
             )),
         ))
         .with_openrouter_pricing(Arc::clone(&pricing))
-        .with_web_search(firecrawl_api_key.is_some()),
-    ));
+        .with_web_search(firecrawl_api_key.is_some());
+        match &venice {
+            Some((_, models)) => billing.with_chat_models(Arc::clone(models)),
+            None => billing,
+        }
+    }));
     let mut provider = OpenRouterTaskProvider::new(
         ReqwestOpenRouterTransport::new()?,
         options.openrouter_api_key,
@@ -188,6 +197,9 @@ pub fn build_task_scheduler(
             billing: Arc::clone(&billing),
         }),
     ));
+    if let Some((venice, models)) = venice {
+        provider = provider.with_uncensored_model(venice, models);
+    }
     if let Some(api_key) = firecrawl_api_key {
         provider = provider.with_web_search(Box::new(FirecrawlScheduledWebSearch::new(
             ReqwestFirecrawlTransport::new()?,
@@ -248,6 +260,7 @@ mod tests {
         ScheduledTaskExecutor, SchedulerError, SchedulerMode, TaskExecutionDisposition,
     };
     use crate::task_executor::{TaskExecutionJournal, TaskExecutionState};
+    use crate::venice::VeniceOptions;
 
     #[test]
     fn authoritative_composition_is_side_effect_free_until_the_scheduler_steps()
@@ -256,7 +269,15 @@ mod tests {
         let pricing =
             OpenRouterPricingCache::new("synthetic-key", "https://synthetic.invalid/api/v1");
         let pricing = Arc::new(pricing?);
-        for firecrawl_api_key in [None, Some(""), Some("synthetic-search-key")] {
+        let venice = VeniceOptions {
+            api_key: "synthetic-venice-key".to_owned(),
+            base_url: "https://venice.example.test/api/v1".to_owned(),
+        };
+        for (firecrawl_api_key, venice) in [
+            (None, None),
+            (Some(""), None),
+            (Some("synthetic-search-key"), Some(&venice)),
+        ] {
             let result = build_task_scheduler(TaskServiceOptions {
                 redis_endpoint: &RedisEndpoint {
                     host: "synthetic.invalid".to_owned(),
@@ -268,6 +289,7 @@ mod tests {
                 openrouter_api_key: "synthetic-key",
                 openrouter_base_url: "https://synthetic.invalid/api/v1",
                 openrouter_pricing: Arc::clone(&pricing),
+                venice,
                 firecrawl_api_key,
                 coinmarketcap_key: firecrawl_api_key,
                 system_prompt: "synthetic persona",
@@ -354,6 +376,7 @@ mod tests {
             openrouter_api_key: "synthetic-key",
             openrouter_base_url: "https://synthetic.invalid/api/v1",
             openrouter_pricing: pricing,
+            venice: None,
             firecrawl_api_key: None,
             coinmarketcap_key: None,
             system_prompt: "synthetic persona",

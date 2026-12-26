@@ -44,6 +44,7 @@ pub mod telegram_stream;
 pub mod tool_arguments;
 pub mod tool_output;
 pub mod tool_requests;
+pub mod venice;
 pub mod web_fetch_tool;
 pub mod youtube;
 

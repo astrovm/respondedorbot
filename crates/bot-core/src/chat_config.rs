@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+use crate::chat_model::ChatModel;
+
 pub const DEFAULT_TIMEZONE_OFFSET: i64 = -3;
 pub const DEFAULT_CREDITLESS_USER_HOURLY_LIMIT: i64 = 5;
 
@@ -24,6 +26,7 @@ pub struct ChatConfig {
     /// Pay scheduled task runs in a group like an AI message from the member
     /// who created them (hourly allowance, who pays first, then the group).
     pub group_pays_tasks: bool,
+    pub ai_model: ChatModel,
 }
 
 impl Default for ChatConfig {
@@ -39,6 +42,7 @@ impl Default for ChatConfig {
             group_pays_first: false,
             ignore_media_replies: false,
             group_pays_tasks: true,
+            ai_model: ChatModel::Standard,
         }
     }
 }
@@ -142,6 +146,11 @@ impl ChatConfig {
                 values.get("group_pays_tasks"),
                 defaults.group_pays_tasks,
             ),
+            ai_model: values
+                .get("ai_model")
+                .and_then(Value::as_str)
+                .and_then(ChatModel::from_key)
+                .unwrap_or(defaults.ai_model),
         })
     }
 }
@@ -150,7 +159,22 @@ impl ChatConfig {
 mod tests {
     use serde_json::json;
 
-    use super::{ChatConfig, ChatConfigError};
+    use super::{ChatConfig, ChatConfigError, ChatModel};
+
+    #[test]
+    fn a_model_this_build_does_not_know_reads_as_the_standard_one() {
+        for value in [json!("other"), json!(null), json!(1), json!("Uncensored")] {
+            assert_eq!(
+                ChatConfig::from_json(&json!({"ai_model": value})),
+                Ok(ChatConfig::default())
+            );
+        }
+        let stored = serde_json::to_value(ChatConfig {
+            ai_model: ChatModel::Uncensored,
+            ..ChatConfig::default()
+        });
+        assert!(stored.is_ok_and(|stored| stored["ai_model"] == "uncensored"));
+    }
 
     #[test]
     fn defaults_match_the_existing_python_service() {
@@ -170,7 +194,8 @@ mod tests {
                 "creditless_user_hourly_limit": 9.8,
                 "group_pays_first": "on",
                 "ignore_media_replies": 1,
-                "group_pays_tasks": "off"
+                "group_pays_tasks": "off",
+                "ai_model": "uncensored"
             })),
             Ok(ChatConfig {
                 language: "en".to_owned(),
@@ -183,6 +208,7 @@ mod tests {
                 group_pays_first: true,
                 ignore_media_replies: true,
                 group_pays_tasks: false,
+                ai_model: ChatModel::Uncensored,
             })
         );
     }
@@ -226,6 +252,7 @@ mod tests {
                 group_pays_first: false,
                 ignore_media_replies: false,
                 group_pays_tasks: true,
+                ai_model: ChatModel::Standard,
             })
         );
         let mixed = ChatConfig::from_json(&json!({
