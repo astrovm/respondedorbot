@@ -1,21 +1,24 @@
 //! Typed blocking OpenRouter chat-completion boundary.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use bot_core::provider_pricing::{OPENROUTER_TRANSCRIPTION_MODEL, TokenPricing};
+use bot_core::ai_pricing::add_costs;
+use bot_core::provider_pricing::{OPENROUTER_TRANSCRIPTION_MODEL, TokenPricing, VENICE_PROVIDER};
 use bot_core::provider_stream_policy::StreamToolCallFragment;
 use reqwest::blocking::Client;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 use crate::http_client::error_chain;
 
 pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub const DEFAULT_VENICE_BASE_URL: &str = "https://api.venice.ai/api/v1";
 
 const OPENROUTER_PRICING_TTL: Duration = Duration::from_secs(300);
 // Until the first catalog loads every priced request fails, so a failed load
@@ -763,6 +766,9 @@ pub struct ChatMessage {
     pub reasoning: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reasoning_details: Vec<Value>,
+    /// Venice's name for `reasoning`. See [`ChatCompletionRequest::for_venice`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -779,6 +785,7 @@ impl ChatMessage {
             content: Some(Value::String(content.into())),
             reasoning: None,
             reasoning_details: Vec::new(),
+            reasoning_content: None,
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
@@ -792,6 +799,7 @@ impl ChatMessage {
             content: Some(Value::String(content.into())),
             reasoning: None,
             reasoning_details: Vec::new(),
+            reasoning_content: None,
             name: None,
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: Vec::new(),
@@ -805,6 +813,7 @@ impl ChatMessage {
             content: None,
             reasoning: None,
             reasoning_details: Vec::new(),
+            reasoning_content: None,
             name: None,
             tool_call_id: None,
             tool_calls: calls,
@@ -845,6 +854,32 @@ pub struct ReasoningConfig {
     pub effort: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VeniceParameters {
+    /// Venice adds its own instructions around the system prompt unless told
+    /// not to.
+    pub include_venice_system_prompt: bool,
+}
+
+/// The API a chat request goes to. Both take OpenAI's chat format, with
+/// their own extras.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatGateway {
+    OpenRouter,
+    Venice,
+}
+
+impl ChatGateway {
+    /// The provider name in billing segments and logs.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "openrouter",
+            Self::Venice => VENICE_PROVIDER,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChatCompletionRequest {
     pub model: String,
@@ -861,6 +896,8 @@ pub struct ChatCompletionRequest {
     pub provider: Option<ProviderPreferences>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub venice_parameters: Option<VeniceParameters>,
     pub stream: bool,
 }
 
@@ -913,7 +950,20 @@ impl ChatCompletionRequest {
             temperature: None,
             provider: None,
             reasoning: None,
+            venice_parameters: None,
             stream: false,
+        }
+    }
+
+    /// Rewrites a finished request for Venice: no OpenRouter routing, only
+    /// our system prompt, and earlier reasoning under the name Venice reads.
+    pub fn for_venice(&mut self) {
+        self.provider = None;
+        self.venice_parameters = Some(VeniceParameters {
+            include_venice_system_prompt: false,
+        });
+        for message in &mut self.messages {
+            message.reasoning_content = message.reasoning.take();
         }
     }
 }
@@ -931,11 +981,22 @@ pub struct ChatCompletion {
     pub usage: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     pub url: String,
     pub bearer_token: String,
     pub body: String,
+}
+
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HttpRequest")
+            .field("url", &self.url)
+            .field("bearer_token", &"[REDACTED]")
+            .field("body", &self.body)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1097,29 +1158,47 @@ pub enum OpenRouterChatError {
     MissingModelPricing { model: String },
     #[error("OpenRouter base URL is invalid")]
     InvalidBaseUrl,
-    #[error("OpenRouter request could not be serialized: {0}")]
+    #[error("AI provider request could not be serialized: {0}")]
     RequestJson(String),
-    #[error("OpenRouter transport failed: {0}")]
+    #[error("AI provider transport failed: {0}")]
     Transport(String),
-    #[error("OpenRouter rate limited the request")]
+    #[error("AI provider rate limited the request")]
     RateLimited {
         retry_after_seconds: Option<u64>,
         message: String,
     },
-    #[error("OpenRouter returned HTTP {status_code}: {message}")]
+    #[error("AI provider returned HTTP {status_code}: {message}")]
     Http { status_code: u16, message: String },
-    #[error("OpenRouter returned malformed JSON: {0}")]
+    #[error("AI provider returned malformed JSON: {0}")]
     InvalidJson(String),
-    #[error("OpenRouter response exceeded the safe size limit")]
+    #[error("AI provider response exceeded the safe size limit")]
     ResponseTooLarge,
-    #[error("OpenRouter response did not contain a valid completion")]
+    #[error("AI provider response did not contain a valid completion")]
     MalformedResponse,
-    #[error("OpenRouter stream ended with an incomplete UTF-8 or SSE frame")]
+    #[error("AI provider stream ended with an incomplete UTF-8 or SSE frame")]
     IncompleteStream,
-    #[error("OpenRouter stream returned an error: {0}")]
+    #[error("AI provider stream returned an error: {0}")]
     Stream(String),
-    #[error("OpenRouter spent too long thinking before answering")]
+    #[error("AI provider spent too long thinking before answering")]
     ThinkingTimeout,
+}
+
+/// Venice sends `null` for some fields that OpenRouter leaves out.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
+/// Venice reports a call's cost next to `usage` instead of in it, split by
+/// the balance that paid. A DIEM is worth one dollar.
+fn usage_with_cost(mut usage: Map<String, Value>, cost: &Value) -> Map<String, Value> {
+    if let Some(total) = add_costs(&cost["usd"], &cost["diem"]) {
+        usage.insert("cost".to_owned(), json!(total));
+    }
+    usage
 }
 
 #[derive(Deserialize)]
@@ -1134,8 +1213,10 @@ struct RawEnvelope {
     service_tier: Option<String>,
     #[serde(default)]
     choices: Vec<RawChoice>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     usage: Map<String, Value>,
+    #[serde(default)]
+    cost: Value,
 }
 
 #[derive(Deserialize)]
@@ -1150,9 +1231,9 @@ struct RawChoice {
 struct RawMessage {
     #[serde(default)]
     content: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     tool_calls: Vec<ToolCall>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     annotations: Vec<Value>,
 }
 
@@ -1168,8 +1249,10 @@ struct RawStreamEnvelope {
     service_tier: Option<String>,
     #[serde(default)]
     choices: Vec<RawStreamChoice>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     usage: Map<String, Value>,
+    #[serde(default)]
+    cost: Value,
     #[serde(default)]
     error: Option<Value>,
 }
@@ -1194,9 +1277,9 @@ struct RawStreamDelta {
     reasoning_content: Value,
     #[serde(default)]
     reasoning_details: Option<Vec<Value>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     tool_calls: Vec<RawStreamToolCall>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     annotations: Vec<Value>,
 }
 
@@ -1233,10 +1316,12 @@ fn response_message(body: &str) -> String {
     serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|value| {
-            value
-                .get("error")
-                .and_then(|error| error.get("message"))
-                .and_then(Value::as_str)
+            let error = value.get("error")?;
+            // Venice also sends the message as the error itself.
+            error
+                .get("message")
+                .unwrap_or(error)
+                .as_str()
                 .map(str::to_owned)
         })
         .filter(|message| !message.is_empty())
@@ -1349,7 +1434,7 @@ pub fn parse_chat_completion(
         upstream_provider: envelope.provider.filter(|value| !value.is_empty()),
         service_tier: envelope.service_tier.filter(|value| !value.is_empty()),
         annotations: message.annotations,
-        usage: envelope.usage,
+        usage: usage_with_cost(envelope.usage, &envelope.cost),
     })
 }
 
@@ -1529,7 +1614,7 @@ fn parse_sse_frame(frame: &[u8]) -> Result<Option<ChatStreamEvent>, OpenRouterCh
         upstream_provider: envelope.provider.filter(|value| !value.is_empty()),
         service_tier: envelope.service_tier.filter(|value| !value.is_empty()),
         annotations,
-        usage: envelope.usage,
+        usage: usage_with_cost(envelope.usage, &envelope.cost),
     }))))
 }
 
@@ -1620,11 +1705,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        ChatCompletionRequest, ChatMessage, ChatRole, ChatStreamChunk, ChatStreamEvent,
-        HttpRequest, HttpResponse, OPENROUTER_MAX_RESPONSE_BYTES, OpenRouterChatError,
-        OpenRouterPricingCache, OpenRouterStreamTransport, OpenRouterTransport,
-        ReqwestOpenRouterTransport, ToolCall, ToolFunctionCall, complete_with, parse_catalog_model,
-        parse_chat_completion, stream_with,
+        ChatCompletionRequest, ChatGateway, ChatMessage, ChatRole, ChatStreamChunk,
+        ChatStreamEvent, DEFAULT_VENICE_BASE_URL, HttpRequest, HttpResponse,
+        OPENROUTER_MAX_RESPONSE_BYTES, OpenRouterChatError, OpenRouterPricingCache,
+        OpenRouterStreamTransport, OpenRouterTransport, ReqwestOpenRouterTransport, ToolCall,
+        ToolFunctionCall, complete_with, parse_catalog_model, parse_chat_completion, stream_with,
     };
 
     fn serve_once(
@@ -2856,6 +2941,147 @@ mod tests {
             ))
         );
         assert!(!format!("{actual:?}").contains("synthetic-secret"));
+    }
+
+    #[test]
+    fn venice_requests_drop_openrouter_routing_and_rename_reasoning() -> TestResult {
+        let mut assistant = ChatMessage::assistant_tool_calls(Vec::new());
+        assistant.reasoning = Some("synthetic thought".to_owned());
+        assistant.reasoning_details = vec![json!({"type": "reasoning.text", "text": "kept"})];
+        let mut request = ChatCompletionRequest::new(
+            "synthetic/model",
+            vec![ChatMessage::text(ChatRole::User, "hola"), assistant],
+        );
+        request.prefer_fast_providers();
+        let openrouter = serde_json::to_value(&request)?;
+        assert!(openrouter["provider"].is_object());
+        assert!(openrouter.get("venice_parameters").is_none());
+        assert_eq!(openrouter["messages"][1]["reasoning"], "synthetic thought");
+        assert!(openrouter["messages"][1].get("reasoning_content").is_none());
+
+        request.for_venice();
+        assert_eq!(
+            serde_json::to_value(&request)?,
+            json!({
+                "model": "synthetic/model",
+                "messages": [
+                    {"role": "user", "content": "hola"},
+                    {
+                        "role": "assistant",
+                        "reasoning_content": "synthetic thought",
+                        "reasoning_details": [{"type": "reasoning.text", "text": "kept"}]
+                    }
+                ],
+                "venice_parameters": {"include_venice_system_prompt": false},
+                "stream": false
+            })
+        );
+        assert_eq!(ChatGateway::OpenRouter.name(), "openrouter");
+        assert_eq!(ChatGateway::Venice.name(), "venice");
+        Ok(())
+    }
+
+    #[test]
+    fn debug_output_of_a_request_hides_the_key() {
+        let request = HttpRequest {
+            url: "https://venice.example.test/chat/completions".to_owned(),
+            bearer_token: "synthetic-venice-key".to_owned(),
+            body: "{}".to_owned(),
+        };
+        assert_eq!(
+            format!("{request:?}"),
+            "HttpRequest { url: \"https://venice.example.test/chat/completions\", \
+             bearer_token: \"[REDACTED]\", body: \"{}\" }"
+        );
+    }
+
+    #[test]
+    fn venice_replies_keep_their_cost_and_accept_null_fields() -> TestResult {
+        for (cost, expected) in [
+            (json!({"usd": 0.00042, "diem": 0}), json!("0.00042")),
+            // A balance in DIEM can run out halfway through a call.
+            (json!({"usd": 0.0001, "diem": 0.0002}), json!("0.0003")),
+            (json!({"usd": 0.25}), json!(null)),
+            (json!(null), json!(null)),
+        ] {
+            let usage = json!({"prompt_tokens": 612, "completion_tokens": 146});
+            let whole = parse_chat_completion(
+                HttpResponse {
+                    status_code: 200,
+                    body: json!({
+                        "id": "chatcmpl-1",
+                        "model": "venice-model",
+                        "choices": [{"finish_reason": "stop", "message": {
+                            "role": "assistant",
+                            "content": "hola",
+                            "reasoning_content": null,
+                            "tool_calls": null,
+                            "annotations": null
+                        }}],
+                        "cost": cost,
+                        "usage": usage
+                    })
+                    .to_string(),
+                    headers: BTreeMap::new(),
+                },
+                "venice-model",
+            )?;
+            let events = [
+                json!({
+                    "id": "chatcmpl-1",
+                    "choices": [{"delta": {
+                        "content": "hola",
+                        "tool_calls": null,
+                        "annotations": null
+                    }}],
+                    "usage": null
+                }),
+                json!({"id": "chatcmpl-1", "choices": [], "usage": usage, "cost": cost}),
+            ]
+            .map(|event| format!("data: {event}\n\n").into_bytes());
+            let transport = StreamTransport {
+                chunks: [&events[..], &[b"data: [DONE]\n\n".to_vec()]].concat(),
+                failure: None,
+                requests: RefCell::new(Vec::new()),
+            };
+            let mut request = request();
+            request.stream = true;
+            let (result, events) = stream_events(
+                &transport,
+                "synthetic-key",
+                DEFAULT_VENICE_BASE_URL,
+                &request,
+                None,
+            );
+            result?;
+            let chunks = events.iter().filter_map(stream_chunk).collect::<Vec<_>>();
+            assert_eq!(whole.text, "hola");
+            assert_eq!(chunks[0].text, "hola");
+            assert!(chunks[0].usage.is_empty());
+            for usage in [&whole.usage, &chunks[1].usage] {
+                assert_eq!(usage["prompt_tokens"], 612);
+                assert_eq!(usage.get("cost").unwrap_or(&Value::Null), &expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn error_messages_are_read_from_objects_and_plain_strings() {
+        for (body, expected) in [
+            (
+                r#"{"error":"Insufficient balance"}"#,
+                "Insufficient balance",
+            ),
+            (r#"{"error":{"message":"overloaded"}}"#, "overloaded"),
+            (r#"{"error":{"message":7}}"#, "upstream request failed"),
+            (r#"{"error":{"code":"x"}}"#, "upstream request failed"),
+            (r#"{"error":""}"#, "upstream request failed"),
+            (r#"{"detail":"x"}"#, "upstream request failed"),
+            ("not json", "upstream request failed"),
+        ] {
+            assert_eq!(super::response_message(body), expected, "{body}");
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! OpenRouter replies, both whole and streamed in arbitrary chunks.
+//! OpenRouter and Venice replies, both whole and streamed in arbitrary chunks.
 
 #![no_main]
 
@@ -37,15 +37,8 @@ fuzz_target!(|input: (u8, &[u8])| {
         "synthetic/model",
     );
     let request = ChatCompletionRequest {
-        model: "synthetic/model".to_owned(),
-        messages: Vec::new(),
-        tools: Vec::new(),
-        tool_choice: None,
-        max_tokens: None,
-        temperature: None,
-        provider: None,
-        reasoning: None,
         stream: true,
+        ..ChatCompletionRequest::new("synthetic/model", Vec::new())
     };
     let _ = stream_with(
         &Chunks(bytes, usize::from(chunk_size)),

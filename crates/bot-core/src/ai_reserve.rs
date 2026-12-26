@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use crate::provider_pricing::{
     CREDIT_UNIT_USD_MICROS, DEEPSEEK_MODEL, FIRECRAWL_SEARCH_MAX_CREDITS,
-    FIRECRAWL_STANDARD_USD_MICROS_PER_CREDIT, TokenPricing,
+    FIRECRAWL_STANDARD_USD_MICROS_PER_CREDIT, TokenPricing, VENICE_UNCENSORED_MODEL,
     YOUTUBE_TRANSCRIPT_USD_MICROS_PER_SUCCESS,
 };
 
@@ -39,7 +39,10 @@ pub enum ReserveEstimateError {
 
 #[must_use]
 pub fn chat_output_token_limit(model: &str) -> i64 {
-    if model.split(':').next() == Some(DEEPSEEK_MODEL) {
+    if matches!(
+        model.split(':').next(),
+        Some(DEEPSEEK_MODEL | VENICE_UNCENSORED_MODEL)
+    ) {
         REASONING_CHAT_OUTPUT_TOKEN_LIMIT
     } else {
         CHAT_OUTPUT_TOKEN_LIMIT
@@ -304,6 +307,10 @@ mod tests {
     fn preserves_model_limits_credit_rounding_and_provider_reserves() {
         assert_eq!(
             chat_output_token_limit("deepseek/deepseek-v4.1-flash-1017:free"),
+            8_192
+        );
+        assert_eq!(
+            chat_output_token_limit("deepseek-v4-1-flash-1017-uncensored"),
             8_192
         );
         assert_eq!(chat_output_token_limit("other"), 1_024);

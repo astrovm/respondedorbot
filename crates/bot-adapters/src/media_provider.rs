@@ -107,6 +107,7 @@ pub fn describe_image_with<T: OpenRouterTransport>(
             ])),
             reasoning: None,
             reasoning_details: Vec::new(),
+            reasoning_content: None,
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),

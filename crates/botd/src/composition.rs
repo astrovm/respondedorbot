@@ -87,6 +87,7 @@ use bot_adapters::youtube_transcript::ReqwestYoutubeTranscriptTransport;
 use bot_core::ai_reserve::VISION_OUTPUT_TOKEN_LIMIT;
 use bot_core::charge_history::{ChargeHistoryEntry, ChargeHistoryGroup, ChargeHistoryPage};
 use bot_core::chat_config::ChatConfig;
+use bot_core::chat_model::ChatModel;
 use bot_core::command_state::{
     BOT_MESSAGE_METADATA_TTL_SECONDS, CHAT_HISTORY_WRITE_LIMIT, CHAT_STATE_TTL_SECONDS,
     IncomingCommandWritePlan, OutgoingCommandWritePlan,
@@ -157,6 +158,7 @@ use crate::task_tools::{
     TaskToolContext,
 };
 use crate::tool_requests::{ExternalToolExecutor, ExternalToolbox, ValidatedNativeToolPorts};
+use crate::venice::VeniceOptions;
 use crate::web_fetch_tool::{SharedRenderer, WebFetchTool};
 use crate::youtube::{NativeYoutubeContext, YoutubeContextRuntime};
 use bot_adapters::redis_poll_store::RedisPollStore;
@@ -3283,6 +3285,7 @@ pub struct NativeRuntimeOptions<'a> {
     pub openrouter_api_key: Option<String>,
     pub openrouter_base_url: Option<String>,
     pub openrouter_pricing: Option<Arc<OpenRouterPricingCache>>,
+    pub venice: Option<VeniceOptions>,
     pub firecrawl_api_key: Option<String>,
     pub supadata_api_key: Option<String>,
     pub apify_api_key: Option<String>,
@@ -3310,6 +3313,7 @@ struct OwnedNativeRuntimeOptions {
     openrouter_api_key: Option<String>,
     openrouter_base_url: Option<String>,
     openrouter_pricing: Option<Arc<OpenRouterPricingCache>>,
+    venice: Option<VeniceOptions>,
     firecrawl_api_key: Option<String>,
     supadata_api_key: Option<String>,
     apify_api_key: Option<String>,
@@ -3337,6 +3341,7 @@ impl OwnedNativeRuntimeOptions {
             openrouter_api_key: options.openrouter_api_key,
             openrouter_base_url: options.openrouter_base_url,
             openrouter_pricing: options.openrouter_pricing,
+            venice: options.venice,
             firecrawl_api_key: options.firecrawl_api_key,
             supadata_api_key: options.supadata_api_key,
             apify_api_key: options.apify_api_key,
@@ -3364,6 +3369,7 @@ impl OwnedNativeRuntimeOptions {
             openrouter_api_key: self.openrouter_api_key.clone(),
             openrouter_base_url: self.openrouter_base_url.clone(),
             openrouter_pricing: self.openrouter_pricing.clone(),
+            venice: self.venice.clone(),
             firecrawl_api_key: self.firecrawl_api_key.clone(),
             supadata_api_key: self.supadata_api_key.clone(),
             apify_api_key: self.apify_api_key.clone(),
@@ -3418,6 +3424,7 @@ struct ToolCaller {
     timezone_offset: i32,
     locale: bot_core::locale::Locale,
     photo_file_id: Option<String>,
+    chat_model: ChatModel,
 }
 
 /// Where a run records that it used a tool that acts.
@@ -3644,6 +3651,7 @@ impl ProductionToolFactory {
                             user_id: caller.user_id,
                             timezone_offset: caller.timezone_offset,
                             locale,
+                            chat_model: caller.chat_model,
                         },
                     );
                     if let Some(pricing) = self.openrouter_pricing.clone() {
@@ -3756,6 +3764,7 @@ impl ConversationToolFactory for ProductionToolFactory {
             timezone_offset: i32::try_from(input.timezone_offset_hours).unwrap_or_default(),
             locale,
             photo_file_id: input.photo_file_id.clone(),
+            chat_model: input.chat_model,
         };
         let images = self.images.as_ref().map(|images| {
             (
@@ -3792,6 +3801,7 @@ impl crate::native_ai::TaskToolFactory for ProductionToolFactory {
     fn create(
         &mut self,
         task: &bot_core::scheduled_tasks::ScheduledTask,
+        chat_model: ChatModel,
         execution_id: &str,
     ) -> Result<Box<dyn crate::chat_tool_loop::NativeToolRuntime>, String> {
         let locale = if task.locale == "en" {
@@ -3808,6 +3818,7 @@ impl crate::native_ai::TaskToolFactory for ProductionToolFactory {
             timezone_offset: task.timezone_offset,
             locale,
             photo_file_id: None,
+            chat_model,
         };
         let images = self.task_images.as_ref().map(|images| {
             (
@@ -4180,7 +4191,16 @@ fn build_native_dispatcher_with_stream_delivery(
             .with_media(Box::new(media))
             .with_compaction_scheduler(Box::new(compaction_scheduler));
             conversation = conversation.with_youtube(youtube);
-            dispatcher.with_ai_conversation_source(Box::new(conversation))
+            if let Some(venice) = &options.venice {
+                conversation = conversation.with_uncensored_model(OpenRouterChatStreamer::venice(
+                    ReqwestOpenRouterTransport::new()
+                        .map_err(CompositionError::OpenRouterChatTransport)?,
+                    venice,
+                ));
+            }
+            dispatcher
+                .with_uncensored_model(options.venice.is_some())
+                .with_ai_conversation_source(Box::new(conversation))
         }
         _ => dispatcher,
     };
@@ -4272,6 +4292,7 @@ pub fn build_native_runtime(
 mod tests {
     use crate::lightning_payments::OpenNodeOptions;
     use crate::test_env::fresh_op;
+    use crate::venice::VeniceOptions;
     use std::cell::RefCell;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
@@ -4332,6 +4353,7 @@ mod tests {
         HttpResponse as YahooHttpResponse, TransportFailureKind as YahooFailure, YahooChartRequest,
         YahooFinanceTransport, YahooSearchRequest,
     };
+    use bot_core::chat_model::ChatModel;
     use bot_core::greeting_commands::GreetingCategory;
     use bot_core::locale::Locale;
     use bot_core::market_prices::CryptoMarketProvider;
@@ -7781,6 +7803,7 @@ mod tests {
             openrouter_api_key: None,
             openrouter_base_url: None,
             openrouter_pricing: None,
+            venice: None,
             firecrawl_api_key: None,
             supadata_api_key: None,
             apify_api_key: None,
@@ -7806,6 +7829,7 @@ mod tests {
             openrouter_api_key: None,
             openrouter_base_url: None,
             openrouter_pricing: None,
+            venice: None,
             firecrawl_api_key: None,
             supadata_api_key: None,
             apify_api_key: None,
@@ -7837,6 +7861,7 @@ mod tests {
                 )
                 .must(),
             )),
+            venice: None,
             firecrawl_api_key: Some("synthetic-firecrawl-key".to_owned()),
             supadata_api_key: Some("synthetic-supadata-key".to_owned()),
             apify_api_key: Some("synthetic-apify-key".to_owned()),
@@ -8070,6 +8095,10 @@ mod tests {
             openrouter_api_key: Some("synthetic-ai-key".to_owned()),
             openrouter_base_url: Some("https://provider.example.test/v1".to_owned()),
             openrouter_pricing: None,
+            venice: Some(VeniceOptions {
+                api_key: "synthetic-venice-key".to_owned(),
+                base_url: "https://venice.example.test/api/v1".to_owned(),
+            }),
             firecrawl_api_key: Some("synthetic-search-key".to_owned()),
             supadata_api_key: Some("synthetic-supadata-key".to_owned()),
             apify_api_key: Some("synthetic-apify-key".to_owned()),
@@ -8138,6 +8167,7 @@ mod tests {
             timezone_offset_hours: i64::from(i32::MAX) + 1,
             creditless_limit: crate::ai_dispatch::CreditlessLimit::Group(10),
             group_pays_first: false,
+            chat_model: ChatModel::Standard,
             timestamp: 1_700_000_000,
             spontaneous: false,
             link_context: None,
@@ -8219,17 +8249,20 @@ mod tests {
         let task_names =
             |factory: &mut super::ProductionToolFactory,
              task: &bot_core::scheduled_tasks::ScheduledTask| {
-                crate::native_ai::TaskToolFactory::create(factory, task, "synthetic-run")
-                    .map(|tools| {
-                        tools
-                            .schemas()
-                            .iter()
-                            .filter_map(|schema| {
-                                schema["function"]["name"].as_str().map(str::to_owned)
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
+                crate::native_ai::TaskToolFactory::create(
+                    factory,
+                    task,
+                    ChatModel::Standard,
+                    "synthetic-run",
+                )
+                .map(|tools| {
+                    tools
+                        .schemas()
+                        .iter()
+                        .filter_map(|schema| schema["function"]["name"].as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
             };
         let names = task_names(&mut factory, &task);
         let expected = crate::native_tools::ALL_TOOLS
@@ -8245,11 +8278,16 @@ mod tests {
         assert!(!names.iter().any(|name| name == "send_media"));
         task.locale = "es".to_owned();
         assert!(
-            crate::native_ai::TaskToolFactory::create(&mut minimal, &task, "synthetic-run")
-                .is_ok_and(|tools| tools.contains("polymarket")
-                    && tools.contains("task_set")
-                    && !tools.contains("crypto_prices")
-                    && !tools.contains("generate_image"))
+            crate::native_ai::TaskToolFactory::create(
+                &mut minimal,
+                &task,
+                ChatModel::Standard,
+                "synthetic-run"
+            )
+            .is_ok_and(|tools| tools.contains("polymarket")
+                && tools.contains("task_set")
+                && !tools.contains("crypto_prices")
+                && !tools.contains("generate_image"))
         );
 
         // A run that acts is recorded, so a retry of it does not act again.
@@ -10646,6 +10684,7 @@ mod tests {
             timezone_offset_hours: -3,
             creditless_limit: crate::ai_dispatch::CreditlessLimit::Group(10),
             group_pays_first: false,
+            chat_model: ChatModel::Standard,
             timestamp: 1_700_000_000,
             spontaneous: false,
             link_context: None,
@@ -10689,6 +10728,37 @@ mod tests {
                 .cancel_task(tasks[0].task.id.as_str(), &chat_id.to_string())
                 .map_err(super::error_text)?
         );
+
+        // The uncensored model needs no catalog, so both a message and a task
+        // run of a chat that picked it can price a new task.
+        let uncensored = AiConversationInput {
+            chat_model: ChatModel::Uncensored,
+            ..input
+        };
+        let mut from_message = priced.create(&uncensored)?;
+        let mut from_task = crate::native_ai::TaskToolFactory::create(
+            &mut priced,
+            &tasks[0].task,
+            ChatModel::Uncensored,
+            "synthetic",
+        )?;
+        for (tools, text) in [
+            (&mut from_message as &mut dyn NativeToolRuntime, "first"),
+            (from_task.as_mut(), "second"),
+        ] {
+            let arguments = serde_json::json!({"text": text, "delay_seconds": 3600});
+            let result = tools.execute("task_set", &arguments, "synthetic-call");
+            assert!(result.output.starts_with("Task scheduled"), "{result:?}");
+        }
+        let tasks = store
+            .list_chat_tasks(&chat_id.to_string())
+            .map_err(super::error_text)?;
+        assert_eq!(tasks.len(), 2);
+        for task in tasks {
+            store
+                .cancel_task(task.task.id.as_str(), &chat_id.to_string())
+                .map_err(super::error_text)?;
+        }
         Ok(())
     }
 

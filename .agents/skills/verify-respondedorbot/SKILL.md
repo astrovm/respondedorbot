@@ -39,7 +39,8 @@ In `settings_buttons_follow_the_language_just_chosen`, private `/idioma ES`
 switches the buttons to **‹ Volver** and **Cerrar**. `/language en` switches
 them back to English. A group request requires authorization. Expect both
 `config_flows` cases to run. Group settings have 11 rows and private settings
-have six. The planner must reject a malformed `cfg:broken` tap with `Guard`.
+have six, plus the AI model row when the bot has a Venice key. The planner
+must reject a malformed `cfg:broken` tap with `Guard`.
 
 ## Read a poll after a vote changes
 
@@ -69,7 +70,7 @@ Delivery and restart behavior need the service tests in `docs/TESTING.md`.
 From the checkout root on a Podman host, run the focused integration test.
 The first build downloads the test image dependencies. The script starts its
 own PostgreSQL and Redis. The test runs the real binary with temporary rules
-and local Telegram, OpenRouter and OpenNode stand-ins.
+and local Telegram, OpenRouter, Venice and OpenNode stand-ins.
 
 ```sh
 scripts/check-container.sh test -p botd --test telegram_end_to_end
@@ -85,9 +86,10 @@ Redis port is missing.
 The assertions in `crates/botd/tests/telegram_end_to_end.rs` cover the
 `/help` keyboard, an edited `/ask hola` reply, and one poll despite a failed
 send and retry. The funded group drops from 4,507 to 4,506 internal units
-while the member keeps 230. Only the top-up offer is public. The synthetic
-Lightning payment notice goes to the payer privately. SIGINT must stop the
-bot cleanly.
+while the member keeps 230. A chat that picks the uncensored model in
+`/config` pays 102 units for each of its four Venice calls, and none of them
+reach OpenRouter. Only the top-up offer is public. The synthetic Lightning
+payment notice goes to the payer privately. SIGINT must stop the bot cleanly.
 
 ## Evidence and cleanup
 

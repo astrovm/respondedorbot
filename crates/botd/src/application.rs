@@ -36,6 +36,7 @@ use crate::operational_reporting::{
 use crate::reconciliation::ActiveOperationRegistry;
 use crate::runtime::{PollingRuntime, StepOutcome, UpdateFailure, UpdateHandler, UpdateSource};
 use crate::scheduler::SchedulerMode;
+use crate::venice::VeniceOptions;
 
 #[must_use]
 pub fn retry_delay(failure: &PollFailure) -> Duration {
@@ -390,6 +391,13 @@ fn opennode_options(config: &ProductionConfig) -> Option<OpenNodeOptions> {
     })
 }
 
+fn venice_options(config: &ProductionConfig) -> Option<VeniceOptions> {
+    config.venice_api_key().map(|api_key| VeniceOptions {
+        api_key: api_key.to_owned(),
+        base_url: config.venice_base_url.clone(),
+    })
+}
+
 fn build_operational_reporter(
     config: &ProductionConfig,
 ) -> Result<Arc<dyn OperationalReporter>, String> {
@@ -561,6 +569,7 @@ pub fn run_production(config: &ProductionConfig) -> Result<(), String> {
         openrouter_api_key: Some(config.openrouter_api_key().to_owned()),
         openrouter_base_url: config.openrouter_base_url.clone(),
         openrouter_pricing: Some(Arc::clone(&openrouter_pricing)),
+        venice: venice_options(config),
         firecrawl_api_key: config.firecrawl_api_key().map(str::to_owned),
         supadata_api_key: config.supadata_api_key().map(str::to_owned),
         apify_api_key: config.apify_api_key().map(str::to_owned),
@@ -580,6 +589,7 @@ pub fn run_production(config: &ProductionConfig) -> Result<(), String> {
         openrouter_api_key: config.openrouter_api_key(),
         openrouter_base_url,
         openrouter_pricing,
+        venice: venice_options(config),
         firecrawl_api_key: config.firecrawl_api_key(),
         system_prompt: &config.system_prompt,
         owner_token: &config.owner_token(),

@@ -1,5 +1,5 @@
-//! Runs the real `botd` binary against fake Telegram, OpenRouter and OpenNode
-//! servers, with real PostgreSQL and Redis, and checks what users would see.
+//! Runs the real `botd` binary against fake Telegram, OpenRouter, Venice and
+//! OpenNode servers, with real PostgreSQL and Redis, and checks what users would see.
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -36,6 +36,14 @@ const TOOL_REPLY_PREFIX: &str = "La herramienta devolvió ";
 /// A message with this text makes the fake model call `create_poll` first.
 const POLL_PROMPT: &str = "e2e poll check";
 const POLL_REPLY: &str = "Listo, ahí va la encuesta";
+/// What the fake Venice answers in a chat and in a scheduled task.
+const UNCENSORED_REPLY: &str = "Respuesta sintética sin censura";
+const UNCENSORED_TASK_REPLY: &str = "Tarea sintética sin censura";
+/// A message with this text makes the fake Venice schedule a task first.
+const TASK_PROMPT: &str = "e2e task check";
+const UNCENSORED_MODEL: &str = "deepseek-v4-1-flash-1017-uncensored";
+/// Every fake Venice call costs US$0.0051, which is 1.02 credits.
+const VENICE_CALL_UNITS: i64 = 102;
 const STARTING_CREDITS: i32 = 1_000;
 /// The private chat that gets the operational alerts.
 const ADMIN_ID: i64 = 8_200_000_000_001;
@@ -46,6 +54,7 @@ const REFUSAL_DELAY: Duration = Duration::from_millis(500);
 #[derive(Debug, Clone)]
 struct Recorded {
     path: String,
+    authorization: String,
     body: Value,
 }
 
@@ -247,15 +256,18 @@ fn serve_connection(stream: TcpStream, state: &FakeState) {
         .unwrap_or_default()
         .to_owned();
     let mut content_length = 0;
+    let mut authorization = String::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or_default() <= 2 {
             break;
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            content_length = value.trim().parse().unwrap_or_default();
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or_default();
+            } else if name.eq_ignore_ascii_case("authorization") {
+                value.trim().clone_into(&mut authorization);
+            }
         }
     }
     let mut body = vec![0; content_length];
@@ -267,6 +279,7 @@ fn serve_connection(stream: TcpStream, state: &FakeState) {
     if let Ok(mut requests) = state.requests.lock() {
         requests.push(Recorded {
             path: path.clone(),
+            authorization,
             body: body.clone(),
         });
     }
@@ -309,6 +322,9 @@ fn route(path: &str, body: &Value, state: &FakeState) -> (&'static str, String) 
     let path_only = path.split('?').next().unwrap_or_default();
     if let Some(method) = path_only.strip_prefix(&format!("/bot{TOKEN}/")) {
         return ("application/json", telegram_response(method, body, state));
+    }
+    if path_only == "/venice/v1/chat/completions" {
+        return venice_completion(body);
     }
     if path_only.ends_with("/chat/completions") {
         return openrouter_completion(body);
@@ -440,6 +456,53 @@ fn openrouter_completion(body: &Value) -> (&'static str, String) {
     )
 }
 
+/// Venice's own reply shape: null fields, `reasoning_content`, and the cost
+/// next to the usage in a last chunk without choices.
+fn venice_completion(body: &Value) -> (&'static str, String) {
+    let usage = json!({"prompt_tokens": 12, "completion_tokens": 6,
+        "prompt_tokens_details": null});
+    let cost = json!({"usd": 0.005, "diem": 0.000_1});
+    if body["stream"] != true {
+        let message = json!({"role": "assistant", "content": UNCENSORED_TASK_REPLY,
+            "reasoning_content": null, "tool_calls": null});
+        return (
+            "application/json",
+            json!({"id": "chatcmpl-e2e", "model": UNCENSORED_MODEL,
+                "choices": [{"message": message, "finish_reason": "stop"}],
+                "usage": usage, "cost": cost})
+            .to_string(),
+        );
+    }
+    let last = body["messages"].as_array().and_then(|all| all.last());
+    let schedules = last.is_some_and(|message| {
+        message["role"] == "user" && message["content"].to_string().contains(TASK_PROMPT)
+    });
+    let (delta, finish) = if schedules {
+        let arguments = json!({"text": "synthetic uncensored task", "delay_seconds": 1});
+        let call = json!({"name": "task_set", "arguments": arguments.to_string()});
+        let calls = json!([{"index": 0, "id": "call-e2e", "type": "function", "function": call}]);
+        (json!({"content": null, "tool_calls": calls}), "tool_calls")
+    } else {
+        (
+            json!({"content": UNCENSORED_REPLY, "tool_calls": null}),
+            "stop",
+        )
+    };
+    let frames = [
+        json!({"id": "chatcmpl-e2e", "model": UNCENSORED_MODEL, "usage": null,
+            "choices": [{"delta": {"reasoning_content": "synthetic thought"}}]}),
+        json!({"id": "chatcmpl-e2e", "model": UNCENSORED_MODEL,
+            "choices": [{"delta": delta, "finish_reason": finish}]}),
+        json!({"id": "chatcmpl-e2e", "model": UNCENSORED_MODEL, "choices": [],
+            "usage": usage, "cost": cost}),
+    ]
+    .map(|frame| format!("data: {frame}\n\n"));
+    (
+        "text/event-stream",
+        format!("{}data: [DONE]\n\n", frames.concat()),
+    )
+}
+
 /// First asks for the tool `call`, then answers with `reply` of what it returned.
 fn tool_round(
     messages: &[Value],
@@ -553,6 +616,8 @@ fn start_bot(
         .env("TELEGRAM_LONG_POLL_SECONDS", "1")
         .env("OPENROUTER_BASE_URL", format!("{base}/api/v1"))
         .env("OPENROUTER_API_KEY", "synthetic-ai-key")
+        .env("VENICE_BASE_URL", format!("{base}/venice/v1"))
+        .env("VENICE_API_KEY", "synthetic-venice-key")
         .env("COINMARKETCAP_KEY", "synthetic-market-key")
         .env("OPENNODE_API_KEY", "synthetic-lightning-key")
         .env("OPENNODE_API_URL", &base)
@@ -657,6 +722,7 @@ fn real_binary_answers_commands_buttons_and_ai_chat_then_shuts_down_cleanly() ->
         })
         * 100;
     let flows = exercise_main_flows(&server, &billing, user_id, first_update)
+        .and_then(|()| exercise_uncensored_model(&server, &billing, user_id, first_update))
         .and_then(|()| exercise_itcrm_outage(&server, user_id, first_update))
         .and_then(|()| exercise_group_topup(&server, &billing, user_id, first_update))
         .and_then(|()| exercise_admin_alerts(&server, &mut bot, &billing, user_id, first_update));
@@ -894,6 +960,134 @@ fn exercise_main_flows(
     let texts = server.state.sent_texts(user_id);
     assert!(texts.iter().any(|text| text == TRACE_LINE), "{texts:?}");
     assert!(texts.iter().all(|text| !text.contains("\\\"")), "{texts:?}");
+    Ok(())
+}
+
+/// Somebody picks the uncensored model in `/config`, talks to it, schedules a
+/// task with it and goes back to the standard one.
+fn exercise_uncensored_model(
+    server: &FakeServer,
+    billing: &BillingRepository,
+    user_id: i64,
+    first_update: i64,
+) -> TestResult {
+    let user_id = user_id + 700_000_000;
+    bot_adapters::postgres_pool::PostgresPool::shared(&std::env::var("TEST_DATABASE_URL")?)
+        .get()?
+        .execute(
+            "INSERT INTO onboarding_grants (user_id, credits, granted_at) \
+         VALUES ($1, 0, NOW() - INTERVAL '2 days')",
+            &[&user_id],
+        )?;
+    billing.mint_user_credits(
+        user_id,
+        STARTING_CREDITS,
+        None,
+        &format!("e2e-venice-mint:{user_id}"),
+    )?;
+
+    server.queue_update(private_message(first_update + 40, user_id, "/config"));
+    server.wait_for("the settings menu", |state| {
+        state
+            .keyboard(user_id, "Configuración")
+            .to_string()
+            .contains("cfg:page:model")
+    })?;
+    // Sends the chat a button press and waits for the menu it edits.
+    let choose = |update_id: i64, data: &str, chosen: &str| {
+        server.queue_update(button_press(update_id, user_id, data));
+        server.wait_for(chosen, |state| {
+            state
+                .telegram_calls("editMessageText")
+                .iter()
+                .filter(|body| body["chat_id"].as_i64() == Some(user_id))
+                .any(|body| body["reply_markup"].to_string().contains(chosen))
+        })
+    };
+    choose(first_update + 41, "cfg:model:uncensored", "✓ Sin censura")?;
+
+    let ask = "/ask sin filtros";
+    server.queue_update(private_message(first_update + 42, user_id, ask));
+    server.wait_for("the uncensored reply", |state| {
+        state
+            .sent_texts(user_id)
+            .iter()
+            .any(|text| text == UNCENSORED_REPLY)
+    })?;
+    let requests = |path: &str, text: &str| {
+        server
+            .state
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == path)
+            .filter(|request| request.body["messages"].to_string().contains(text))
+            .collect::<Vec<_>>()
+    };
+    let (venice, openrouter) = ("/venice/v1/chat/completions", "/api/v1/chat/completions");
+    let sent = requests(venice, "sin filtros");
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert_eq!(sent[0].authorization, "Bearer synthetic-venice-key");
+    assert_eq!(sent[0].body["model"], UNCENSORED_MODEL);
+    assert_eq!(
+        sent[0].body["venice_parameters"],
+        json!({"include_venice_system_prompt": false})
+    );
+    assert!(sent[0].body["provider"].is_null());
+    let prompt = sent[0].body["messages"].to_string();
+    assert!(prompt.contains("synthetic personality"), "{prompt}");
+    // The user pays exactly what Venice reported.
+    let starting = i64::from(STARTING_CREDITS);
+    let paid = |calls: i64| starting - calls * VENICE_CALL_UNITS;
+    server.wait_for("the uncensored reply to settle", |_| {
+        billing.get_balance("user", user_id).ok() == Some(paid(1))
+    })?;
+
+    // One call schedules the task, one confirms it and one runs it.
+    let ask = format!("/ask {TASK_PROMPT}");
+    server.queue_update(private_message(first_update + 43, user_id, &ask));
+    server.wait_for("the uncensored task", |state| {
+        state
+            .sent_texts(user_id)
+            .iter()
+            .any(|text| text.contains(UNCENSORED_TASK_REPLY))
+    })?;
+    server.wait_for("the uncensored task to settle", |_| {
+        billing.get_balance("user", user_id).ok() == Some(paid(4))
+    })?;
+    // Every hold was sized for the uncensored model, the task's included.
+    let holds =
+        bot_adapters::postgres_pool::PostgresPool::shared(&std::env::var("TEST_DATABASE_URL")?)
+            .get()?
+            .query(
+                "SELECT metadata->>'model', bool_or(metadata ? 'task_id') FROM credit_ledger \
+         WHERE user_id = $1 AND metadata ? 'model' GROUP BY 1",
+                &[&user_id],
+            )?
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect::<Vec<(String, bool)>>();
+    assert_eq!(holds, [(UNCENSORED_MODEL.to_owned(), true)]);
+    assert_eq!(requests(openrouter, "sin filtros").len(), 0);
+    assert_eq!(requests(openrouter, TASK_PROMPT).len(), 0);
+    assert_eq!(requests(openrouter, "synthetic uncensored task").len(), 0);
+
+    choose(first_update + 44, "cfg:model:standard", "✓ Normal")?;
+    server.queue_update(private_message(
+        first_update + 45,
+        user_id,
+        "/ask con filtros",
+    ));
+    server.wait_for("the standard reply", |state| {
+        state
+            .sent_texts(user_id)
+            .iter()
+            .any(|text| text == AI_REPLY)
+    })?;
+    assert_eq!(requests(venice, "con filtros").len(), 0);
+    let sent = requests(openrouter, "con filtros");
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert_eq!(sent[0].authorization, "Bearer synthetic-ai-key");
+    assert!(sent[0].body["venice_parameters"].is_null());
     Ok(())
 }
 

@@ -15,7 +15,9 @@ use bot_core::ai_reserve::{
 };
 use bot_core::ai_response_cleanup::cleanup_response;
 use bot_core::ai_usage::stable_provider_segment_id;
+use bot_core::chat_model::ChatModel;
 use bot_core::locale::{Locale, format_date};
+use bot_core::provider_pricing::VENICE_PROVIDER;
 use bot_core::provider_stream_policy::ProviderStreamEvent;
 use bot_core::text_cleanup::sanitize_summary_text;
 use chrono::{DateTime, FixedOffset, Offset, Utc};
@@ -339,6 +341,7 @@ struct PreparedPrompt<Tools> {
 
 pub struct NativeConversation<Provider, Tools, State, Billing> {
     provider: Provider,
+    uncensored_provider: Option<Provider>,
     tools: Tools,
     state: State,
     billing: Billing,
@@ -366,6 +369,7 @@ impl<Provider, Tools, State, Billing> NativeConversation<Provider, Tools, State,
     ) -> Self {
         Self {
             provider,
+            uncensored_provider: None,
             tools,
             state,
             billing,
@@ -385,6 +389,21 @@ impl<Provider, Tools, State, Billing> NativeConversation<Provider, Tools, State,
     pub fn with_openrouter_pricing(mut self, pricing: Arc<OpenRouterPricingCache>) -> Self {
         self.openrouter_pricing = Some(pricing);
         self
+    }
+
+    /// Answers the chats that pick the uncensored model with `provider`.
+    #[must_use]
+    pub fn with_uncensored_model(mut self, provider: Provider) -> Self {
+        self.uncensored_provider = Some(provider);
+        self
+    }
+
+    /// The provider and model that answer a message.
+    fn chat_model(&self, input: &AiConversationInput) -> (&Provider, &str) {
+        match (input.chat_model, &self.uncensored_provider) {
+            (ChatModel::Uncensored, Some(provider)) => (provider, ChatModel::Uncensored.id()),
+            _ => (&self.provider, &self.model),
+        }
     }
 
     #[must_use]
@@ -656,7 +675,7 @@ where
                 "estimated_prompt_messages".to_owned(),
                 json!(estimated_prompt_messages),
             ),
-            ("model".to_owned(), json!(self.model)),
+            ("model".to_owned(), json!(self.chat_model(input).1)),
         ]);
         metadata.insert("credit_scale".to_owned(), json!(100));
         self.billing.reserve(ReserveRequest {
@@ -1241,9 +1260,10 @@ where
         if let Some(saved) = self.saved_reply(&operation_id, &input) {
             return Ok(saved);
         }
+        let model = self.chat_model(&input).1.to_owned();
+        let model = model.as_str();
         let admission = vec![PromptMessage::text(PromptRole::User, "summary")];
-        let base_amount =
-            estimate_reserve(&admission, &self.model, self.openrouter_pricing.as_deref())?;
+        let base_amount = estimate_reserve(&admission, model, self.openrouter_pricing.as_deref())?;
         let base = self.reserve(
             &input,
             &operation_id,
@@ -1307,8 +1327,7 @@ where
                 .map(|message| PromptMessage::text(message.role, message.text)),
         );
         messages.push(PromptMessage::text(PromptRole::User, prompt));
-        let full_amount =
-            estimate_reserve(&messages, &self.model, self.openrouter_pricing.as_deref())?;
+        let full_amount = estimate_reserve(&messages, model, self.openrouter_pricing.as_deref())?;
         if full_amount > base_amount {
             let extension = self.reserve(
                 &input,
@@ -1329,7 +1348,8 @@ where
         }
 
         let (raw_text, mut segments, diagnostics, provider_failed) = match self
-            .provider
+            .chat_model(&input)
+            .0
             .stream_round_events(&messages, &[], &mut |event| {
                 let event = match event {
                     ProviderStreamEvent::ReasoningDelta(text) => AiStreamEvent::Thought(text),
@@ -1348,7 +1368,10 @@ where
                 (
                     partial.text,
                     partial.billing_segment.into_iter().collect::<Vec<_>>(),
-                    vec![format!("summary provider stream: {}", error.source)],
+                    vec![format!(
+                        "summary provider stream ({model}): {}",
+                        error.source
+                    )],
                     true,
                 )
             }
@@ -1405,6 +1428,7 @@ where
                     Locale::Es => "es",
                     Locale::En => "en",
                 },
+                input.chat_model,
                 self.openrouter_pricing.as_deref(),
             ) {
                 Ok(required) => required.max(1),
@@ -1452,12 +1476,13 @@ where
             };
         }
         let operation_id = operation_id(&input);
+        let model = self.chat_model(&input).1.to_owned();
+        let model = model.as_str();
         let admission = vec![PromptMessage::text(
             PromptRole::User,
             &provider_input.message_text,
         )];
-        let base_amount =
-            estimate_reserve(&admission, &self.model, self.openrouter_pricing.as_deref())?;
+        let base_amount = estimate_reserve(&admission, model, self.openrouter_pricing.as_deref())?;
         let base = self.reserve(
             &input,
             &operation_id,
@@ -1571,8 +1596,7 @@ where
                 return Err(error);
             }
         };
-        let full_amount =
-            estimate_reserve(&messages, &self.model, self.openrouter_pricing.as_deref())?;
+        let full_amount = estimate_reserve(&messages, model, self.openrouter_pricing.as_deref())?;
         if full_amount > base_amount {
             let extension = self.reserve(
                 &input,
@@ -1597,7 +1621,7 @@ where
 
         let loop_result = run_chat_tool_loop_events(
             &operation_id,
-            &self.provider,
+            self.chat_model(&input).0,
             &mut tools,
             &messages,
             self.max_tool_rounds,
@@ -1653,7 +1677,7 @@ where
             }
             Err(error) => {
                 eprintln!("{}", provider_failure_diagnostic(&operation_id, &error));
-                partial_failure(error)
+                partial_failure(error, model)
             }
         };
         segments.extend(chat_segments);
@@ -2219,6 +2243,7 @@ fn append_image_context(messages: &mut [PromptMessage], image: &PromptImage, loc
 
 fn partial_failure(
     error: ChatToolLoopError,
+    model: &str,
 ) -> (
     String,
     Vec<Value>,
@@ -2228,7 +2253,7 @@ fn partial_failure(
     Vec<String>,
 ) {
     let mut diagnostics = error.partial.diagnostics.clone();
-    diagnostics.push(format!("AI provider stream: {}", error.source));
+    diagnostics.push(format!("AI provider stream ({model}): {}", error.source));
     (
         error.partial.text.clone(),
         error.partial.billing_segments.clone(),
@@ -2244,7 +2269,12 @@ fn provider_failure_diagnostic(operation_id: &str, error: &ChatToolLoopError) ->
         .failed_round
         .billing_segment
         .as_ref()
-        .filter(|segment| segment.get("source").and_then(Value::as_str) == Some("openrouter"));
+        .filter(|segment| {
+            matches!(
+                segment.get("source").and_then(Value::as_str),
+                Some("openrouter" | VENICE_PROVIDER)
+            )
+        });
     let metadata = segment
         .and_then(|segment| segment.get("metadata"))
         .and_then(Value::as_object);
@@ -2498,7 +2528,9 @@ mod tests {
     use std::sync::Arc;
 
     use bot_adapters::openrouter_chat::{OpenRouterChatError, OpenRouterPricingCache};
-    use bot_core::provider_pricing::{DEEPSEEK_FLASH_MODEL, DEEPSEEK_MODEL};
+    use bot_core::provider_pricing::{
+        DEEPSEEK_FLASH_MODEL, DEEPSEEK_MODEL, VENICE_UNCENSORED_MODEL,
+    };
     use bot_core::provider_stream_policy::StreamToolCall;
     use bot_core::telegram_input::{ChatId, MessageId, UserId};
 
@@ -3070,6 +3102,7 @@ mod tests {
             timezone_offset_hours: -3,
             creditless_limit: CreditlessLimit::Group(5),
             group_pays_first: false,
+            chat_model: ChatModel::Standard,
             timestamp: 1_672_531_200,
             spontaneous: false,
             link_context: None,
@@ -3676,7 +3709,7 @@ mod tests {
         assert!(!diagnostic.contains('\n'));
         assert!(!diagnostic.contains("detail="));
 
-        let stream_error = ChatToolLoopError {
+        let mut stream_error = ChatToolLoopError {
             source: OpenRouterChatError::Stream(
                 "Telegram rejected the streamed response:\nBad Request".to_owned(),
             ),
@@ -3689,6 +3722,16 @@ mod tests {
                 .contains(r#"detail="Telegram rejected the streamed response:\nBad Request""#)
         );
         assert!(!diagnostic.contains('\n'));
+
+        for (source, generation) in [("venice", "chatcmpl-1"), ("firecrawl", "unknown")] {
+            stream_error.failed_round.billing_segment = Some(json!({
+                "source": source,
+                "metadata": {"provider_generation_id": "chatcmpl-1"}
+            }));
+            let diagnostic = provider_failure_diagnostic("ai:1:2:3", &stream_error);
+            let expected = format!("generation_id={generation} ");
+            assert!(diagnostic.contains(&expected), "{diagnostic}");
+        }
 
         let limit = tool_limit_diagnostic("ai:1:2:\n3", 5, 4);
         assert_eq!(
@@ -6134,6 +6177,143 @@ mod tests {
         assert_eq!(tokens, ["- synthetic item"]);
     }
 
+    fn venice_round(text: &str) -> ChatRoundResult {
+        ChatRoundResult {
+            billing_segment: Some(json!({
+                "kind": "chat",
+                "model": VENICE_UNCENSORED_MODEL,
+                "usage": {"cost": "0.0002"},
+                "source": "venice",
+                "metadata": {"provider": "venice", "provider_generation_id": "chatcmpl-1"}
+            })),
+            ..round(text, None)
+        }
+    }
+
+    /// A conversation whose standard provider would answer "standard".
+    fn uncensored_conversation(
+        rounds: Vec<Result<ChatRoundResult, ChatRoundError>>,
+    ) -> NativeConversation<Provider, Tools, State, Billing> {
+        conversation(vec![Ok(round("standard", None))], Billing::default()).with_uncensored_model(
+            Provider {
+                rounds: RefCell::new(rounds.into()),
+                prompts: RefCell::new(Vec::new()),
+            },
+        )
+    }
+
+    /// A catalog nobody answers: the standard model has no price then, so a
+    /// turn only works if every hold is sized for the uncensored one.
+    fn unreachable_catalog() -> Arc<OpenRouterPricingCache> {
+        Arc::new(OpenRouterPricingCache::new("synthetic-key", "not-a-url").must())
+    }
+
+    fn uncensored_input() -> AiConversationInput {
+        AiConversationInput {
+            chat_model: ChatModel::Uncensored,
+            ..input()
+        }
+    }
+
+    #[test]
+    fn a_chat_that_picked_the_uncensored_model_is_answered_and_billed_with_it() {
+        let mut service = uncensored_conversation(vec![Ok(venice_round("uncensored"))])
+            .with_openrouter_pricing(unreachable_catalog());
+        let (text, completion_id, _) = pending(reply(service.prepare(uncensored_input())));
+        assert_eq!(text, "uncensored");
+        assert!(service.provider.prompts.borrow().is_empty());
+        for reserve in &service.billing.reserves {
+            assert_eq!(reserve.metadata["model"], VENICE_UNCENSORED_MODEL);
+        }
+        assert_eq!(
+            service.complete_delivery(deliver(completion_id, true)),
+            Ok(())
+        );
+        assert_eq!(service.billing.settlements[0].actual_credit_units, 4);
+
+        // The other chats keep the standard model.
+        let mut service = uncensored_conversation(vec![Ok(venice_round("uncensored"))]);
+        let (text, ..) = reply(service.prepare(input()));
+        assert_eq!(text, "standard");
+        assert_eq!(
+            service.billing.reserves[0].metadata["model"],
+            DEEPSEEK_MODEL
+        );
+
+        // So do all of them when the bot has no uncensored provider.
+        let mut service = conversation(vec![Ok(round("standard", None))], Billing::default());
+        let (text, ..) = reply(service.prepare(uncensored_input()));
+        assert_eq!(text, "standard");
+        assert_eq!(
+            service.billing.reserves[0].metadata["model"],
+            DEEPSEEK_MODEL
+        );
+    }
+
+    #[test]
+    fn summaries_use_the_model_the_chat_picked() {
+        let mut service = uncensored_conversation(vec![Ok(venice_round("- uncensored item"))])
+            .with_openrouter_pricing(unreachable_catalog());
+        let (text, completion_id, _) = pending(command_reply(
+            service.prepare_summary_command_streaming(uncensored_input(), &mut ignore_token),
+        ));
+        assert_eq!(text, "- uncensored item");
+        assert!(service.provider.prompts.borrow().is_empty());
+        for reserve in &service.billing.reserves {
+            assert_eq!(reserve.metadata["model"], VENICE_UNCENSORED_MODEL);
+        }
+        assert_eq!(
+            service.complete_delivery(deliver(completion_id, true)),
+            Ok(())
+        );
+        assert_eq!(service.billing.settlements[0].actual_credit_units, 4);
+    }
+
+    #[test]
+    fn task_commands_check_credits_for_the_model_the_chat_picked() {
+        let mut service = uncensored_conversation(vec![Ok(venice_round("uncensored"))])
+            .with_openrouter_pricing(unreachable_catalog());
+        service.billing.personal_balance = Some(1_000);
+        let (text, ..) = reply(service.prepare(AiConversationInput {
+            command: "/task".to_owned(),
+            message_text: "synthetic reminder".to_owned(),
+            ..uncensored_input()
+        }));
+        assert_eq!(text, "uncensored");
+    }
+
+    #[test]
+    fn a_failed_uncensored_reply_is_refunded_and_never_answered_by_the_standard_model() {
+        let failed = || {
+            Err(ChatRoundError {
+                source: OpenRouterChatError::Http {
+                    status_code: 402,
+                    message: "Insufficient balance".to_owned(),
+                },
+                partial: Box::new(ChatRoundResult {
+                    billing_segment: None,
+                    ..round("", None)
+                }),
+            })
+        };
+        let mut service = uncensored_conversation(vec![failed(), failed(), failed()]);
+        let (text, completion_id, diagnostics) =
+            pending(reply(service.prepare(uncensored_input())));
+        assert_eq!(text, "I could not answer. Try again");
+        assert!(service.provider.prompts.borrow().is_empty());
+        assert_eq!(
+            diagnostics.last().map(String::as_str),
+            Some(
+                "AI provider stream (deepseek-v4-1-flash-1017-uncensored): AI provider returned HTTP 402: Insufficient balance"
+            )
+        );
+        assert_eq!(
+            service.complete_delivery(deliver(completion_id, true)),
+            Ok(())
+        );
+        assert_eq!(service.billing.settlements[0].actual_credit_units, 0);
+    }
+
     #[test]
     fn rejected_stream_consumers_fail_the_turn_with_a_refundable_fallback() {
         let mut service = conversation(
@@ -6176,7 +6356,7 @@ mod tests {
         assert_eq!(
             diagnostics,
             [
-                r#"summary provider stream: OpenRouter stream returned an error: synthetic rejection of Thought("synthetic reasoning")"#
+                r#"summary provider stream (deepseek/deepseek-v4.1-flash-1017): AI provider stream returned an error: synthetic rejection of Thought("synthetic reasoning")"#
             ]
         );
         assert_eq!(

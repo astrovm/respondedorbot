@@ -1160,6 +1160,7 @@ mod tests {
 
     use bot_adapters::redis_connection::RedisEndpoint;
     use bot_core::ai_prompt::PromptRole;
+    use bot_core::chat_model::ChatModel;
     use bot_core::locale::Locale;
     use bot_core::telegram_input::{ChatId, MessageId, UserId};
     use serde_json::json;
@@ -1279,6 +1280,7 @@ mod tests {
             timezone_offset_hours: -3,
             creditless_limit: crate::ai_dispatch::CreditlessLimit::Group(10),
             group_pays_first: false,
+            chat_model: ChatModel::Standard,
             timestamp: 1_700_000_000 + message_id,
             spontaneous: false,
             link_context: None,
@@ -1848,17 +1850,27 @@ mod tests {
             actual_credit_units: 0,
             delivered: true,
             reason: "synthetic".to_owned(),
-            billing_segments: vec![json!({
-                "kind": "chat",
-                "model": "deepseek/deepseek-v4.1-flash-1017",
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-                "source": "openrouter",
-                "metadata": {
-                    "provider": "openrouter",
-                    "provider_generation_id": "generation-pending",
-                    "provider_usage_pending": true
-                }
-            })],
+            billing_segments: vec![
+                json!({
+                    "kind": "chat",
+                    "model": "deepseek/deepseek-v4.1-flash-1017",
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    "source": "openrouter",
+                    "metadata": {
+                        "provider": "openrouter",
+                        "provider_generation_id": "generation-pending",
+                        "provider_usage_pending": true
+                    }
+                }),
+                // A priced call in the same reply doesn't close it early.
+                json!({
+                    "kind": "chat",
+                    "model": "deepseek-v4-1-flash-1017-uncensored",
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": "0.0003"},
+                    "source": "venice",
+                    "metadata": {"provider": "venice"}
+                }),
+            ],
         });
 
         assert_eq!(result, Ok(()));

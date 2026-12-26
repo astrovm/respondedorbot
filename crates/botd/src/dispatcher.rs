@@ -31,6 +31,7 @@ use bot_core::chat_limits::{
     classify_limit_command, limit_admin_target, limit_result_reply, plan_limit_command,
     render_limit_list, unlimit_result_reply,
 };
+use bot_core::chat_model::ChatModel;
 use bot_core::command_parsing::{bang_command_as_slash, parse_command};
 use bot_core::command_state::{
     IncomingCommandState, IncomingCommandWritePlan, OutgoingCommandState, OutgoingCommandWritePlan,
@@ -39,7 +40,7 @@ use bot_core::command_state::{
 use bot_core::config_callbacks::{
     ConfigCallbackDiagnostic, ConfigCallbackOutcome, plan_config_callback,
 };
-use bot_core::config_command::{plan_config_command, render_config_page};
+use bot_core::config_command::{ConfigMenu, plan_config_command, render_config_page};
 use bot_core::devo::{
     DevoCommandPlan, DevoQuotes, DevoReply, calculate_devo, plan_devo_command, render_devo_reply,
     render_devo_result,
@@ -1427,6 +1428,8 @@ pub struct NativeDispatcher<Config, Actions, State, Values, Random, Authorizatio
     admin_credit_sink: Option<Box<dyn AdminCreditSink>>,
     admin_creditlog_source: Option<Box<dyn AdminCreditLogSource>>,
     lightning_checkout: Option<Box<dyn LightningCheckout>>,
+    /// The bot can reach the uncensored model, so chats may pick it.
+    uncensored_model: bool,
     ban_store: Option<Box<dyn ChatBanStore>>,
     /// Resolves the @username in ban and limit commands.
     member_source: Option<Box<dyn crate::chat_members_tool::ChatMemberSource>>,
@@ -1498,6 +1501,7 @@ where
             admin_credit_sink: None,
             admin_creditlog_source: None,
             lightning_checkout: None,
+            uncensored_model: false,
             ban_store: None,
             member_source: None,
             limit_store: None,
@@ -1583,6 +1587,23 @@ where
     pub fn with_admin_creditlog_source(mut self, source: Box<dyn AdminCreditLogSource>) -> Self {
         self.admin_creditlog_source = Some(source);
         self
+    }
+
+    /// Offers the uncensored model in `/config`.
+    #[must_use]
+    pub const fn with_uncensored_model(mut self, available: bool) -> Self {
+        self.uncensored_model = available;
+        self
+    }
+
+    /// The model that answers in a chat. A chat that picked the uncensored
+    /// one falls back to the standard model while the bot can't reach it.
+    fn chat_model(&self, config: &ChatConfig) -> ChatModel {
+        if self.uncensored_model {
+            config.ai_model
+        } else {
+            ChatModel::Standard
+        }
     }
 
     #[must_use]
@@ -5124,6 +5145,10 @@ where
             &context.chat_type,
         );
         let is_group = is_group_chat_type(Some(&context.chat_type));
+        let menu = ConfigMenu {
+            is_group,
+            uncensored_model: self.uncensored_model,
+        };
         self.state_diagnostics.clear();
         if is_group {
             let authorization = context.user_id.map_or(
@@ -5173,7 +5198,7 @@ where
             if page == "close" {
                 self.delete_best_effort("callback", chat_id, message_id, None);
             } else {
-                let (text, keyboard) = render_config_page(&current_config, locale, is_group, page);
+                let (text, keyboard) = render_config_page(&current_config, locale, menu, page);
                 self.actions
                     .try_edit(TelegramAction::EditMessage {
                         chat_id,
@@ -5185,7 +5210,12 @@ where
             }
             return Ok(DispatchOutcome::Handled);
         }
-        let (outcome, config) = plan_config_callback(&context.data, &current_config);
+        let (outcome, mut config) = plan_config_callback(&context.data, &current_config);
+        // An older menu can still show the uncensored model after the bot
+        // stops offering it. The standard one always works.
+        if self.chat_model(&config) != config.ai_model {
+            config.ai_model = current_config.ai_model;
+        }
         let (changed, diagnostic) = match outcome {
             ConfigCallbackOutcome::Render {
                 changed,
@@ -5226,7 +5256,7 @@ where
         let (rendered_text, rendered_markup) = render_config_page(
             &config,
             rendered_locale,
-            is_group,
+            menu,
             context.data.split(':').nth(1).unwrap_or("home"),
         );
         let edit = TelegramAction::EditMessage {
@@ -6032,6 +6062,7 @@ where
             timezone_offset_hours: config.timezone_offset,
             creditless_limit,
             group_pays_first: config.group_pays_first,
+            chat_model: self.chat_model(config),
             timestamp,
             spontaneous,
             link_context: None,
@@ -6225,6 +6256,7 @@ where
             return Ok(DispatchOutcome::Unsupported);
         };
         let creditless_limit = self.creditless_limit(message, (chat_id, sender_id), config);
+        let chat_model = self.chat_model(config);
         let Some(source) = self.ai_conversation_source.as_mut() else {
             return Err(DispatchError::MissingService("AI conversation"));
         };
@@ -6255,6 +6287,7 @@ where
             timezone_offset_hours: config.timezone_offset,
             creditless_limit,
             group_pays_first: config.group_pays_first,
+            chat_model,
             timestamp,
             spontaneous: false,
             link_context: None,
@@ -6416,6 +6449,7 @@ where
             timezone_offset_hours: config.timezone_offset,
             creditless_limit,
             group_pays_first: config.group_pays_first,
+            chat_model: self.chat_model(config),
             timestamp,
             spontaneous: false,
             link_context: None,
@@ -6872,7 +6906,10 @@ where
             &self.bot_name,
             locale,
             &config,
-            is_group,
+            ConfigMenu {
+                is_group,
+                uncensored_model: self.uncensored_model,
+            },
         ) {
             StatelessCommandPlan::Action(action)
         } else if let Some(action) = plan_topup_command(
@@ -7626,6 +7663,7 @@ mod tests {
 
     use bot_adapters::telegram_polling::{IncomingEvent, IncomingMessage, IncomingUpdate};
     use bot_core::chat_config::ChatConfig;
+    use bot_core::chat_model::ChatModel;
     use bot_core::command_state::{IncomingCommandWritePlan, OutgoingCommandWritePlan};
     use bot_core::telegram_actions::{MAX_TELEGRAM_TEXT_LENGTH, SendMessage, TelegramAction};
     use bot_core::telegram_input::{Attachment, ChatId, MessageContent, MessageId, UserId};
@@ -12262,6 +12300,121 @@ mod tests {
                 .iter()
                 .any(|action| matches!(action, TelegramAction::SetCommands { .. }))
         );
+    }
+
+    /// A dispatcher for a chat that stored `ai_model`.
+    fn model_dispatcher(
+        ai_model: ChatModel,
+        available: bool,
+    ) -> NativeDispatcher<Config, Actions, State, Values, Samples, Authorization> {
+        NativeDispatcher::new(
+            Config {
+                value: Ok(ChatConfig {
+                    ai_model,
+                    ..ChatConfig::default()
+                }),
+                chat_ids: Vec::new(),
+            },
+            Actions::default(),
+            State::default(),
+            values(),
+            random(),
+            authorization(),
+            "@mybot",
+        )
+        .with_uncensored_model(available)
+    }
+
+    #[test]
+    fn config_offers_the_ai_model_only_when_the_bot_can_reach_it() {
+        for available in [true, false] {
+            let mut dispatcher = model_dispatcher(ChatModel::Standard, available);
+            assert_eq!(
+                dispatcher.dispatch(update("/config", Some("es"))),
+                Ok(DispatchOutcome::Handled)
+            );
+            let menu = format!("{:?}", first_sent(&dispatcher.actions.0));
+            assert_eq!(menu.contains("cfg:page:model"), available, "{menu}");
+
+            // A button of an older menu opens the page only if it is offered.
+            let mut dispatcher = model_dispatcher(ChatModel::Standard, available);
+            assert_eq!(
+                dispatcher.dispatch(callback_update("cfg:page:model", "private", Some("es"))),
+                Ok(DispatchOutcome::Handled)
+            );
+            let page = format!("{:?}", dispatcher.actions.0);
+            assert_eq!(page.contains("cfg:model:uncensored"), available, "{page}");
+        }
+    }
+
+    #[test]
+    fn choosing_the_ai_model_saves_it_and_shows_the_new_choice() {
+        let mut dispatcher = model_dispatcher(ChatModel::Standard, true);
+        assert_eq!(
+            dispatcher.dispatch(callback_update(
+                "cfg:model:uncensored",
+                "private",
+                Some("es")
+            )),
+            Ok(DispatchOutcome::Handled)
+        );
+        assert_eq!(
+            dispatcher
+                .config
+                .value
+                .as_ref()
+                .map(|config| config.ai_model),
+            Ok(ChatModel::Uncensored)
+        );
+        let page = format!("{:?}", dispatcher.actions.0.first());
+        assert!(page.contains("✓ Sin censura"), "{page}");
+    }
+
+    #[test]
+    fn an_older_menu_cannot_pick_a_model_the_bot_no_longer_offers() {
+        for (stored, button, expected) in [
+            (ChatModel::Standard, "uncensored", ChatModel::Standard),
+            (ChatModel::Uncensored, "uncensored", ChatModel::Uncensored),
+            (ChatModel::Uncensored, "standard", ChatModel::Standard),
+        ] {
+            let mut dispatcher = model_dispatcher(stored, false);
+            assert_eq!(
+                dispatcher.dispatch(callback_update(
+                    &format!("cfg:model:{button}"),
+                    "private",
+                    Some("es")
+                )),
+                Ok(DispatchOutcome::Handled)
+            );
+            let saved = dispatcher.config.value.map(|config| config.ai_model);
+            assert_eq!(saved, Ok(expected), "{stored:?} {button}");
+            let page = format!("{:?}", dispatcher.actions.0);
+            assert!(!page.contains("cfg:model:"), "{page}");
+        }
+    }
+
+    #[test]
+    fn every_ai_request_carries_the_model_the_chat_picked() {
+        for (picked, available, expected) in [
+            (ChatModel::Uncensored, true, ChatModel::Uncensored),
+            (ChatModel::Uncensored, false, ChatModel::Standard),
+            (ChatModel::Standard, true, ChatModel::Standard),
+        ] {
+            for command in ["/ask hola", "/transcript", "/resumen"] {
+                let (mut source, (prepared, ..)) = ai_source(Ok(AiPreparation::silent()));
+                source.media_preparation = Some(Ok(AiPreparation::silent()));
+                source.summary_preparation = Some(Ok(AiPreparation::silent()));
+                let mut dispatcher = model_dispatcher(picked, available)
+                    .with_ai_conversation_source(Box::new(source));
+                let _outcome = dispatcher.dispatch(update(command, Some("es")));
+                let models = prepared
+                    .borrow()
+                    .iter()
+                    .map(|input| input.chat_model)
+                    .collect::<Vec<_>>();
+                assert_eq!(models, [expected], "{command}");
+            }
+        }
     }
 
     #[test]

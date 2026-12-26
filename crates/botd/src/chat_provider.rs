@@ -1,4 +1,4 @@
-//! OpenRouter streaming rounds with partial-usage preservation.
+//! Streaming chat rounds with partial-usage preservation.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -6,17 +6,20 @@ use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bot_adapters::openrouter_chat::{
-    ChatCompletionRequest, ChatMessage, ChatRole, ChatStreamEvent, HttpRequest,
+    ChatCompletionRequest, ChatGateway, ChatMessage, ChatRole, ChatStreamEvent, HttpRequest,
     OpenRouterChatError, OpenRouterPricingCache, OpenRouterStreamTransport, ReasoningConfig,
     ToolCall, ToolFunctionCall, stream_with,
 };
 use bot_core::ai_prompt::{PromptContent, PromptMessage, PromptRole};
 use bot_core::ai_reserve::chat_output_token_limit;
+use bot_core::chat_model::ChatModel;
 use bot_core::provider_stream_policy::{
     ProviderStreamEvent, StreamToolCall, accumulate_stream_tool_calls,
 };
 use serde_json::{Map, Value, json};
 use thiserror::Error;
+
+use crate::venice::VeniceOptions;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatRoundResult {
@@ -42,7 +45,7 @@ impl ChatRoundResult {
 }
 
 #[derive(Debug, Error)]
-#[error("native OpenRouter stream failed: {source}")]
+#[error("native AI stream failed: {source}")]
 pub struct ChatRoundError {
     pub source: OpenRouterChatError,
     pub partial: Box<ChatRoundResult>,
@@ -62,8 +65,11 @@ struct ProviderRoundMetadata {
 /// "thinking" for minutes; the round is cut so the tool loop can answer.
 const THINKING_TIME_LIMIT: Duration = Duration::from_secs(45);
 
+/// Streams chat rounds from OpenRouter, or from Venice for the uncensored
+/// model.
 pub struct OpenRouterChatStreamer<Transport> {
     transport: Transport,
+    gateway: ChatGateway,
     api_key: String,
     base_url: String,
     model: String,
@@ -76,11 +82,26 @@ impl<Transport> OpenRouterChatStreamer<Transport> {
     pub fn new(transport: Transport, api_key: &str, base_url: &str, model: &str) -> Self {
         Self {
             transport,
+            gateway: ChatGateway::OpenRouter,
             api_key: api_key.to_owned(),
             base_url: base_url.to_owned(),
             model: model.to_owned(),
             pricing: None,
             thinking_limit: THINKING_TIME_LIMIT,
+        }
+    }
+
+    /// Streams the uncensored model from Venice.
+    #[must_use]
+    pub fn venice(transport: Transport, options: &VeniceOptions) -> Self {
+        Self {
+            gateway: ChatGateway::Venice,
+            ..Self::new(
+                transport,
+                &options.api_key,
+                &options.base_url,
+                ChatModel::Uncensored.id(),
+            )
         }
     }
 
@@ -134,6 +155,9 @@ impl<Transport> OpenRouterChatStreamer<Transport> {
             });
         }
         request.stream = true;
+        if self.gateway == ChatGateway::Venice {
+            request.for_venice();
+        }
         Ok(request)
     }
 }
@@ -261,8 +285,13 @@ impl<Transport: OpenRouterStreamTransport> OpenRouterChatStreamer<Transport> {
                 Ok(())
             },
         );
-        result.billing_segment =
-            provider_segment(&self.model, metadata, usage, stream_result.is_err());
+        result.billing_segment = provider_segment(
+            self.gateway,
+            &self.model,
+            metadata,
+            usage,
+            stream_result.is_err(),
+        );
         match stream_result {
             Ok(()) => Ok(result),
             Err(source) => Err(ChatRoundError {
@@ -305,6 +334,7 @@ fn replace_nonempty(target: &mut Option<String>, value: Option<String>) {
 }
 
 fn provider_segment(
+    gateway: ChatGateway,
     requested_model: &str,
     metadata: ProviderRoundMetadata,
     usage: Map<String, Value>,
@@ -316,7 +346,7 @@ fn provider_segment(
     let model = metadata
         .resolved_model
         .unwrap_or_else(|| requested_model.to_owned());
-    let mut segment_metadata = Map::from_iter([("provider".to_owned(), json!("openrouter"))]);
+    let mut segment_metadata = Map::from_iter([("provider".to_owned(), json!(gateway.name()))]);
     if model != requested_model {
         segment_metadata.insert("requested_model".to_owned(), json!(requested_model));
     }
@@ -331,7 +361,8 @@ fn provider_segment(
         metadata.upstream_provider,
     );
     insert_optional(&mut segment_metadata, "service_tier", metadata.service_tier);
-    if interrupted || usage.is_empty() {
+    // Only OpenRouter can be asked for a call's cost later.
+    if gateway == ChatGateway::OpenRouter && (interrupted || usage.is_empty()) {
         segment_metadata.insert("provider_usage_pending".to_owned(), json!(true));
     }
     let citation_count = metadata
@@ -349,7 +380,7 @@ fn provider_segment(
         "kind": "chat",
         "model": model,
         "usage": usage,
-        "source": "openrouter",
+        "source": gateway.name(),
         "metadata": segment_metadata,
     }))
 }
@@ -403,6 +434,7 @@ fn openrouter_message(message: &PromptMessage) -> ChatMessage {
         content,
         reasoning,
         reasoning_details,
+        reasoning_content: None,
         name: None,
         tool_call_id: message.tool_call_id.clone(),
         tool_calls: message
@@ -493,6 +525,7 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::OpenRouterChatStreamer;
+    use crate::venice::VeniceOptions;
 
     struct Transport {
         chunks: Vec<Vec<u8>>,
@@ -1121,14 +1154,150 @@ mod tests {
         Ok(())
     }
 
+    fn venice_provider(chunks: Vec<Vec<u8>>) -> OpenRouterChatStreamer<Transport> {
+        OpenRouterChatStreamer::venice(
+            Transport {
+                chunks,
+                failure: None,
+                requests: RefCell::new(Vec::new()),
+            },
+            &VeniceOptions {
+                api_key: "synthetic-venice-key".to_owned(),
+                base_url: "https://venice.example.test/api/v1".to_owned(),
+            },
+        )
+    }
+
+    fn venice_frames(frames: &[Value]) -> Vec<Vec<u8>> {
+        frames
+            .iter()
+            .map(|frame| format!("data: {frame}\n\n").into_bytes())
+            .chain([b"data: [DONE]\n\n".to_vec()])
+            .collect()
+    }
+
+    #[test]
+    fn venice_rounds_send_its_own_request_and_bill_the_cost_it_reports()
+    -> crate::test_env::TestResult {
+        let provider = venice_provider(venice_frames(&[
+            json!({
+                "id": "chatcmpl-1",
+                "model": "deepseek-v4-1-flash-1017-uncensored",
+                "choices": [{"delta": {"reasoning_content": "checking"}}]
+            }),
+            json!({"choices": [{"delta": {"content": "hola"}, "finish_reason": "stop"}]}),
+            json!({
+                "choices": [],
+                "usage": {"prompt_tokens": 612, "completion_tokens": 146},
+                "cost": {"usd": 0.000_2, "diem": 0}
+            }),
+        ]));
+        let mut conversation = messages();
+        conversation[1].reasoning = Some("earlier thought".to_owned());
+        let result = provider.stream_round(&conversation, &[], |_text| Ok(()))?;
+
+        assert_eq!(result.text, "hola");
+        assert_eq!(result.reasoning, "checking");
+        assert_eq!(
+            result.billing_segment,
+            Some(json!({
+                "kind": "chat",
+                "model": "deepseek-v4-1-flash-1017-uncensored",
+                "usage": {"prompt_tokens": 612, "completion_tokens": 146, "cost": "0.0002"},
+                "source": "venice",
+                "metadata": {
+                    "provider": "venice",
+                    "provider_generation_id": "chatcmpl-1"
+                }
+            }))
+        );
+        let request = &provider.transport.requests.borrow()[0];
+        assert_eq!(
+            request.url,
+            "https://venice.example.test/api/v1/chat/completions"
+        );
+        assert_eq!(request.bearer_token, "synthetic-venice-key");
+        let body: Value = serde_json::from_str(&request.body)?;
+        assert_eq!(body["model"], "deepseek-v4-1-flash-1017-uncensored");
+        assert_eq!(body["max_tokens"], 8_192);
+        assert_eq!(body["stream"], true);
+        assert_eq!(
+            body["venice_parameters"],
+            json!({"include_venice_system_prompt": false})
+        );
+        assert!(body.get("provider").is_none());
+        assert_eq!(body["messages"][1]["reasoning_content"], "earlier thought");
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_venice_round_does_not_wait_for_a_cost_nobody_can_look_up()
+    -> crate::test_env::TestResult {
+        let mut provider = venice_provider(vec![
+            b"data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"ho\"}}]}\n\n"
+                .to_vec(),
+        ]);
+        provider.transport.failure = Some(OpenRouterChatError::IncompleteStream);
+        let error = provider
+            .stream_round(&messages(), &[], |_text| Ok(()))
+            .err()
+            .ok_or("the round fails")?;
+        assert_eq!(error.partial.text, "ho");
+        assert_eq!(
+            error.partial.billing_segment,
+            Some(json!({
+                "kind": "chat",
+                "model": "deepseek-v4-1-flash-1017-uncensored",
+                "usage": {},
+                "source": "venice",
+                "metadata": {
+                    "provider": "venice",
+                    "provider_generation_id": "chatcmpl-1"
+                }
+            }))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_openrouter_calls_with_unknown_usage_wait_for_their_cost() {
+        let usage = Map::from_iter([("cost".to_owned(), json!(0.000_1))]);
+        for (gateway, usage, interrupted, pending) in [
+            (super::ChatGateway::OpenRouter, usage.clone(), false, false),
+            (super::ChatGateway::OpenRouter, usage.clone(), true, true),
+            (super::ChatGateway::OpenRouter, Map::new(), false, true),
+            (super::ChatGateway::Venice, usage, true, false),
+            (super::ChatGateway::Venice, Map::new(), false, false),
+        ] {
+            let metadata = super::ProviderRoundMetadata {
+                generation_id: Some("generation-9".to_owned()),
+                ..super::ProviderRoundMetadata::default()
+            };
+            let segment =
+                super::provider_segment(gateway, "requested/model", metadata, usage, interrupted)
+                    .unwrap_or(Value::Null);
+            assert_eq!(
+                segment["metadata"]["provider_usage_pending"] == true,
+                pending,
+                "{segment}"
+            );
+        }
+    }
+
     #[test]
     fn segments_without_a_resolved_model_are_billed_to_the_requested_model() {
         let metadata = super::ProviderRoundMetadata {
             generation_id: Some("generation-9".to_owned()),
             ..super::ProviderRoundMetadata::default()
         };
-        let segment = super::provider_segment("requested/model", metadata, Map::new(), true)
-            .unwrap_or(Value::Null);
+        let segment = super::provider_segment(
+            super::ChatGateway::OpenRouter,
+            "requested/model",
+            metadata,
+            Map::new(),
+            true,
+        )
+        .unwrap_or(Value::Null);
         assert_eq!(segment["model"], "requested/model");
         assert!(segment["metadata"].get("requested_model").is_none());
         assert_eq!(
