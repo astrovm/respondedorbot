@@ -1,18 +1,25 @@
 //! The `generate_image` tool: makes a picture, or edits the photo in the
-//! message, with an OpenRouter image model and sends it to the chat.
+//! message, with an OpenRouter image model and sends it to the chat. In the
+//! chats that pick the uncensored model, Venice makes the fast new pictures.
+//! It never edits photos, which can show real people.
 //!
 //! The picture is paid like the rest of the reply. The tool holds the
 //! model's highest price from the payer's balance before the call, and the
-//! reply's settlement charges what OpenRouter reports and gives back the rest.
+//! reply's settlement charges what OpenRouter reports, or Venice's published
+//! price, and gives back the rest.
 
 use bot_adapters::openrouter_chat::{OpenRouterChatError, ReqwestOpenRouterTransport};
 use bot_adapters::openrouter_image::{
     GeneratedImage, ImageRequest, SourceImage, generate_image_with,
 };
+use bot_adapters::venice_image::generate_venice_image_with;
 use bot_core::ai_reserve::credit_units_from_usd_micros;
 use bot_core::locale::Locale;
 use bot_core::media_reply::classify_media;
-use bot_core::provider_pricing::{BEST_IMAGE_MODEL, FAST_IMAGE_MODEL, ImageModel};
+use bot_core::provider_pricing::{
+    BEST_IMAGE_MODEL, FAST_IMAGE_MODEL, ImageModel, OPENROUTER_PROVIDER, UNCENSORED_IMAGE_MODEL,
+    VENICE_PROVIDER,
+};
 use serde_json::{Map, Value, json};
 
 use crate::chat_tool_loop::ToolExecutionResult;
@@ -24,6 +31,7 @@ use crate::media_tools::{
 };
 use crate::tool_output;
 use crate::tool_requests::{ExternalToolExecutor, ExternalToolRequest};
+use crate::venice::VeniceOptions;
 
 const TOOL: &str = "generate_image";
 /// The reservation kind and the billing segment kind of a picture.
@@ -35,27 +43,48 @@ pub trait ImageGenerator {
     fn generate(&self, request: &ImageRequest<'_>) -> Result<GeneratedImage, OpenRouterChatError>;
 }
 
-pub struct OpenRouterImageGenerator<Transport = ReqwestOpenRouterTransport> {
+/// Sends each request to the provider that runs its model.
+pub struct ProviderImageGenerator<Transport = ReqwestOpenRouterTransport> {
     transport: Transport,
     api_key: String,
     base_url: String,
+    venice: Option<VeniceOptions>,
 }
 
-impl<Transport> OpenRouterImageGenerator<Transport> {
+impl<Transport> ProviderImageGenerator<Transport> {
+    /// `api_key` and `base_url` are OpenRouter's.
     #[must_use]
-    pub fn new(transport: Transport, api_key: &str, base_url: &str) -> Self {
+    pub fn new(
+        transport: Transport,
+        api_key: &str,
+        base_url: &str,
+        venice: Option<&VeniceOptions>,
+    ) -> Self {
         Self {
             transport,
             api_key: api_key.to_owned(),
             base_url: base_url.to_owned(),
+            venice: venice.cloned(),
         }
     }
 }
 
 impl<Transport: bot_adapters::openrouter_chat::OpenRouterTransport> ImageGenerator
-    for OpenRouterImageGenerator<Transport>
+    for ProviderImageGenerator<Transport>
 {
     fn generate(&self, request: &ImageRequest<'_>) -> Result<GeneratedImage, OpenRouterChatError> {
+        if request.model.provider == VENICE_PROVIDER {
+            let venice = self
+                .venice
+                .as_ref()
+                .ok_or(OpenRouterChatError::MissingApiKey)?;
+            return generate_venice_image_with(
+                &self.transport,
+                &venice.api_key,
+                &venice.base_url,
+                request,
+            );
+        }
         generate_image_with(&self.transport, &self.api_key, &self.base_url, request)
     }
 }
@@ -78,6 +107,8 @@ pub struct ImageTool<Generator, Photos, Credits, Sender> {
     sender: Sender,
     context: MediaToolContext,
     budget: MediaBudget,
+    /// Makes the fast pictures that start from text.
+    fast_model: ImageModel,
 }
 
 impl<Generator, Photos, Credits, Sender> ImageTool<Generator, Photos, Credits, Sender> {
@@ -100,7 +131,18 @@ impl<Generator, Photos, Credits, Sender> ImageTool<Generator, Photos, Credits, S
             sender,
             context,
             budget,
+            fast_model: FAST_IMAGE_MODEL,
         }
+    }
+
+    /// Makes fast new pictures with the uncensored model. Edits and the best
+    /// quality keep their models.
+    #[must_use]
+    pub const fn uncensored(mut self, uncensored: bool) -> Self {
+        if uncensored {
+            self.fast_model = UNCENSORED_IMAGE_MODEL;
+        }
+        self
     }
 }
 
@@ -117,10 +159,10 @@ where
         if self.budget.spent() {
             return ToolExecutionResult::output(budget_spent_message(locale));
         }
-        let model = if ask.best {
-            BEST_IMAGE_MODEL
-        } else {
-            FAST_IMAGE_MODEL
+        let model = match (ask.best, ask.edit_photo) {
+            (true, _) => BEST_IMAGE_MODEL,
+            (false, true) => FAST_IMAGE_MODEL,
+            (false, false) => self.fast_model,
         };
         let source = if ask.edit_photo {
             match self.source_photo() {
@@ -268,10 +310,10 @@ where
 }
 
 /// The picture's cost for the reply's settlement, in the shape of a chat
-/// round from OpenRouter. Without a reported cost, the reconciler reads it
-/// later from the generation id.
+/// round. Without a reported cost, the reconciler reads it later from
+/// OpenRouter's generation id. Venice has no such lookup.
 fn billing_segment(model: ImageModel, generated: &GeneratedImage) -> Value {
-    let mut metadata = Map::from_iter([("provider".to_owned(), json!("openrouter"))]);
+    let mut metadata = Map::from_iter([("provider".to_owned(), json!(model.provider))]);
     if generated.model != model.id {
         metadata.insert("requested_model".to_owned(), json!(model.id));
     }
@@ -281,14 +323,14 @@ fn billing_segment(model: ImageModel, generated: &GeneratedImage) -> Value {
     if let Some(provider) = &generated.upstream_provider {
         metadata.insert("upstream_provider".to_owned(), json!(provider));
     }
-    if generated.usage.is_empty() {
+    if generated.usage.is_empty() && model.provider == OPENROUTER_PROVIDER {
         metadata.insert("provider_usage_pending".to_owned(), json!(true));
     }
     json!({
         "kind": USAGE_KIND,
         "model": generated.model,
         "usage": generated.usage,
-        "source": "openrouter",
+        "source": model.provider,
         "metadata": metadata,
     })
 }
@@ -585,6 +627,55 @@ mod tests {
     }
 
     #[test]
+    fn only_fast_new_pictures_use_the_uncensored_model() {
+        for (uncensored, best, edit_photo, model, held) in [
+            (true, false, false, UNCENSORED_IMAGE_MODEL, 600),
+            (true, false, true, FAST_IMAGE_MODEL, 1_000),
+            (true, true, false, BEST_IMAGE_MODEL, 8_000),
+            (true, true, true, BEST_IMAGE_MODEL, 8_000),
+            (false, false, false, FAST_IMAGE_MODEL, 1_000),
+        ] {
+            let mut tool = tool(
+                Ok(made(Some(("image/jpeg", JPEG)), "")),
+                (Some("photo-1"), Ok(Some(JPEG.to_vec()))),
+                Ok(true),
+                Locale::En,
+            )
+            .uncensored(uncensored);
+            let segment = tool
+                .execute(ask(best, edit_photo), "call")
+                .billing_segment
+                .unwrap_or_default();
+            assert_eq!(tool.generator.asked.borrow()[0].0, model.id);
+            assert_eq!(tool.credits.held, [("image_generation".to_owned(), held)]);
+            assert_eq!(segment["source"], model.provider);
+            assert_eq!(segment["metadata"]["provider"], model.provider);
+            assert_eq!(tool.sender.sent.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_venice_call_without_a_cost_waits_for_no_lookup() {
+        let mut generated = made(None, "");
+        generated.model = UNCENSORED_IMAGE_MODEL.id.to_owned();
+        generated.upstream_provider = None;
+        generated.usage = Map::new();
+        let result = new_picture(Ok(generated), Locale::En)
+            .uncensored(true)
+            .execute(ask(false, false), "call");
+        assert_eq!(
+            result.billing_segment,
+            Some(json!({
+                "kind": "image_generation",
+                "model": "seedream-v5-5",
+                "usage": {},
+                "source": "venice",
+                "metadata": {"provider": "venice", "provider_generation_id": "gen-1"},
+            }))
+        );
+    }
+
+    #[test]
     fn an_edit_needs_a_photo_it_can_read() {
         let cases: [PhotoCase<'_>; 4] = [
             (
@@ -779,32 +870,59 @@ mod tests {
             self.0.borrow_mut().push(request.clone());
             Ok(HttpResponse {
                 status_code: 200,
-                body: r#"{"choices":[{"message":{"images":[{"image_url":{"url":"data:image/png;base64,iVBORw=="}}]}}]}"#.to_owned(),
+                body: r#"{"images":["/9j/4A=="],"choices":[{"message":{"images":[{"image_url":{"url":"data:image/png;base64,iVBORw=="}}]}}]}"#.to_owned(),
                 headers: BTreeMap::new(),
             })
         }
     }
 
     #[test]
-    fn the_openrouter_generator_posts_with_its_key_to_its_base_url() -> TestResult {
-        let generator = OpenRouterImageGenerator::new(
-            Transport(RefCell::new(Vec::new())),
-            "key",
-            "https://openrouter.test/api/v1",
-        );
-        let image = generator.generate(&ImageRequest {
-            model: FAST_IMAGE_MODEL,
+    fn each_provider_gets_its_own_models_and_key() -> TestResult {
+        let venice = VeniceOptions {
+            api_key: "venice-key".to_owned(),
+            base_url: "https://venice.test/api/v1".to_owned(),
+        };
+        let generator = |venice| {
+            ProviderImageGenerator::new(
+                Transport(RefCell::new(Vec::new())),
+                "key",
+                "https://openrouter.test/api/v1",
+                venice,
+            )
+        };
+        let request = |model| ImageRequest {
+            model,
             prompt: "a red cube",
             aspect_ratio: "1:1",
             source: None,
-        })?;
-        assert!(image.picture.is_some());
-        let sent = generator.transport.0.borrow();
+        };
+        for (model, url, key) in [
+            (
+                FAST_IMAGE_MODEL,
+                "https://openrouter.test/api/v1/chat/completions",
+                "key",
+            ),
+            (
+                UNCENSORED_IMAGE_MODEL,
+                "https://venice.test/api/v1/image/generate",
+                "venice-key",
+            ),
+        ] {
+            let generator = generator(Some(&venice));
+            let image = generator.generate(&request(model))?;
+            assert!(image.picture.is_some());
+            let sent = generator.transport.0.borrow();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].url, url);
+            assert_eq!(sent[0].bearer_token, key);
+        }
+
+        let keyless = generator(None);
         assert_eq!(
-            sent[0].url,
-            "https://openrouter.test/api/v1/chat/completions"
+            keyless.generate(&request(UNCENSORED_IMAGE_MODEL)),
+            Err(OpenRouterChatError::MissingApiKey)
         );
-        assert_eq!(sent[0].bearer_token, "key");
+        assert!(keyless.transport.0.borrow().is_empty());
         Ok(())
     }
 }

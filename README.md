@@ -9,7 +9,7 @@ It streams replies, remembers conversations, understands media, tracks markets, 
 ## Features
 
 - **Chat.** AI chat with memory, web search, page reading (pages built by JavaScript load in headless Chromium), tools, and provider fallback.
-- **AI model.** Each chat picks who answers in `/config`: DeepSeek, or an uncensored version of it served by [Venice](https://venice.ai/venice-api) when the bot has a Venice key.
+- **AI model.** Each chat picks who answers in `/config`: DeepSeek, or an uncensored version of it served by [Venice](https://venice.ai/venice-api) when the bot has a Venice key. Venice also draws the new fast pictures of the uncensored chats, without blurring adult content.
 - **Media.** Transcribes audio or YouTube captions and describes images or GIFs.
 - **YouTube summaries.** Summarizes YouTube videos from their existing captions.
 - **Conversation summaries.** Catches you up on what the chat said.
@@ -156,7 +156,7 @@ Edit `.env` and set these values:
 Create both `workspace/SOUL.md` and `workspace/RULES.md` with nonempty text.
 These files are the only source of the bot's personality and response rules.
 
-To offer the uncensored model in `/config`, also set `VENICE_API_KEY`. The key pays for those replies from its own Venice balance. Without it, every chat uses the standard model.
+To offer the uncensored model in `/config`, also set `VENICE_API_KEY`. The key pays for those replies and pictures from its own Venice balance. Without it, every chat uses the standard model.
 
 Redis uses `localhost:6379` by default. See [.env.example](.env.example) for optional providers, monitoring, polling, and maintenance settings.
 

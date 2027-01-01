@@ -13,6 +13,7 @@ Rust is the sole billing reader and writer. PostgreSQL remains the system of rec
 - Settlement is exact-once. It charges actual incurred usage, refunds unused reservation, and records debt when required.
 - Failed delivery still settles incurred provider usage; a call with no usage refunds its hold.
 - The uncensored model runs on Venice, which reports each call's cost in the reply (the USD and DIEM parts added up and cut to 12 decimals, one DIEM being US$1). A reply without a cost is charged its tokens at the published price in `provider_pricing.rs`. Venice has no way to look up a call later, so a call that ends before reporting any usage is free instead of waiting for reconciliation.
+- Venice doesn't report what a picture cost. A fast new picture in a chat with the uncensored model is charged the price Venice publishes for the 1K size, US$0.03 or 6 displayed credits, also in `provider_pricing.rs`: update it when Venice changes it. A picture that Venice blacks out for breaking its rules is charged and not sent; a reply without a picture is free. Photo edits and best-quality pictures run on OpenRouter in every chat and cost what it reports.
 - Successful uncached YouTube transcripts cost 0.60 displayed credits for either Supadata or Apify; cached transcripts and unsuccessful retrievals cost nothing.
 - Telegram Stars payment payloads and provider charge identifiers are replay protected.
 - Onboarding grants, administrator credits, transfers, and maintenance writes are transactional.

@@ -187,6 +187,7 @@ pub fn build_task_scheduler(
         .with_task_image_generation(ImageGeneration {
             api_key: options.openrouter_api_key.to_owned(),
             base_url: options.openrouter_base_url.to_owned(),
+            venice: options.venice.cloned(),
             billing: Arc::clone(&billing),
         }),
     ));

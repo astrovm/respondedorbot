@@ -87,8 +87,9 @@ The assertions in `crates/botd/tests/telegram_end_to_end.rs` cover the
 `/help` keyboard, an edited `/ask hola` reply, and one poll despite a failed
 send and retry. The funded group drops from 4,507 to 4,506 internal units
 while the member keeps 230. A chat that picks the uncensored model in
-`/config` pays 102 units for each of its four Venice calls, and none of them
-reach OpenRouter. Only the top-up offer is public. The synthetic Lightning
+`/config` pays 102 units for each of its seven Venice calls and 600 for each
+of its two pictures, and none of them reach OpenRouter. Back on the standard
+model, its picture comes from OpenRouter. Only the top-up offer is public. The synthetic Lightning
 payment notice goes to the payer privately. SIGINT must stop the bot cleanly.
 
 ## Evidence and cleanup

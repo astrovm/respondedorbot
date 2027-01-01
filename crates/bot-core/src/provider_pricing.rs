@@ -1,6 +1,6 @@
 //! Provider model identifiers and non-catalog service pricing constants.
 
-pub const PRICING_VERSION: &str = "2026-12-26";
+pub const PRICING_VERSION: &str = "2027-01-01";
 /// What Telegram pays out per Star, in millionths of a US dollar.
 pub const STAR_PAYOUT_USD_MICROS: i128 = 13_000;
 /// What one credit unit sells for at the Stars payout: 25 Stars buy 5,000
@@ -25,6 +25,8 @@ pub const OPENROUTER_TRANSCRIPTION_MODEL: &str = "microsoft/mai-transcribe-2";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageModel {
     pub id: &'static str,
+    /// Who runs the model: [`OPENROUTER_PROVIDER`] or [`VENICE_PROVIDER`].
+    pub provider: &'static str,
     /// The `modalities` the model accepts. An image-only model refuses a
     /// request that also asks for text.
     pub modalities: &'static [&'static str],
@@ -35,6 +37,7 @@ pub struct ImageModel {
 /// (measured on 2026-11-23), plus US$0.008 for a starting picture.
 pub const FAST_IMAGE_MODEL: ImageModel = ImageModel {
     id: "bytedance-seed/seedream-5-5",
+    provider: OPENROUTER_PROVIDER,
     modalities: &["image"],
     max_usd_micros: 50_000,
 };
@@ -44,8 +47,20 @@ pub const FAST_IMAGE_MODEL: ImageModel = ImageModel {
 /// large high-quality picture is several thousand tokens.
 pub const BEST_IMAGE_MODEL: ImageModel = ImageModel {
     id: "openai/gpt-image-2.6-sunburst",
+    provider: OPENROUTER_PROVIDER,
     modalities: &["image"],
     max_usd_micros: 400_000,
+};
+
+/// Seedream 5.5 without content filters, through Venice, for new pictures in
+/// the chats that pick the uncensored model. Venice doesn't say what a
+/// picture cost, so this is the charge too: the price it published on
+/// 2027-01-01 for the 1K size the bot asks for.
+pub const UNCENSORED_IMAGE_MODEL: ImageModel = ImageModel {
+    id: "seedream-v5-5",
+    provider: VENICE_PROVIDER,
+    modalities: &["image"],
+    max_usd_micros: 30_000,
 };
 
 pub const FIRECRAWL_SEARCH_MAX_CREDITS: i128 = 2;
@@ -60,6 +75,9 @@ pub struct TokenPricing {
     pub audio_input_per_million: Option<i128>,
     pub output_per_million: i128,
 }
+
+/// The provider name in the billing segments of OpenRouter calls.
+pub const OPENROUTER_PROVIDER: &str = "openrouter";
 
 /// The provider name in the billing segments of Venice calls.
 pub const VENICE_PROVIDER: &str = "venice";

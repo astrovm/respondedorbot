@@ -1305,12 +1305,16 @@ struct RawStreamFunction {
 }
 
 pub(crate) fn completion_url(base_url: &str) -> Result<String, OpenRouterChatError> {
+    endpoint_url(base_url, "chat/completions")
+}
+
+pub(crate) fn endpoint_url(base_url: &str, path: &str) -> Result<String, OpenRouterChatError> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let parsed = reqwest::Url::parse(trimmed).map_err(|_| OpenRouterChatError::InvalidBaseUrl)?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(OpenRouterChatError::InvalidBaseUrl);
     }
-    Ok(format!("{trimmed}/chat/completions"))
+    Ok(format!("{trimmed}/{path}"))
 }
 
 fn response_message(body: &str) -> String {

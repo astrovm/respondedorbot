@@ -42,9 +42,15 @@ const UNCENSORED_TASK_REPLY: &str = "Tarea sintética sin censura";
 /// A message with this text makes the fake Venice schedule a task first.
 const TASK_PROMPT: &str = "e2e task check";
 const UNCENSORED_MODEL: &str = "deepseek-v4-1-flash-1214-unrestricted";
+/// A message with this text makes either fake model draw a picture first.
+const PICTURE_PROMPT: &str = "e2e picture check";
+const PICTURE_ARGUMENTS: &str =
+    r#"{"prompt":"a red cube on a white table","aspect_ratio":"16:9","caption":"Cubo"}"#;
+/// What Venice's published price of US$0.03 is in credit units.
+const VENICE_PICTURE_UNITS: i64 = 600;
 /// Every fake Venice call costs US$0.0051, which is 1.02 credits.
 const VENICE_CALL_UNITS: i64 = 102;
-const STARTING_CREDITS: i32 = 1_000;
+const STARTING_CREDITS: i32 = 5_000;
 /// The private chat that gets the operational alerts.
 const ADMIN_ID: i64 = 8_200_000_000_001;
 /// How long the fake Telegram takes to refuse a request, so a test can stop
@@ -326,6 +332,15 @@ fn route(path: &str, body: &Value, state: &FakeState) -> (&'static str, String) 
     if path_only == "/venice/v1/chat/completions" {
         return venice_completion(body);
     }
+    if path_only == "/venice/v1/image/generate" {
+        // Venice's reply has no cost.
+        return (
+            "application/json",
+            json!({"id": "generate-image-e2e", "images": ["/9j/4HBob3Rv"], "request": null,
+                "timing": {"total": 1}})
+            .to_string(),
+        );
+    }
     if path_only.ends_with("/chat/completions") {
         return openrouter_completion(body);
     }
@@ -433,6 +448,19 @@ fn openrouter_completion(body: &Value) -> (&'static str, String) {
         let call = json!({"name": "create_poll", "arguments": arguments.to_string()});
         return tool_round(turn, &usage, &call, |_| POLL_REPLY.to_owned());
     }
+    if body["modalities"] == json!(["image"]) {
+        let image = json!({"image_url": {"url": "data:image/png;base64,iVBORw0KGgppbWFnZQ=="}});
+        return (
+            "application/json",
+            json!({"id": "synthetic-generation", "model": body["model"],
+                "choices": [{"message": {"images": [image]}}], "usage": usage})
+            .to_string(),
+        );
+    }
+    if asks(PICTURE_PROMPT) {
+        let call = json!({"name": "generate_image", "arguments": PICTURE_ARGUMENTS});
+        return tool_round(turn, &usage, &call, |_| AI_REPLY.to_owned());
+    }
     if asks(TRACE_PROMPT) {
         let call = json!({"name": "create_poll", "arguments": TRACE_ARGUMENTS});
         return tool_round(turn, &usage, &call, |_| TRACE_REPLY.to_owned());
@@ -459,28 +487,47 @@ fn openrouter_completion(body: &Value) -> (&'static str, String) {
 /// Venice's own reply shape: null fields, `reasoning_content`, and the cost
 /// next to the usage in a last chunk without choices.
 fn venice_completion(body: &Value) -> (&'static str, String) {
+    // Billing counts two calls with the same id once, so each gets its own.
+    static CALLS: AtomicI64 = AtomicI64::new(1);
+    let id = format!("chatcmpl-e2e-{}", CALLS.fetch_add(1, Ordering::SeqCst));
     let usage = json!({"prompt_tokens": 12, "completion_tokens": 6,
         "prompt_tokens_details": null});
     let cost = json!({"usd": 0.005, "diem": 0.000_1});
+    let last = body["messages"].as_array().and_then(|all| all.last());
+    let calls = |name: &str, arguments: &str| {
+        let call = json!({"name": name, "arguments": arguments});
+        json!([{"index": 0, "id": "call-e2e", "type": "function", "function": call}])
+    };
     if body["stream"] != true {
-        let message = json!({"role": "assistant", "content": UNCENSORED_TASK_REPLY,
-            "reasoning_content": null, "tool_calls": null});
+        // The task draws a picture, then answers.
+        let drawn = last.is_some_and(|message| message["role"] == "tool");
+        let (content, calls, finish) = if drawn {
+            (json!(UNCENSORED_TASK_REPLY), Value::Null, "stop")
+        } else {
+            let calls = calls("generate_image", PICTURE_ARGUMENTS);
+            (Value::Null, calls, "tool_calls")
+        };
+        let message = json!({"role": "assistant", "content": content,
+            "reasoning_content": null, "tool_calls": calls});
         return (
             "application/json",
-            json!({"id": "chatcmpl-e2e", "model": UNCENSORED_MODEL,
-                "choices": [{"message": message, "finish_reason": "stop"}],
+            json!({"id": id, "model": UNCENSORED_MODEL,
+                "choices": [{"message": message, "finish_reason": finish}],
                 "usage": usage, "cost": cost})
             .to_string(),
         );
     }
-    let last = body["messages"].as_array().and_then(|all| all.last());
-    let schedules = last.is_some_and(|message| {
-        message["role"] == "user" && message["content"].to_string().contains(TASK_PROMPT)
-    });
-    let (delta, finish) = if schedules {
+    let asks = |prompt: &str| {
+        last.is_some_and(|message| {
+            message["role"] == "user" && message["content"].to_string().contains(prompt)
+        })
+    };
+    let (delta, finish) = if asks(TASK_PROMPT) {
         let arguments = json!({"text": "synthetic uncensored task", "delay_seconds": 1});
-        let call = json!({"name": "task_set", "arguments": arguments.to_string()});
-        let calls = json!([{"index": 0, "id": "call-e2e", "type": "function", "function": call}]);
+        let calls = calls("task_set", &arguments.to_string());
+        (json!({"content": null, "tool_calls": calls}), "tool_calls")
+    } else if asks(PICTURE_PROMPT) {
+        let calls = calls("generate_image", PICTURE_ARGUMENTS);
         (json!({"content": null, "tool_calls": calls}), "tool_calls")
     } else {
         (
@@ -489,11 +536,11 @@ fn venice_completion(body: &Value) -> (&'static str, String) {
         )
     };
     let frames = [
-        json!({"id": "chatcmpl-e2e", "model": UNCENSORED_MODEL, "usage": null,
+        json!({"id": id, "model": UNCENSORED_MODEL, "usage": null,
             "choices": [{"delta": {"reasoning_content": "synthetic thought"}}]}),
-        json!({"id": "chatcmpl-e2e", "model": UNCENSORED_MODEL,
+        json!({"id": id, "model": UNCENSORED_MODEL,
             "choices": [{"delta": delta, "finish_reason": finish}]}),
-        json!({"id": "chatcmpl-e2e", "model": UNCENSORED_MODEL, "choices": [],
+        json!({"id": id, "model": UNCENSORED_MODEL, "choices": [],
             "usage": usage, "cost": cost}),
     ]
     .map(|frame| format!("data: {frame}\n\n"));
@@ -963,8 +1010,9 @@ fn exercise_main_flows(
     Ok(())
 }
 
-/// Somebody picks the uncensored model in `/config`, talks to it, schedules a
-/// task with it and goes back to the standard one.
+/// Somebody picks the uncensored model in `/config`, talks to it, gets a
+/// picture, schedules a task that draws one too and goes back to the standard
+/// one.
 fn exercise_uncensored_model(
     server: &FakeServer,
     billing: &BillingRepository,
@@ -1037,14 +1085,51 @@ fn exercise_uncensored_model(
     assert!(prompt.contains("synthetic personality"), "{prompt}");
     // The user pays exactly what Venice reported.
     let starting = i64::from(STARTING_CREDITS);
-    let paid = |calls: i64| starting - calls * VENICE_CALL_UNITS;
+    let paid = |calls: i64, pictures: i64| {
+        starting - calls * VENICE_CALL_UNITS - pictures * VENICE_PICTURE_UNITS
+    };
     server.wait_for("the uncensored reply to settle", |_| {
-        billing.get_balance("user", user_id).ok() == Some(paid(1))
+        billing.get_balance("user", user_id).ok() == Some(paid(1, 0))
     })?;
 
-    // One call schedules the task, one confirms it and one runs it.
-    let ask = format!("/ask {TASK_PROMPT}");
+    // One call asks for the picture and one answers.
+    let pictures = || {
+        let photo = format!("/bot{TOKEN}/sendPhoto");
+        let all = server.state.requests();
+        let drawn = all
+            .iter()
+            .filter(|request| request.path == "/venice/v1/image/generate")
+            .cloned()
+            .collect::<Vec<_>>();
+        let sent = all
+            .iter()
+            .filter(|request| request.path == photo)
+            .map(|request| request.body.as_str().unwrap_or_default().to_owned())
+            .filter(|form| form.contains(&user_id.to_string()) && form.contains("Cubo"))
+            .collect::<Vec<_>>();
+        (drawn, sent)
+    };
+    let ask = format!("/ask {PICTURE_PROMPT}");
     server.queue_update(private_message(first_update + 43, user_id, &ask));
+    server.wait_for("the uncensored picture to settle", |_| {
+        billing.get_balance("user", user_id).ok() == Some(paid(3, 1))
+    })?;
+    let (drawn, sent) = pictures();
+    assert_eq!(drawn.len(), 1, "{drawn:#?}");
+    assert_eq!(drawn[0].authorization, "Bearer synthetic-venice-key");
+    assert_eq!(
+        drawn[0].body,
+        json!({"model": "seedream-v5-5", "prompt": "a red cube on a white table",
+            "aspect_ratio": "16:9", "resolution": "1K", "format": "jpeg",
+            "safe_mode": false, "hide_watermark": true})
+    );
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("image.jpg"), "{sent:#?}");
+
+    // One call schedules the task, one confirms it and two run it, with its
+    // picture.
+    let ask = format!("/ask {TASK_PROMPT}");
+    server.queue_update(private_message(first_update + 44, user_id, &ask));
     server.wait_for("the uncensored task", |state| {
         state
             .sent_texts(user_id)
@@ -1052,8 +1137,10 @@ fn exercise_uncensored_model(
             .any(|text| text.contains(UNCENSORED_TASK_REPLY))
     })?;
     server.wait_for("the uncensored task to settle", |_| {
-        billing.get_balance("user", user_id).ok() == Some(paid(4))
+        billing.get_balance("user", user_id).ok() == Some(paid(7, 2))
     })?;
+    let (drawn, sent) = pictures();
+    assert_eq!((drawn.len(), sent.len()), (2, 2));
     // Every hold was sized for the uncensored model, the task's included.
     let holds =
         bot_adapters::postgres_pool::PostgresPool::shared(&std::env::var("TEST_DATABASE_URL")?)
@@ -1071,9 +1158,9 @@ fn exercise_uncensored_model(
     assert_eq!(requests(openrouter, TASK_PROMPT).len(), 0);
     assert_eq!(requests(openrouter, "synthetic uncensored task").len(), 0);
 
-    choose(first_update + 44, "cfg:model:standard", "✓ Normal")?;
+    choose(first_update + 45, "cfg:model:standard", "✓ Normal")?;
     server.queue_update(private_message(
-        first_update + 45,
+        first_update + 46,
         user_id,
         "/ask con filtros",
     ));
@@ -1088,6 +1175,19 @@ fn exercise_uncensored_model(
     assert_eq!(sent.len(), 1, "{sent:#?}");
     assert_eq!(sent[0].authorization, "Bearer synthetic-ai-key");
     assert!(sent[0].body["venice_parameters"].is_null());
+
+    // The standard chat draws with the standard model.
+    let ask = format!("/ask {PICTURE_PROMPT}");
+    server.queue_update(private_message(first_update + 47, user_id, &ask));
+    server.wait_for("the standard picture", |_| pictures().1.len() == 3)?;
+    assert_eq!(pictures().0.len(), 2);
+    let drawn = requests(openrouter, "a red cube on a white table")
+        .into_iter()
+        .filter(|request| request.body["modalities"] == json!(["image"]))
+        .collect::<Vec<_>>();
+    assert_eq!(drawn.len(), 1, "{drawn:#?}");
+    assert_eq!(drawn[0].body["model"], "bytedance-seed/seedream-5-5");
+    assert_eq!(drawn[0].authorization, "Bearer synthetic-ai-key");
     Ok(())
 }
 

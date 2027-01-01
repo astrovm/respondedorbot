@@ -264,7 +264,7 @@ fn descriptions(locale: Locale) -> [&'static str; 11] {
             "Si respondés a una respuesta mía de un comando, sigo la conversación sin que tengas que usar /ask.",
             "Si alguien responde a un link que arreglé, lo tomo como una pregunta para mí.\n\n• Activado: contesto.\n• Desactivado: lo ignoro.",
             "La hora que uso para tareas, recordatorios y fechas.",
-            "Qué modelo escribe mis respuestas, los resúmenes y las tareas programadas.\n\n• Normal: DeepSeek.\n• Sin censura: DeepSeek sin filtros, a través de Venice. Puede decir cosas ofensivas o para adultos.",
+            "Qué modelo escribe mis respuestas, los resúmenes y las tareas programadas.\n\n• Normal: DeepSeek.\n• Sin censura: DeepSeek sin filtros, a través de Venice. Puede decir o dibujar cosas ofensivas o para adultos.",
             "De vez en cuando me meto en la charla del grupo aunque nadie me llame.",
             "Quién paga los mensajes de IA de alguien que tiene créditos propios.\n\n• Grupo: paga el grupo hasta el límite por hora, después sus créditos.\n• Cada uno: paga con sus créditos, y el grupo cuando no le alcanzan.",
             "Cuántos mensajes de IA por hora puede usar cada persona con los créditos del grupo.\n\n0 = nadie, ∞ = sin límite",
@@ -277,7 +277,7 @@ fn descriptions(locale: Locale) -> [&'static str; 11] {
             "When you reply to one of my command answers, I keep the conversation going without /ask.",
             "When someone replies to a link I fixed, I treat it as a question for me.\n\n• On: I answer.\n• Off: I ignore it.",
             "The time I use for tasks, reminders and dates.",
-            "Which model writes my replies, summaries and scheduled tasks.\n\n• Standard: DeepSeek.\n• Uncensored: DeepSeek without filters, through Venice. It may say offensive or adult things.",
+            "Which model writes my replies, summaries and scheduled tasks.\n\n• Standard: DeepSeek.\n• Uncensored: DeepSeek without filters, through Venice. It may say or draw offensive or adult things.",
             "Every now and then I join the group conversation without being called.",
             "Who pays for the AI messages of someone with their own credits.\n\n• Group: the group pays up to the hourly limit, then their credits.\n• Members: they pay with their credits, and the group when theirs run out.",
             "How many AI messages per hour each person can use from the group credits.\n\n0 = nobody, ∞ = no limit",
@@ -745,12 +745,12 @@ mod tests {
                 let (text, page) = render_config_page(&config, Locale::En, menu, "model");
                 assert_eq!(
                     text,
-                    "AI model\n\nWhich model writes my replies, summaries and scheduled tasks.\n\n• Standard: DeepSeek.\n• Uncensored: DeepSeek without filters, through Venice. It may say offensive or adult things."
+                    "AI model\n\nWhich model writes my replies, summaries and scheduled tasks.\n\n• Standard: DeepSeek.\n• Uncensored: DeepSeek without filters, through Venice. It may say or draw offensive or adult things."
                 );
                 let (spanish, _) = render_config_page(&config, Locale::Es, menu, "model");
                 assert_eq!(
                     spanish,
-                    "Modelo de IA\n\nQué modelo escribe mis respuestas, los resúmenes y las tareas programadas.\n\n• Normal: DeepSeek.\n• Sin censura: DeepSeek sin filtros, a través de Venice. Puede decir cosas ofensivas o para adultos."
+                    "Modelo de IA\n\nQué modelo escribe mis respuestas, los resúmenes y las tareas programadas.\n\n• Normal: DeepSeek.\n• Sin censura: DeepSeek sin filtros, a través de Venice. Puede decir o dibujar cosas ofensivas o para adultos."
                 );
                 let options = &page.inline_keyboard[0];
                 assert_eq!(

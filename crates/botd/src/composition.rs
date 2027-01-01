@@ -134,7 +134,7 @@ use crate::dispatcher::{
 use crate::error_text;
 use crate::firecrawl_tool::FirecrawlTool;
 use crate::hacker_news_tool::HackerNewsTool;
-use crate::image_tool::{ImageTool, OpenRouterImageGenerator};
+use crate::image_tool::{ImageTool, ProviderImageGenerator};
 use crate::lightning_payments::{OpenNodeOptions, ProviderCheckout, opennode_provider};
 use crate::market_tools::{CryptoPricesTool, DollarRatesTool, StockPricesTool, WeatherTool};
 use crate::media::NativeMedia;
@@ -3410,6 +3410,8 @@ pub type ProductionTaskBilling = crate::native_ai::SharedTaskBilling<PostgresCon
 pub struct ImageGeneration<Billing = SharedBilling> {
     pub api_key: String,
     pub base_url: String,
+    /// Where the chats that pick the uncensored model get their pictures.
+    pub venice: Option<VeniceOptions>,
     pub billing: Billing,
 }
 
@@ -3611,10 +3613,10 @@ impl ProductionToolFactory {
 impl ProductionToolFactory {
     /// The tools a reply and a task run share: the read tools, the task
     /// tools, `polls`, and the tools that post files and pictures.
-    fn acting_toolbox<Credits: CreditHold + Send + 'static>(
+    fn acting_toolbox<Billing, Credits: CreditHold + Send + 'static>(
         &self,
         caller: &ToolCaller,
-        images: Option<(&str, &str, Credits)>,
+        images: Option<(&ImageGeneration<Billing>, Credits)>,
         polls: &[NativeTool],
     ) -> Result<ExternalToolbox, String> {
         let locale = caller.locale;
@@ -3703,30 +3705,36 @@ impl ProductionToolFactory {
             (context, &budget),
             bot_adapters::browser::shared_renderer(),
         )?;
-        if let Some((api_key, base_url, credits)) = images {
+        if let Some((images, credits)) = images {
+            // Without a Venice key, these chats use the standard models.
+            let venice = images
+                .venice
+                .as_ref()
+                .filter(|_| caller.chat_model == ChatModel::Uncensored);
             toolbox = toolbox.with_executor(
                 NativeTool::GenerateImage,
-                Box::new(ImageTool::new(
-                    OpenRouterImageGenerator::new(
-                        tool_transport(
-                            "OpenRouter image",
-                            ReqwestOpenRouterTransport::for_images(),
-                        )?,
-                        api_key,
-                        base_url,
-                    ),
-                    (
-                        TelegramMediaFiles::new(
-                            tool_transport("Telegram file", ReqwestTelegramTransport::new())?,
-                            token,
+                Box::new(
+                    ImageTool::new(
+                        ProviderImageGenerator::new(
+                            tool_transport("image", ReqwestOpenRouterTransport::for_images())?,
+                            &images.api_key,
+                            &images.base_url,
+                            venice,
                         ),
-                        caller.photo_file_id.clone(),
-                    ),
-                    credits,
-                    tool_transport("Telegram media", TelegramMediaSender::new(token))?,
-                    context,
-                    budget,
-                )),
+                        (
+                            TelegramMediaFiles::new(
+                                tool_transport("Telegram file", ReqwestTelegramTransport::new())?,
+                                token,
+                            ),
+                            caller.photo_file_id.clone(),
+                        ),
+                        credits,
+                        tool_transport("Telegram media", TelegramMediaSender::new(token))?,
+                        context,
+                        budget,
+                    )
+                    .uncensored(venice.is_some()),
+                ),
             );
         }
         Ok(toolbox)
@@ -3768,8 +3776,7 @@ impl ConversationToolFactory for ProductionToolFactory {
         };
         let images = self.images.as_ref().map(|images| {
             (
-                images.api_key.as_str(),
-                images.base_url.as_str(),
+                images,
                 ReplyCredits::new(Arc::clone(&images.billing), input),
             )
         });
@@ -3822,8 +3829,7 @@ impl crate::native_ai::TaskToolFactory for ProductionToolFactory {
         };
         let images = self.task_images.as_ref().map(|images| {
             (
-                images.api_key.as_str(),
-                images.base_url.as_str(),
+                images,
                 crate::native_ai::TaskCredits::new(Arc::clone(&images.billing), task, execution_id),
             )
         });
@@ -4179,6 +4185,7 @@ fn build_native_dispatcher_with_stream_delivery(
                 .with_image_generation(ImageGeneration {
                     api_key: api_key.clone(),
                     base_url: openrouter_base_url.clone(),
+                    venice: options.venice.clone(),
                     billing: Arc::clone(&billing),
                 }),
                 conversation_state,
@@ -8130,6 +8137,7 @@ mod tests {
         .with_image_generation(super::ImageGeneration {
             api_key: "synthetic-openrouter-key".to_owned(),
             base_url: "https://openrouter.test/api/v1".to_owned(),
+            venice: None,
             billing: Arc::new(std::sync::Mutex::new(
                 crate::conversation_adapters::PostgresConversationBilling::new(&database_url),
             )),
@@ -8137,6 +8145,7 @@ mod tests {
         .with_task_image_generation(super::ImageGeneration {
             api_key: "synthetic-openrouter-key".to_owned(),
             base_url: "https://openrouter.test/api/v1".to_owned(),
+            venice: None,
             billing: Arc::new(std::sync::Mutex::new(
                 crate::native_ai::PostgresTaskBilling::new(
                     crate::conversation_adapters::PostgresConversationBilling::new(&database_url),
