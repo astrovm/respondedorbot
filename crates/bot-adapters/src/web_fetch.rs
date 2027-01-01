@@ -498,8 +498,8 @@ pub fn fetch_ai_url<T: WebFetchTransport, R: HostResolver>(
     render: bool,
 ) -> Result<AiFetchOutcome, PublicFetchError> {
     if let Some(canonical_url) = canonical_tweet_url(raw_url) {
-        return Ok(fetch_tweet(transport, resolver, raw_url).map_or_else(
-            || AiFetchOutcome::TweetError { url: canonical_url },
+        return Ok(fetch_tweet(transport, resolver, raw_url).map_or(
+            AiFetchOutcome::TweetError { url: canonical_url },
             AiFetchOutcome::Tweet,
         ));
     }
@@ -512,8 +512,8 @@ pub fn fetch_ai_url<T: WebFetchTransport, R: HostResolver>(
         && let Some(canonical_url) = page.canonical_url.as_deref().and_then(canonical_tweet_url)
     {
         return Ok(
-            fetch_tweet_oembed(transport, resolver, &canonical_url).map_or_else(
-                || AiFetchOutcome::TweetError { url: canonical_url },
+            fetch_tweet_oembed(transport, resolver, &canonical_url).map_or(
+                AiFetchOutcome::TweetError { url: canonical_url },
                 AiFetchOutcome::Tweet,
             ),
         );
@@ -2307,6 +2307,29 @@ mod tests {
         assert!(matches!(
             fetch_public_image(&scripted(Vec::new()), &private, "https://example.com/a.jpg"),
             Err(PublicFetchError::Blocked { .. })
+        ));
+    }
+
+    #[test]
+    fn id_only_links_use_the_canonical_tweet_when_oembed_succeeds() {
+        let page = r#"<html><head><meta content='https://x.com/example_user/status/456' property='og:url'></head><body>preview</body></html>"#;
+        let transport = scripted(vec![
+            Ok(response(503, "")),
+            Ok(response(200, page)),
+            Ok(json_response(r#"{"html":"<p>Recovered status</p>"}"#)),
+        ]);
+        let result = fetch_ai_url(
+            &transport,
+            &public_resolver(),
+            None,
+            "https://fixupx.com/status/456",
+            false,
+        );
+        assert!(matches!(
+            result,
+            Ok(AiFetchOutcome::Tweet(tweet))
+                if tweet.url == "https://x.com/example_user/status/456"
+                    && tweet.text == "Recovered status"
         ));
     }
 
