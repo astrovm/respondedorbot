@@ -36,6 +36,7 @@ pub mod greeting_commands;
 pub mod group_charges;
 pub mod hacker_news;
 pub mod help_catalog;
+pub mod image_model;
 pub mod language_command;
 pub mod lightning_topup;
 pub mod links;

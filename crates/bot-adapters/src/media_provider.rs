@@ -8,8 +8,8 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 use crate::openrouter_chat::{
-    ChatCompletion, ChatCompletionRequest, ChatMessage, ChatRole, HttpRequest, HttpResponse,
-    OpenRouterChatError, OpenRouterTransport, complete_with,
+    ChatCompletion, ChatCompletionRequest, ChatGateway, ChatMessage, ChatRole, HttpRequest,
+    HttpResponse, OpenRouterChatError, OpenRouterTransport, complete_with,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +20,7 @@ pub struct MediaProviderResult {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VisionRequest<'a> {
+    pub gateway: ChatGateway,
     pub api_key: &'a str,
     pub base_url: &'a str,
     pub model: &'a str,
@@ -119,8 +120,17 @@ pub fn describe_image_with<T: OpenRouterTransport>(
     if let Some((prompt, completion)) = vision.price_ceiling {
         request.set_price_ceiling(prompt, completion);
     }
+    if vision.gateway == ChatGateway::Venice {
+        request.for_venice();
+    }
     let completion = complete_with(transport, vision.api_key, vision.base_url, &request)?;
-    result_from_completion("vision", completion, "openrouter", vision.file_id, None)
+    result_from_completion(
+        "vision",
+        completion,
+        vision.gateway.name(),
+        vision.file_id,
+        None,
+    )
 }
 
 pub fn transcribe_audio_openrouter_with<T: OpenRouterTransport>(
@@ -374,6 +384,7 @@ mod tests {
         let result = describe_image_with(
             &transport,
             VisionRequest {
+                gateway: ChatGateway::OpenRouter,
                 api_key: "key",
                 base_url: "https://synthetic.invalid/api/v1",
                 model: "requested/model",
@@ -673,6 +684,42 @@ mod tests {
     }
 
     #[test]
+    fn venice_descriptions_use_its_request_and_billing_shape() -> TestResult {
+        let transport = OpenRouter {
+            request: RefCell::new(None),
+            failure: None,
+            response: chat_response("a synthetic image"),
+        };
+        let result = describe_image_with(
+            &transport,
+            VisionRequest {
+                gateway: ChatGateway::Venice,
+                api_key: "key",
+                base_url: "https://venice.test/api/v1",
+                model: "requested/model",
+                system_prompt: "system",
+                user_prompt: "describe",
+                image_bytes: b"image",
+                image_mime: "image/webp",
+                max_tokens: 500,
+                price_ceiling: None,
+                file_id: None,
+            },
+        )?;
+        assert_eq!(result.billing_segment["source"], "venice");
+        assert_eq!(result.billing_segment["metadata"]["provider"], "venice");
+        let request = transport.request.borrow();
+        let body = request.as_ref().ok_or("nothing was sent")?;
+        let body = serde_json::from_str::<Value>(&body.body)?;
+        assert!(body.get("provider").is_none());
+        assert_eq!(
+            body["venice_parameters"],
+            json!({"include_venice_system_prompt": false})
+        );
+        Ok(())
+    }
+
+    #[test]
     fn vision_price_ceilings_are_forwarded_to_the_provider() {
         let transport = OpenRouter {
             request: RefCell::new(None),
@@ -682,6 +729,7 @@ mod tests {
         let result = describe_image_with(
             &transport,
             VisionRequest {
+                gateway: ChatGateway::OpenRouter,
                 api_key: "key",
                 base_url: "https://synthetic.invalid/api/v1",
                 model: "requested/model",

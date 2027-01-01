@@ -8,7 +8,7 @@ use bot_core::ai_reserve::{
     VISION_OUTPUT_TOKEN_LIMIT, estimate_transcription_reserve_credit_units,
     estimate_vision_reserve_credit_units_with_pricing,
 };
-use bot_core::provider_pricing::TokenPricing;
+use bot_core::provider_pricing::{TokenPricing, VENICE_UNCENSORED_MODEL};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -233,6 +233,17 @@ impl<Files, Cache, Processor, Vision, Transcription>
         self
     }
 
+    /// The models describe the same image differently, so each has its own
+    /// descriptions.
+    fn cache_prefix(&self, kind: MediaKind) -> &'static str {
+        match kind {
+            MediaKind::Image if self.vision_model == VENICE_UNCENSORED_MODEL => {
+                "uncensored_image_description"
+            }
+            _ => kind.cache_prefix(),
+        }
+    }
+
     fn estimate_image_reserve_credit_units(&self) -> Result<i64, String> {
         let pricing = crate::native_ai::reservation_pricing_for_model(
             &self.vision_model,
@@ -313,7 +324,8 @@ where
         file_id: &str,
         duration_hint_seconds: Option<f64>,
     ) -> Result<PreparedMedia, String> {
-        if let Ok(Some(text)) = self.cache.get(kind.cache_prefix(), file_id) {
+        let prefix = self.cache_prefix(kind);
+        if let Ok(Some(text)) = self.cache.get(prefix, file_id) {
             println!(
                 "Media trace: {}",
                 serde_json::json!({
@@ -486,7 +498,8 @@ where
             })
         );
         if !result.text.is_empty() {
-            let _cache_result = self.cache.set(kind.cache_prefix(), &file_id, &result.text);
+            let prefix = self.cache_prefix(kind);
+            let _cache_result = self.cache.set(prefix, &file_id, &result.text);
         }
         Ok(MediaExecution {
             kind,
@@ -669,6 +682,35 @@ mod tests {
         let mut media = media_with(Some(vec![1, 2, 3]), "google/gemini-3.1-flash-lite");
         media.cache = cache;
         media
+    }
+
+    #[test]
+    fn the_uncensored_model_keeps_its_own_image_descriptions() -> Result<(), String> {
+        let mut media = media_with(Some(vec![1, 2, 3]), VENICE_UNCENSORED_MODEL);
+        for (key, text) in [
+            ("image_description:file-1", "filtered"),
+            ("audio_transcription:audio-1", "transcript"),
+        ] {
+            media.cache.values.insert(key.to_owned(), text.to_owned());
+        }
+        // The price is fixed, so no catalog is needed.
+        let image = media.prepare(MediaKind::Image, "file-1", None)?;
+        assert!(matches!(image, PreparedMedia::Image { .. }));
+        let text = media.execute(image, "describe")?.text;
+        assert_eq!(
+            media
+                .cache
+                .values
+                .get("uncensored_image_description:file-1"),
+            Some(&text)
+        );
+        assert_eq!(media.cache.values["image_description:file-1"], "filtered");
+        // A transcript is the same in every chat.
+        assert!(matches!(
+            media.prepare(MediaKind::Audio, "audio-1", None)?,
+            PreparedMedia::Cached { text, .. } if text == "transcript"
+        ));
+        Ok(())
     }
 
     #[test]

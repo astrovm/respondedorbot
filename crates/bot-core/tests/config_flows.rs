@@ -2,6 +2,7 @@ use bot_core::chat_config::ChatConfig;
 use bot_core::chat_model::ChatModel;
 use bot_core::config_callbacks::{ConfigCallbackOutcome, plan_config_callback};
 use bot_core::config_command::{ConfigMenu, plan_config_command, render_config};
+use bot_core::image_model::{StandardImageModel, UncensoredImageModel};
 use bot_core::locale::Locale;
 use bot_core::telegram_actions::TelegramAction;
 use bot_core::telegram_input::{ChatId, MessageId};
@@ -16,7 +17,7 @@ fn menu(is_group: bool) -> ConfigMenu {
 #[test]
 fn public_config_renderer_covers_bilingual_private_and_group_states() {
     let cases = [
-        (ChatConfig::default(), Locale::Es, true, "Configuración", 11),
+        (ChatConfig::default(), Locale::Es, true, "Configuración", 12),
         (
             ChatConfig {
                 language: "es".to_owned(),
@@ -30,11 +31,13 @@ fn public_config_renderer_covers_bilingual_private_and_group_states() {
                 ignore_media_replies: true,
                 group_pays_tasks: false,
                 ai_model: ChatModel::Uncensored,
+                image_model: StandardImageModel::Flux,
+                uncensored_image_model: UncensoredImageModel::Chroma,
             },
             Locale::Es,
             false,
             "Configuración",
-            6,
+            7,
         ),
         (
             ChatConfig {
@@ -48,7 +51,7 @@ fn public_config_renderer_covers_bilingual_private_and_group_states() {
             Locale::En,
             true,
             "Group settings",
-            11,
+            12,
         ),
         (
             ChatConfig {
@@ -59,7 +62,7 @@ fn public_config_renderer_covers_bilingual_private_and_group_states() {
             Locale::En,
             false,
             "Settings",
-            6,
+            7,
         ),
     ];
     for (config, locale, is_group, expected, row_count) in cases {
@@ -115,6 +118,8 @@ fn public_config_callback_planner_covers_every_transition_family() {
         "cfg:creditless:unlimited",
         "cfg:creditless:-2",
         "cfg:model:uncensored",
+        "cfg:image:standard:flux",
+        "cfg:image:uncensored:chroma",
         "cfg:unknown:value",
     ] {
         let (outcome, _updated) = plan_config_callback(data, &current);

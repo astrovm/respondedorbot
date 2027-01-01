@@ -92,6 +92,7 @@ use bot_core::command_state::{
     BOT_MESSAGE_METADATA_TTL_SECONDS, CHAT_HISTORY_WRITE_LIMIT, CHAT_STATE_TTL_SECONDS,
     IncomingCommandWritePlan, OutgoingCommandWritePlan,
 };
+use bot_core::image_model::{ChatModels, SelectedImageModels};
 use bot_core::links::replace_social_links;
 use bot_core::market_prices::{
     CryptoAsset, CryptoMarketProvider, MarketCandidate, MarketConversion, MarketPriceCommand,
@@ -3427,6 +3428,7 @@ struct ToolCaller {
     locale: bot_core::locale::Locale,
     photo_file_id: Option<String>,
     chat_model: ChatModel,
+    image_models: SelectedImageModels,
 }
 
 /// Where a run records that it used a tool that acts.
@@ -3711,6 +3713,12 @@ impl ProductionToolFactory {
                 .venice
                 .as_ref()
                 .filter(|_| caller.chat_model == ChatModel::Uncensored);
+            let effective_chat = if venice.is_some() {
+                ChatModel::Uncensored
+            } else {
+                ChatModel::Standard
+            };
+            let selected_models = caller.image_models.resolve(effective_chat);
             toolbox = toolbox.with_executor(
                 NativeTool::GenerateImage,
                 Box::new(
@@ -3733,7 +3741,7 @@ impl ProductionToolFactory {
                         context,
                         budget,
                     )
-                    .uncensored(venice.is_some()),
+                    .with_models(selected_models),
                 ),
             );
         }
@@ -3773,6 +3781,7 @@ impl ConversationToolFactory for ProductionToolFactory {
             locale,
             photo_file_id: input.photo_file_id.clone(),
             chat_model: input.chat_model,
+            image_models: input.image_models,
         };
         let images = self.images.as_ref().map(|images| {
             (
@@ -3808,7 +3817,7 @@ impl crate::native_ai::TaskToolFactory for ProductionToolFactory {
     fn create(
         &mut self,
         task: &bot_core::scheduled_tasks::ScheduledTask,
-        chat_model: ChatModel,
+        models: ChatModels,
         execution_id: &str,
     ) -> Result<Box<dyn crate::chat_tool_loop::NativeToolRuntime>, String> {
         let locale = if task.locale == "en" {
@@ -3825,7 +3834,8 @@ impl crate::native_ai::TaskToolFactory for ProductionToolFactory {
             timezone_offset: task.timezone_offset,
             locale,
             photo_file_id: None,
-            chat_model,
+            chat_model: models.chat,
+            image_models: models.images,
         };
         let images = self.task_images.as_ref().map(|images| {
             (
@@ -4120,32 +4130,38 @@ fn build_native_dispatcher_with_stream_delivery(
                 crate::native_ai::PRIMARY_CHAT_MODEL,
             )
             .with_openrouter_pricing(Arc::clone(&openrouter_pricing));
-            let media = NativeMedia::new(
-                TelegramMediaFiles::new(
-                    ReqwestTelegramTransport::new().map_err(CompositionError::MediaTransport)?,
-                    options.token,
-                ),
-                RedisMediaCache::new(options.redis_endpoint.clone()),
-                FfmpegMediaProcessor::default(),
+            let media = |telegram, transcription_transport, vision, vision_model| {
+                NativeMedia::new(
+                    TelegramMediaFiles::new(telegram, options.token),
+                    RedisMediaCache::new(options.redis_endpoint.clone()),
+                    FfmpegMediaProcessor::default(),
+                    vision,
+                    OpenRouterTranscriptionProvider::new(
+                        transcription_transport,
+                        &api_key,
+                        &openrouter_base_url,
+                        crate::native_ai::OPENROUTER_TRANSCRIPTION_MODEL,
+                    ),
+                    vision_model,
+                )
+                .with_openrouter_pricing(Arc::clone(&openrouter_pricing))
+            };
+            let vision_max_tokens = u64::try_from(VISION_OUTPUT_TOKEN_LIMIT).unwrap_or(512);
+            let standard_media = media(
+                ReqwestTelegramTransport::new().map_err(CompositionError::MediaTransport)?,
+                ReqwestOpenRouterTransport::new()
+                    .map_err(CompositionError::OpenRouterChatTransport)?,
                 OpenRouterVisionProvider::new(
                     ReqwestOpenRouterTransport::new()
                         .map_err(CompositionError::OpenRouterChatTransport)?,
                     &api_key,
                     &openrouter_base_url,
                     crate::native_ai::VISION_MODEL,
-                    u64::try_from(VISION_OUTPUT_TOKEN_LIMIT).unwrap_or(512),
+                    vision_max_tokens,
                 )
                 .with_openrouter_pricing(Arc::clone(&openrouter_pricing)),
-                OpenRouterTranscriptionProvider::new(
-                    ReqwestOpenRouterTransport::new()
-                        .map_err(CompositionError::OpenRouterChatTransport)?,
-                    &api_key,
-                    &openrouter_base_url,
-                    crate::native_ai::OPENROUTER_TRANSCRIPTION_MODEL,
-                ),
                 crate::native_ai::VISION_MODEL,
-            )
-            .with_openrouter_pricing(Arc::clone(&openrouter_pricing));
+            );
             let youtube: Box<dyn YoutubeContextRuntime> = Box::new(NativeYoutubeContext::new(
                 ReqwestYoutubeTranscriptTransport::new()
                     .map_err(error_text)
@@ -4195,15 +4211,23 @@ fn build_native_dispatcher_with_stream_delivery(
                 DEFAULT_MAX_TOOL_ROUNDS,
             )
             .with_openrouter_pricing(Arc::clone(&openrouter_pricing))
-            .with_media(Box::new(media))
+            .with_media(Box::new(standard_media))
             .with_compaction_scheduler(Box::new(compaction_scheduler));
             conversation = conversation.with_youtube(youtube);
             if let Some(venice) = &options.venice {
-                conversation = conversation.with_uncensored_model(OpenRouterChatStreamer::venice(
+                let transport = || {
                     ReqwestOpenRouterTransport::new()
-                        .map_err(CompositionError::OpenRouterChatTransport)?,
-                    venice,
-                ));
+                        .map_err(CompositionError::OpenRouterChatTransport)
+                };
+                conversation = conversation
+                    .with_uncensored_model(OpenRouterChatStreamer::venice(transport()?, venice))
+                    .with_uncensored_media(Box::new(media(
+                        ReqwestTelegramTransport::new()
+                            .map_err(CompositionError::MediaTransport)?,
+                        transport()?,
+                        OpenRouterVisionProvider::venice(transport()?, venice, vision_max_tokens),
+                        ChatModel::Uncensored.id(),
+                    )));
             }
             dispatcher
                 .with_uncensored_model(options.venice.is_some())
@@ -4362,6 +4386,7 @@ mod tests {
     };
     use bot_core::chat_model::ChatModel;
     use bot_core::greeting_commands::GreetingCategory;
+    use bot_core::image_model::{ChatModels, SelectedImageModels};
     use bot_core::locale::Locale;
     use bot_core::market_prices::CryptoMarketProvider;
     use bot_core::telegram_actions::{LabeledPrice, SendMessage, TelegramAction};
@@ -8177,6 +8202,7 @@ mod tests {
             creditless_limit: crate::ai_dispatch::CreditlessLimit::Group(10),
             group_pays_first: false,
             chat_model: ChatModel::Standard,
+            image_models: SelectedImageModels::default(),
             timestamp: 1_700_000_000,
             spontaneous: false,
             link_context: None,
@@ -8261,7 +8287,7 @@ mod tests {
                 crate::native_ai::TaskToolFactory::create(
                     factory,
                     task,
-                    ChatModel::Standard,
+                    ChatModels::from_chat(ChatModel::Standard),
                     "synthetic-run",
                 )
                 .map(|tools| {
@@ -8290,7 +8316,7 @@ mod tests {
             crate::native_ai::TaskToolFactory::create(
                 &mut minimal,
                 &task,
-                ChatModel::Standard,
+                ChatModels::from_chat(ChatModel::Standard),
                 "synthetic-run"
             )
             .is_ok_and(|tools| tools.contains("polymarket")
@@ -10694,6 +10720,7 @@ mod tests {
             creditless_limit: crate::ai_dispatch::CreditlessLimit::Group(10),
             group_pays_first: false,
             chat_model: ChatModel::Standard,
+            image_models: SelectedImageModels::default(),
             timestamp: 1_700_000_000,
             spontaneous: false,
             link_context: None,
@@ -10748,7 +10775,7 @@ mod tests {
         let mut from_task = crate::native_ai::TaskToolFactory::create(
             &mut priced,
             &tasks[0].task,
-            ChatModel::Uncensored,
+            ChatModels::from_chat(ChatModel::Uncensored),
             "synthetic",
         )?;
         for (tools, text) in [

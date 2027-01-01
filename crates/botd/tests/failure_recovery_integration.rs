@@ -13,6 +13,7 @@ use bot_adapters::openrouter_chat::OpenRouterPricingCache;
 use bot_adapters::redis_compaction_queue::QueueJob;
 use bot_adapters::redis_update_queue::QueuedUpdate;
 use bot_adapters::telegram_polling::{IncomingEvent, IncomingUpdate};
+use bot_core::chat_model::ChatModel;
 use bot_core::locale::Locale;
 use botd::background::{
     BackgroundError, BackgroundSupervisor, BackgroundWorker, BackgroundWorkerSpec,
@@ -257,11 +258,10 @@ impl CompactionProvider for Provider {
 
     fn compact(
         &mut self,
-        messages: &[Value],
-        _prior_summary: Option<&str>,
-        _locale: &str,
+        job: &CompactionJobRecord,
     ) -> Result<CompactionProviderResult, Self::Error> {
-        let behavior = messages
+        let behavior = job
+            .messages
             .first()
             .and_then(|message| message.get("behavior"))
             .and_then(Value::as_str)
@@ -629,6 +629,7 @@ fn schedule_context() -> CompactionScheduleContext {
         origin_chat_id: -100,
         message_id: 8,
         locale: Locale::En,
+        chat_model: ChatModel::Standard,
         payer_source: Some(PayerSource::Chat),
     }
 }

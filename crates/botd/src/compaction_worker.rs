@@ -96,9 +96,7 @@ pub trait CompactionProvider {
 
     fn compact(
         &mut self,
-        messages: &[Value],
-        prior_summary: Option<&str>,
-        locale: &str,
+        job: &CompactionJobRecord,
     ) -> Result<CompactionProviderResult, Self::Error>;
 }
 
@@ -437,7 +435,7 @@ where
             CompactionDisposition::GenerateSummary => {
                 let result = self
                     .provider
-                    .compact(&job.messages, job.prior_summary.as_deref(), &job.locale)
+                    .compact(&job)
                     .map_err(|error| job_failure(&job, "provider", error))?;
                 if result.summary.trim().is_empty()
                     || (result.cost_usd_micros <= 0 && result.billing_segment.is_none())
@@ -735,9 +733,7 @@ mod tests {
 
         fn compact(
             &mut self,
-            _messages: &[Value],
-            _prior_summary: Option<&str>,
-            _locale: &str,
+            _job: &CompactionJobRecord,
         ) -> Result<CompactionProviderResult, Self::Error> {
             self.calls += 1;
             self.replies.pop_front().unwrap_or(Err("no reply"))

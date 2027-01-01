@@ -115,7 +115,9 @@ Recognized settings and defaults:
 | `ai_random_replies` | `true` | Boolean; group setting |
 | `creditless_user_hourly_limit` | `5` | Existing bounded integer choices |
 | `group_pays_first` | `false` | Boolean; group setting. `true` charges the group before the member's own credits until their hourly limit |
-| `ai_model` | `standard` | `standard` or `uncensored`. The model for chat replies, `/resumen`, scheduled tasks and the fast pictures made from text. `uncensored` needs `VENICE_API_KEY`; without it the chat uses `standard` and keeps its choice |
+| `ai_model` | `standard` | `standard` or `uncensored`. The model for chat replies, `/resumen`, scheduled tasks, pictures, photo edits, `/describe` and the summaries of old messages. `uncensored` needs `VENICE_API_KEY`; without it the chat uses `standard` and keeps its choice |
+| `image_model` | `seedream` | `seedream`, `flux`, `nano_banana`, or `gpt_image`. The OpenRouter image model used for creating and editing pictures in standard mode |
+| `uncensored_image_model` | `seedream` | `seedream`, `qwen`, `chroma`, `lustify`, or `anime`. The Venice image model used in uncensored mode (`chroma`, `lustify` and `anime` pair with `qwen-edit-uncensored` for photo edits) |
 | `ignore_media_replies` | `false` | Boolean; group setting. `true` ignores replies to the bot that carry only a sticker, GIF, photo, video, video message, file, story or paid media, with no text; voice messages and audio still get answers |
 
 Unknown stored fields must not cause existing recognized settings to be lost

@@ -46,11 +46,31 @@ const UNCENSORED_MODEL: &str = "deepseek-v4-1-flash-1214-unrestricted";
 const PICTURE_PROMPT: &str = "e2e picture check";
 const PICTURE_ARGUMENTS: &str =
     r#"{"prompt":"a red cube on a white table","aspect_ratio":"16:9","caption":"Cubo"}"#;
+/// A message with this text makes the fake Venice edit a photo first.
+const EDIT_PICTURE_PROMPT: &str = "e2e edit picture check";
+const EDIT_PICTURE_ARGUMENTS: &str = r#"{"prompt":"make the cube blue","aspect_ratio":"16:9","edit_photo":true,"caption":"Editado"}"#;
 /// What Venice's published price of US$0.03 is in credit units.
 const VENICE_PICTURE_UNITS: i64 = 600;
+/// What Venice's published Chroma price of US$0.01 is in credit units.
+const VENICE_CHROMA_UNITS: i64 = 200;
+/// What Venice's published single-photo edit price of US$0.042 is in credit units.
+const VENICE_EDIT_UNITS: i64 = 840;
+const UNCENSORED_DESCRIPTION: &str = "Descripción sintética sin censura";
+/// The photo the fake Telegram serves, in an image format made of text.
+const PHOTO: &str = "P3\n2 2\n255\n255 0 0 0 255 0 0 0 255 255 255 255\n";
+/// A valid 1x1 PNG the fake Telegram serves for photo edits.
+const EDIT_SOURCE_PHOTO: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0, 3, 1,
+    1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+const EDIT_SOURCE_PHOTO_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+/// Raw JPEG bytes returned by fake Venice `/image/edit`.
+const EDITED_PHOTO: &[u8] = b"\xFF\xD8\xFF\xE0edited";
 /// Every fake Venice call costs US$0.0051, which is 1.02 credits.
 const VENICE_CALL_UNITS: i64 = 102;
-const STARTING_CREDITS: i32 = 5_000;
+const STARTING_CREDITS: i32 = 10_000;
 /// The private chat that gets the operational alerts.
 const ADMIN_ID: i64 = 8_200_000_000_001;
 /// How long the fake Telegram takes to refuse a request, so a test can stop
@@ -302,7 +322,7 @@ fn serve_connection(stream: TcpStream, state: &FakeState) {
         (
             "500 Internal Server Error".to_owned(),
             "application/json",
-            error.to_string(),
+            error.to_string().into_bytes(),
         )
     } else if let Some((status, reason)) = state.refusal(&path, &body) {
         thread::sleep(REFUSAL_DELAY);
@@ -310,7 +330,7 @@ fn serve_connection(stream: TcpStream, state: &FakeState) {
         (
             format!("{status} Refused"),
             "application/json",
-            error.to_string(),
+            error.to_string().into_bytes(),
         )
     } else {
         let (content_type, response) = route(&path, &body, state);
@@ -318,19 +338,30 @@ fn serve_connection(stream: TcpStream, state: &FakeState) {
     };
     let _result = write!(
         writer,
-        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         response.len()
     );
+    let _result = writer.write_all(&response);
     let _result = writer.flush();
 }
 
-fn route(path: &str, body: &Value, state: &FakeState) -> (&'static str, String) {
+fn route(path: &str, body: &Value, state: &FakeState) -> (&'static str, Vec<u8>) {
     let path_only = path.split('?').next().unwrap_or_default();
     if let Some(method) = path_only.strip_prefix(&format!("/bot{TOKEN}/")) {
-        return ("application/json", telegram_response(method, body, state));
+        return (
+            "application/json",
+            telegram_response(method, path, body, state).into_bytes(),
+        );
     }
     if path_only == "/venice/v1/chat/completions" {
-        return venice_completion(body);
+        let (content_type, response) = venice_completion(body);
+        return (content_type, response.into_bytes());
+    }
+    if path_only == format!("/file/bot{TOKEN}/photos/e2e.ppm") {
+        return ("image/x-portable-pixmap", PHOTO.as_bytes().to_vec());
+    }
+    if path_only == format!("/file/bot{TOKEN}/photos/e2e.png") {
+        return ("image/png", EDIT_SOURCE_PHOTO.to_vec());
     }
     if path_only == "/venice/v1/image/generate" {
         // Venice's reply has no cost.
@@ -338,24 +369,34 @@ fn route(path: &str, body: &Value, state: &FakeState) -> (&'static str, String) 
             "application/json",
             json!({"id": "generate-image-e2e", "images": ["/9j/4HBob3Rv"], "request": null,
                 "timing": {"total": 1}})
-            .to_string(),
+            .to_string()
+            .into_bytes(),
         );
     }
+    if path_only == "/venice/v1/image/edit" {
+        return ("image/jpeg", EDITED_PHOTO.to_vec());
+    }
     if path_only.ends_with("/chat/completions") {
-        return openrouter_completion(body);
+        let (content_type, response) = openrouter_completion(body);
+        return (content_type, response.into_bytes());
     }
     if path_only == "/v1/charges" {
         let id = charge_id(body);
         let charge = json!({"id": id, "amount": 330,
             "lightning_invoice": {"payreq": format!("lnbc{id}")}});
-        return ("application/json", json!({"data": charge}).to_string());
+        return (
+            "application/json",
+            json!({"data": charge}).to_string().into_bytes(),
+        );
     }
     if let Some(id) = path_only.strip_prefix("/v2/charge/") {
         let paid = has(&state.paid, &id.to_owned());
         let status = if paid { "paid" } else { "unpaid" };
         return (
             "application/json",
-            json!({"data": {"id": id, "status": status}}).to_string(),
+            json!({"data": {"id": id, "status": status}})
+                .to_string()
+                .into_bytes(),
         );
     }
     if path_only.ends_with("/generation") {
@@ -363,13 +404,14 @@ fn route(path: &str, body: &Value, state: &FakeState) -> (&'static str, String) 
             "application/json",
             json!({"data": {"id": "synthetic-generation", "total_cost": 0.000_01,
                 "native_tokens_prompt": 12, "native_tokens_completion": 6}})
-            .to_string(),
+            .to_string()
+            .into_bytes(),
         );
     }
     if path_only.ends_with("/endpoints") {
         return (
             "application/json",
-            json!({"data": {"endpoints": []}}).to_string(),
+            json!({"data": {"endpoints": []}}).to_string().into_bytes(),
         );
     }
     if path_only.ends_with("/models") {
@@ -380,12 +422,18 @@ fn route(path: &str, body: &Value, state: &FakeState) -> (&'static str, String) 
             "microsoft/mai-transcribe-2",
         ]
         .map(|id| json!({"id": id, "pricing": pricing}));
-        return ("application/json", json!({"data": models}).to_string());
+        return (
+            "application/json",
+            json!({"data": models}).to_string().into_bytes(),
+        );
     }
-    ("application/json", json!({"data": []}).to_string())
+    (
+        "application/json",
+        json!({"data": []}).to_string().into_bytes(),
+    )
 }
 
-fn telegram_response(method: &str, body: &Value, state: &FakeState) -> String {
+fn telegram_response(method: &str, path: &str, body: &Value, state: &FakeState) -> String {
     let result = match method {
         "getUpdates" => {
             let updates = state
@@ -412,6 +460,16 @@ fn telegram_response(method: &str, body: &Value, state: &FakeState) -> String {
                 "text": body["text"],
                 "poll": (method == "sendPoll").then(|| json!({"id": format!("poll-{message_id}")})),
             })
+        }
+        "getFile" => {
+            let is_edit =
+                path.contains("file_id=e2e-edit-photo") || body["file_id"] == "e2e-edit-photo";
+            let file_path = if is_edit {
+                "photos/e2e.png"
+            } else {
+                "photos/e2e.ppm"
+            };
+            json!({"file_id": body["file_id"], "file_path": file_path})
         }
         _ => json!(true),
     };
@@ -499,9 +557,12 @@ fn venice_completion(body: &Value) -> (&'static str, String) {
         json!([{"index": 0, "id": "call-e2e", "type": "function", "function": call}])
     };
     if body["stream"] != true {
-        // The task draws a picture, then answers.
+        // The task draws a picture, then answers. A photo gets described.
         let drawn = last.is_some_and(|message| message["role"] == "tool");
-        let (content, calls, finish) = if drawn {
+        let photo = last.is_some_and(|message| message["content"][1]["type"] == "image_url");
+        let (content, calls, finish) = if photo {
+            (json!(UNCENSORED_DESCRIPTION), Value::Null, "stop")
+        } else if drawn {
             (json!(UNCENSORED_TASK_REPLY), Value::Null, "stop")
         } else {
             let calls = calls("generate_image", PICTURE_ARGUMENTS);
@@ -525,6 +586,9 @@ fn venice_completion(body: &Value) -> (&'static str, String) {
     let (delta, finish) = if asks(TASK_PROMPT) {
         let arguments = json!({"text": "synthetic uncensored task", "delay_seconds": 1});
         let calls = calls("task_set", &arguments.to_string());
+        (json!({"content": null, "tool_calls": calls}), "tool_calls")
+    } else if asks(EDIT_PICTURE_PROMPT) {
+        let calls = calls("generate_image", EDIT_PICTURE_ARGUMENTS);
         (json!({"content": null, "tool_calls": calls}), "tool_calls")
     } else if asks(PICTURE_PROMPT) {
         let calls = calls("generate_image", PICTURE_ARGUMENTS);
@@ -742,6 +806,13 @@ fn real_binary_answers_commands_buttons_and_ai_chat_then_shuts_down_cleanly() ->
     // database don't depend on the shared hourly onboarding-grant limit.
     let user_id = 8_300_000_000_000 + now() % 1_000_000_000;
     BillingSchemaRepository::new(&database_url).ensure_schema()?;
+    bot_adapters::postgres_pool::PostgresPool::shared(&database_url)
+        .get()?
+        .execute(
+            "INSERT INTO onboarding_grants (user_id, credits, granted_at) \
+         VALUES ($1, 0, NOW() - INTERVAL '2 days')",
+            &[&user_id],
+        )?;
     let billing = BillingRepository::new(&database_url);
     let funded = billing.mint_user_credits(
         user_id,
@@ -859,11 +930,11 @@ fn exercise_main_flows(
     assert!(prompt.contains("hola"), "{prompt}");
 
     // The answer was paid for with the user's credits.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while billing.get_balance("user", user_id)? >= i64::from(STARTING_CREDITS) {
-        assert!(Instant::now() < deadline, "the AI reply was never charged");
-        thread::sleep(Duration::from_millis(50));
-    }
+    server.wait_for("the AI reply to be charged", |_| {
+        billing
+            .get_balance("user", user_id)
+            .is_ok_and(|balance| balance < i64::from(STARTING_CREDITS))
+    })?;
 
     // Pressing a help button edits the menu and answers the button press.
     server.queue_update(button_press(first_update + 3, user_id, "help:ai"));
@@ -1085,11 +1156,15 @@ fn exercise_uncensored_model(
     assert!(prompt.contains("synthetic personality"), "{prompt}");
     // The user pays exactly what Venice reported.
     let starting = i64::from(STARTING_CREDITS);
-    let paid = |calls: i64, pictures: i64| {
-        starting - calls * VENICE_CALL_UNITS - pictures * VENICE_PICTURE_UNITS
+    let paid = |calls: i64, pictures: i64, chroma: i64, edits: i64| {
+        starting
+            - calls * VENICE_CALL_UNITS
+            - pictures * VENICE_PICTURE_UNITS
+            - chroma * VENICE_CHROMA_UNITS
+            - edits * VENICE_EDIT_UNITS
     };
     server.wait_for("the uncensored reply to settle", |_| {
-        billing.get_balance("user", user_id).ok() == Some(paid(1, 0))
+        billing.get_balance("user", user_id).ok() == Some(paid(1, 0, 0, 0))
     })?;
 
     // One call asks for the picture and one answers.
@@ -1112,7 +1187,7 @@ fn exercise_uncensored_model(
     let ask = format!("/ask {PICTURE_PROMPT}");
     server.queue_update(private_message(first_update + 43, user_id, &ask));
     server.wait_for("the uncensored picture to settle", |_| {
-        billing.get_balance("user", user_id).ok() == Some(paid(3, 1))
+        billing.get_balance("user", user_id).ok() == Some(paid(3, 1, 0, 0))
     })?;
     let (drawn, sent) = pictures();
     assert_eq!(drawn.len(), 1, "{drawn:#?}");
@@ -1137,10 +1212,84 @@ fn exercise_uncensored_model(
             .any(|text| text.contains(UNCENSORED_TASK_REPLY))
     })?;
     server.wait_for("the uncensored task to settle", |_| {
-        billing.get_balance("user", user_id).ok() == Some(paid(7, 2))
+        billing.get_balance("user", user_id).ok() == Some(paid(7, 2, 0, 0))
     })?;
     let (drawn, sent) = pictures();
     assert_eq!((drawn.len(), sent.len()), (2, 2));
+
+    // One more call describes a photo.
+    let mut describe = private_message(first_update + 45, user_id, "/describe");
+    describe["message"]["reply_to_message"] = json!({
+        "message_id": 1, "date": now(), "chat": {"id": user_id, "type": "private"},
+        "from": {"id": user_id, "is_bot": false, "first_name": "Synthetic"},
+        "photo": [{"file_id": "e2e-photo", "file_unique_id": "e2e", "width": 2, "height": 2}],
+    });
+    server.queue_update(describe);
+    server.wait_for("the uncensored description", |state| {
+        state
+            .sent_texts(user_id)
+            .iter()
+            .any(|text| text == UNCENSORED_DESCRIPTION)
+    })?;
+    server.wait_for("the uncensored description to settle", |_| {
+        billing.get_balance("user", user_id).ok() == Some(paid(8, 2, 0, 0))
+    })?;
+
+    // Two calls edit a photo through Venice without the blur.
+    let mut edit = private_message(
+        first_update + 46,
+        user_id,
+        &format!("/ask {EDIT_PICTURE_PROMPT}"),
+    );
+    edit["message"]["reply_to_message"] = json!({
+        "message_id": 2, "date": now(), "chat": {"id": user_id, "type": "private"},
+        "from": {"id": user_id, "is_bot": false, "first_name": "Synthetic"},
+        "photo": [{"file_id": "e2e-edit-photo", "file_unique_id": "e2e-edit", "width": 2, "height": 2}],
+    });
+    server.queue_update(edit);
+    server.wait_for("the uncensored photo edit to settle", |_| {
+        billing.get_balance("user", user_id).ok() == Some(paid(10, 2, 0, 1))
+    })?;
+    let all = server.state.requests();
+    let edited = all
+        .iter()
+        .filter(|request| request.path == "/venice/v1/image/edit")
+        .collect::<Vec<_>>();
+    assert_eq!(edited.len(), 1, "{edited:#?}");
+    assert_eq!(edited[0].authorization, "Bearer synthetic-venice-key");
+    assert_eq!(
+        edited[0].body,
+        json!({"model": "seedream-v5-5-edit", "prompt": "make the cube blue",
+            "image": EDIT_SOURCE_PHOTO_BASE64, "aspect_ratio": "16:9",
+            "resolution": "1K", "output_format": "jpeg", "safe_mode": false})
+    );
+    let sent_edits = all
+        .iter()
+        .filter(|request| request.path == format!("/bot{TOKEN}/sendPhoto"))
+        .map(|request| request.body.as_str().unwrap_or_default().to_owned())
+        .filter(|form| form.contains(&user_id.to_string()) && form.contains("Editado"))
+        .collect::<Vec<_>>();
+    assert_eq!(sent_edits.len(), 1, "{sent_edits:#?}");
+    assert!(sent_edits[0].contains("image.jpg"), "{sent_edits:#?}");
+    assert_eq!(requests(openrouter, "make the cube blue").len(), 0);
+
+    // Switching the uncensored image model to Chroma sends pixel dimensions
+    // and charges US$0.01 (200 units).
+    choose(first_update + 47, "cfg:image:uncensored:chroma", "✓ Chroma")?;
+    let ask = format!("/ask {PICTURE_PROMPT}");
+    server.queue_update(private_message(first_update + 48, user_id, &ask));
+    server.wait_for("the Chroma picture to settle", |_| {
+        billing.get_balance("user", user_id).ok() == Some(paid(12, 2, 1, 1))
+    })?;
+    let (drawn, sent) = pictures();
+    assert_eq!((drawn.len(), sent.len()), (3, 3));
+    assert_eq!(
+        drawn[2].body,
+        json!({"model": "chroma", "prompt": "a red cube on a white table",
+            "width": 1280, "height": 720, "format": "jpeg",
+            "safe_mode": false, "hide_watermark": true})
+    );
+
     // Every hold was sized for the uncensored model, the task's included.
     let holds =
         bot_adapters::postgres_pool::PostgresPool::shared(&std::env::var("TEST_DATABASE_URL")?)
@@ -1158,9 +1307,10 @@ fn exercise_uncensored_model(
     assert_eq!(requests(openrouter, TASK_PROMPT).len(), 0);
     assert_eq!(requests(openrouter, "synthetic uncensored task").len(), 0);
 
-    choose(first_update + 45, "cfg:model:standard", "✓ Normal")?;
+    choose(first_update + 49, "cfg:model:standard", "✓ Normal")?;
+    choose(first_update + 50, "cfg:image:standard:flux", "✓ FLUX 3.1")?;
     server.queue_update(private_message(
-        first_update + 46,
+        first_update + 51,
         user_id,
         "/ask con filtros",
     ));
@@ -1176,17 +1326,17 @@ fn exercise_uncensored_model(
     assert_eq!(sent[0].authorization, "Bearer synthetic-ai-key");
     assert!(sent[0].body["venice_parameters"].is_null());
 
-    // The standard chat draws with the standard model.
+    // The standard chat draws with its chosen OpenRouter image model.
     let ask = format!("/ask {PICTURE_PROMPT}");
-    server.queue_update(private_message(first_update + 47, user_id, &ask));
-    server.wait_for("the standard picture", |_| pictures().1.len() == 3)?;
-    assert_eq!(pictures().0.len(), 2);
+    server.queue_update(private_message(first_update + 52, user_id, &ask));
+    server.wait_for("the standard picture", |_| pictures().1.len() == 4)?;
+    assert_eq!(pictures().0.len(), 3);
     let drawn = requests(openrouter, "a red cube on a white table")
         .into_iter()
         .filter(|request| request.body["modalities"] == json!(["image"]))
         .collect::<Vec<_>>();
     assert_eq!(drawn.len(), 1, "{drawn:#?}");
-    assert_eq!(drawn[0].body["model"], "bytedance-seed/seedream-5-5");
+    assert_eq!(drawn[0].body["model"], "black-forest-labs/flux-3-1-image");
     assert_eq!(drawn[0].authorization, "Bearer synthetic-ai-key");
     Ok(())
 }

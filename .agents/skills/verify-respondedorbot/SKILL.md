@@ -38,8 +38,8 @@ cargo test --locked --offline -p bot-core --test config_flows
 In `settings_buttons_follow_the_language_just_chosen`, private `/idioma ES`
 switches the buttons to **‹ Volver** and **Cerrar**. `/language en` switches
 them back to English. A group request requires authorization. Expect both
-`config_flows` cases to run. Group settings have 11 rows and private settings
-have six, plus the AI model row when the bot has a Venice key. The planner
+`config_flows` cases to run. Group settings have 12 rows and private settings
+have seven, plus the AI model row when the bot has a Venice key. The planner
 must reject a malformed `cfg:broken` tap with `Guard`.
 
 ## Read a poll after a vote changes
@@ -87,9 +87,10 @@ The assertions in `crates/botd/tests/telegram_end_to_end.rs` cover the
 `/help` keyboard, an edited `/ask hola` reply, and one poll despite a failed
 send and retry. The funded group drops from 4,507 to 4,506 internal units
 while the member keeps 230. A chat that picks the uncensored model in
-`/config` pays 102 units for each of its seven Venice calls and 600 for each
-of its two pictures, and none of them reach OpenRouter. Back on the standard
-model, its picture comes from OpenRouter. Only the top-up offer is public. The synthetic Lightning
+`/config` pays 102 units for each of its twelve Venice calls, 600 for each
+of its two Seedream pictures, 840 for its photo edit and 200 for its Chroma
+picture, and none of them reach OpenRouter. Back on the standard model,
+picking FLUX 3.1 sends its picture to OpenRouter with that model. Only the top-up offer is public. The synthetic Lightning
 payment notice goes to the payer privately. SIGINT must stop the bot cleanly.
 
 ## Evidence and cleanup

@@ -11,7 +11,7 @@ pub enum LanguageCommandPlan {
     NotHandled,
     GroupAuthorizationRequired,
     Action {
-        action: TelegramAction,
+        action: Box<TelegramAction>,
         updated_config: Option<ChatConfig>,
     },
 }
@@ -85,7 +85,7 @@ pub fn plan_language_command(
         .1,
     );
     LanguageCommandPlan::Action {
-        action: TelegramAction::SendMessage(message),
+        action: Box::new(TelegramAction::SendMessage(message)),
         updated_config,
     }
 }
@@ -115,16 +115,18 @@ mod tests {
     fn sent_message(
         planned: LanguageCommandPlan,
     ) -> (crate::telegram_actions::SendMessage, Option<ChatConfig>) {
-        match planned {
-            LanguageCommandPlan::Action {
-                action: TelegramAction::SendMessage(message),
-                updated_config,
-            } => (message, updated_config),
-            _ => (
-                crate::telegram_actions::SendMessage::new(ChatId(0), ""),
-                None,
-            ),
+        if let LanguageCommandPlan::Action {
+            action,
+            updated_config,
+        } = planned
+            && let TelegramAction::SendMessage(message) = *action
+        {
+            return (message, updated_config);
         }
+        (
+            crate::telegram_actions::SendMessage::new(ChatId(0), ""),
+            None,
+        )
     }
 
     #[test]

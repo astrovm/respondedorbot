@@ -1006,6 +1006,13 @@ pub struct HttpResponse {
     pub headers: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryHttpResponse {
+    pub status_code: u16,
+    pub body: Vec<u8>,
+    pub headers: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatStreamChunk {
     pub generation_id: Option<String>,
@@ -1029,6 +1036,16 @@ pub enum ChatStreamEvent {
 
 pub trait OpenRouterTransport {
     fn post(&self, request: &HttpRequest) -> Result<HttpResponse, OpenRouterChatError>;
+
+    /// Sends a JSON request and returns the raw response bytes without UTF-8
+    /// conversion, for endpoints that return binary media directly.
+    fn post_bytes(&self, request: &HttpRequest) -> Result<BinaryHttpResponse, OpenRouterChatError> {
+        self.post(request).map(|response| BinaryHttpResponse {
+            status_code: response.status_code,
+            body: response.body.into_bytes(),
+            headers: response.headers,
+        })
+    }
 }
 
 pub trait OpenRouterStreamTransport {
@@ -1078,8 +1095,8 @@ impl ReqwestOpenRouterTransport {
     }
 }
 
-impl OpenRouterTransport for ReqwestOpenRouterTransport {
-    fn post(&self, request: &HttpRequest) -> Result<HttpResponse, OpenRouterChatError> {
+impl ReqwestOpenRouterTransport {
+    fn send_post(&self, request: &HttpRequest) -> Result<BinaryHttpResponse, OpenRouterChatError> {
         let mut response = self
             .client
             .post(&request.url)
@@ -1099,12 +1116,27 @@ impl OpenRouterTransport for ReqwestOpenRouterTransport {
                     .map(|value| (name.as_str().to_ascii_lowercase(), value.to_owned()))
             })
             .collect();
-        let body = read_bounded_body(&mut response, self.max_response_bytes)?;
-        Ok(HttpResponse {
+        let body = read_bounded_bytes(&mut response, self.max_response_bytes)?;
+        Ok(BinaryHttpResponse {
             status_code,
             body,
             headers,
         })
+    }
+}
+
+impl OpenRouterTransport for ReqwestOpenRouterTransport {
+    fn post(&self, request: &HttpRequest) -> Result<HttpResponse, OpenRouterChatError> {
+        let response = self.send_post(request)?;
+        Ok(HttpResponse {
+            status_code: response.status_code,
+            body: String::from_utf8_lossy(&response.body).into_owned(),
+            headers: response.headers,
+        })
+    }
+
+    fn post_bytes(&self, request: &HttpRequest) -> Result<BinaryHttpResponse, OpenRouterChatError> {
+        self.send_post(request)
     }
 }
 
@@ -1369,10 +1401,10 @@ pub(crate) fn http_error(
     }
 }
 
-fn read_bounded_body(
+fn read_bounded_bytes(
     response: &mut reqwest::blocking::Response,
     limit: u64,
-) -> Result<String, OpenRouterChatError> {
+) -> Result<Vec<u8>, OpenRouterChatError> {
     let mut body = Vec::new();
     response
         .by_ref()
@@ -1382,6 +1414,14 @@ fn read_bounded_body(
     if body.len() as u64 > limit {
         return Err(OpenRouterChatError::ResponseTooLarge);
     }
+    Ok(body)
+}
+
+fn read_bounded_body(
+    response: &mut reqwest::blocking::Response,
+    limit: u64,
+) -> Result<String, OpenRouterChatError> {
+    let body = read_bounded_bytes(response, limit)?;
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
@@ -1710,8 +1750,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        ChatCompletionRequest, ChatGateway, ChatMessage, ChatRole, ChatStreamChunk,
-        ChatStreamEvent, DEFAULT_VENICE_BASE_URL, HttpRequest, HttpResponse,
+        BinaryHttpResponse, ChatCompletionRequest, ChatGateway, ChatMessage, ChatRole,
+        ChatStreamChunk, ChatStreamEvent, DEFAULT_VENICE_BASE_URL, HttpRequest, HttpResponse,
         OPENROUTER_MAX_RESPONSE_BYTES, OpenRouterChatError, OpenRouterPricingCache,
         OpenRouterStreamTransport, OpenRouterTransport, ReqwestOpenRouterTransport, ToolCall,
         ToolFunctionCall, complete_with, parse_catalog_model, parse_chat_completion, stream_with,
@@ -2667,6 +2707,77 @@ mod tests {
             Err(OpenRouterChatError::ResponseTooLarge)
         );
         server.join().ok().ok_or("server thread panicked")??;
+        Ok(())
+    }
+
+    #[test]
+    fn post_bytes_preserves_binary_payloads_headers_and_default_adapter() -> TestResult {
+        let raw_jpeg: &[u8] = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x80\xFE";
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let server = thread::spawn(
+            move || -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+                let (mut stream, _) = listener.accept()?;
+                let mut request = [0_u8; 4_096];
+                let count = stream.read(&mut request)?;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nX-Request-Id: bin-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    raw_jpeg.len()
+                );
+                stream.write_all(header.as_bytes())?;
+                stream.write_all(raw_jpeg)?;
+                Ok(String::from_utf8_lossy(&request[..count]).into_owned())
+            },
+        );
+        let transport = ReqwestOpenRouterTransport::new()?;
+        let response = transport.post_bytes(&HttpRequest {
+            url: format!("http://{address}/image/edit"),
+            bearer_token: "secret-token".to_owned(),
+            body: r#"{"prompt":"synthetic"}"#.to_owned(),
+        })?;
+        let received = server.join().ok().ok_or("server thread panicked")??;
+        assert!(received.contains("POST /image/edit"));
+        assert!(
+            received
+                .to_ascii_lowercase()
+                .contains("authorization: bearer secret-token")
+        );
+        assert!(
+            received
+                .to_ascii_lowercase()
+                .contains("content-type: application/json")
+        );
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.body, raw_jpeg);
+        assert_eq!(
+            response.headers.get("content-type").map(String::as_str),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            response.headers.get("x-request-id").map(String::as_str),
+            Some("bin-1")
+        );
+
+        let fake = Transport {
+            response: RefCell::new(Some(Ok(HttpResponse {
+                status_code: 201,
+                body: "plain".to_owned(),
+                headers: BTreeMap::from([("x-test".to_owned(), "ok".to_owned())]),
+            }))),
+            requests: RefCell::new(Vec::new()),
+        };
+        assert_eq!(
+            fake.post_bytes(&HttpRequest {
+                url: "https://example.invalid".to_owned(),
+                bearer_token: "k".to_owned(),
+                body: "{}".to_owned(),
+            })?,
+            BinaryHttpResponse {
+                status_code: 201,
+                body: b"plain".to_vec(),
+                headers: BTreeMap::from([("x-test".to_owned(), "ok".to_owned())]),
+            }
+        );
         Ok(())
     }
 

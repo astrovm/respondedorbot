@@ -5,6 +5,7 @@ use num_bigint::BigInt;
 use crate::chat_config::ChatConfig;
 use crate::chat_model::ChatModel;
 use crate::config_command::{TIMEZONE_OFFSET_MAX, TIMEZONE_OFFSET_MIN};
+use crate::image_model::{StandardImageModel, UncensoredImageModel};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigCallbackInput {
@@ -39,6 +40,8 @@ pub enum ConfigCallbackEvaluation {
     SetCreditlessLimit(i64),
     SetGroupPaysFirst(bool),
     SetModel(ChatModel),
+    SetStandardImageModel(StandardImageModel),
+    SetUncensoredImageModel(UncensoredImageModel),
 }
 
 pub enum ConfigCallbackDiagnostic {
@@ -118,6 +121,21 @@ pub fn evaluate_config_callback(input: &ConfigCallbackInput) -> ConfigCallbackEv
             ConfigCallbackEvaluation::NoChange,
             ConfigCallbackEvaluation::SetModel,
         ),
+        ("image", value) => {
+            if let Some(key) = value.strip_prefix("standard:") {
+                StandardImageModel::from_key(key).map_or(
+                    ConfigCallbackEvaluation::NoChange,
+                    ConfigCallbackEvaluation::SetStandardImageModel,
+                )
+            } else if let Some(key) = value.strip_prefix("uncensored:") {
+                UncensoredImageModel::from_key(key).map_or(
+                    ConfigCallbackEvaluation::NoChange,
+                    ConfigCallbackEvaluation::SetUncensoredImageModel,
+                )
+            } else {
+                ConfigCallbackEvaluation::NoChange
+            }
+        }
         (action, value) => toggle_field(action).zip(input.current_toggle).map_or(
             ConfigCallbackEvaluation::NoChange,
             |(field, current)| ConfigCallbackEvaluation::SetToggle {
@@ -242,6 +260,14 @@ pub fn plan_config_callback(
         }
         ConfigCallbackEvaluation::SetModel(value) => {
             config.ai_model = value;
+            None
+        }
+        ConfigCallbackEvaluation::SetStandardImageModel(value) => {
+            config.image_model = value;
+            None
+        }
+        ConfigCallbackEvaluation::SetUncensoredImageModel(value) => {
+            config.uncensored_image_model = value;
             None
         }
     };
@@ -622,6 +648,29 @@ mod tests {
                 "{data}"
             );
         }
+
+        let flux = ChatConfig {
+            image_model: crate::image_model::StandardImageModel::Flux,
+            ..standard.clone()
+        };
+        let chroma = ChatConfig {
+            uncensored_image_model: crate::image_model::UncensoredImageModel::Chroma,
+            ..standard.clone()
+        };
+        for (data, current, expected, changed) in [
+            ("cfg:image:standard:flux", &standard, &flux, true),
+            ("cfg:image:standard:seedream", &flux, &standard, true),
+            ("cfg:image:standard:other", &flux, &flux, false),
+            ("cfg:image:uncensored:chroma", &standard, &chroma, true),
+            ("cfg:image:uncensored:seedream", &chroma, &standard, true),
+            ("cfg:image:uncensored:other", &chroma, &chroma, false),
+            ("cfg:image:other", &standard, &standard, false),
+        ] {
+            assert!(
+                render_matches(plan_config_callback(data, current), expected, changed, None),
+                "{data}"
+            );
+        }
     }
 
     #[test]
@@ -645,6 +694,12 @@ mod tests {
             ConfigCallbackEvaluation::SetCreditlessLimit(7),
             ConfigCallbackEvaluation::SetGroupPaysFirst(true),
             ConfigCallbackEvaluation::SetModel(ChatModel::Uncensored),
+            ConfigCallbackEvaluation::SetStandardImageModel(
+                crate::image_model::StandardImageModel::GptImage,
+            ),
+            ConfigCallbackEvaluation::SetUncensoredImageModel(
+                crate::image_model::UncensoredImageModel::Anime,
+            ),
         ];
         for evaluation in evaluations {
             assert_eq!(evaluation.clone(), evaluation);

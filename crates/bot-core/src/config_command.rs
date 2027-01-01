@@ -3,6 +3,7 @@
 use crate::chat_config::ChatConfig;
 use crate::chat_model::ChatModel;
 use crate::command_parsing::parse_command;
+use crate::image_model::{StandardImageModel, UncensoredImageModel};
 use crate::locale::Locale;
 use crate::menu_ui::{back, button, close, localized};
 use crate::telegram_actions::{
@@ -25,6 +26,10 @@ impl ConfigMenu {
     /// Whether this menu has the page at `index` of [`PAGES`].
     fn has_page(self, index: usize) -> bool {
         (self.is_group || index < PRIVATE_PAGES) && (self.uncensored_model || index != MODEL_PAGE)
+    }
+
+    fn shows_uncensored_images(self, config: &ChatConfig) -> bool {
+        self.uncensored_model && config.ai_model == ChatModel::Uncensored
     }
 }
 
@@ -98,11 +103,43 @@ fn model_text(model: ChatModel, locale: Locale) -> &'static str {
     }
 }
 
+fn image_model_text(config: &ChatConfig, menu: ConfigMenu) -> &'static str {
+    if menu.shows_uncensored_images(config) {
+        config.uncensored_image_model.label()
+    } else {
+        config.image_model.label()
+    }
+}
+
+fn image_model_buttons(config: &ChatConfig, menu: ConfigMenu) -> Vec<InlineKeyboardButton> {
+    if menu.shows_uncensored_images(config) {
+        UncensoredImageModel::ALL
+            .into_iter()
+            .map(|model| {
+                button(
+                    selected_label(config.uncensored_image_model == model, model.label()),
+                    format!("cfg:image:uncensored:{}", model.key()),
+                )
+            })
+            .collect()
+    } else {
+        StandardImageModel::ALL
+            .into_iter()
+            .map(|model| {
+                button(
+                    selected_label(config.image_model == model, model.label()),
+                    format!("cfg:image:standard:{}", model.key()),
+                )
+            })
+            .collect()
+    }
+}
+
 /// The options of every page, in the order of [`PAGES`].
 fn render_config_keyboard(
     config: &ChatConfig,
     locale: Locale,
-    is_group: bool,
+    menu: ConfigMenu,
 ) -> InlineKeyboardMarkup {
     let mut rows = vec![
         vec![
@@ -168,8 +205,9 @@ fn render_config_keyboard(
                 )
             })
             .collect(),
+        image_model_buttons(config, menu),
     ];
-    if is_group {
+    if menu.is_group {
         rows.push(toggle_buttons("random", config.ai_random_replies, locale));
         rows.push(vec![
             button(
@@ -208,16 +246,18 @@ fn render_config_keyboard(
 }
 
 /// The first `PRIVATE_PAGES` pages also exist in private chats.
-const PRIVATE_PAGES: usize = 6;
+const PRIVATE_PAGES: usize = 7;
 const MODEL_PAGE: usize = 5;
+const IMAGE_PAGE: usize = 6;
 
-const PAGES: [&str; 11] = [
+const PAGES: [&str; 12] = [
     "language",
     "link",
     "followups",
     "answerlinks",
     "timezone",
     "model",
+    "image",
     "random",
     "payer",
     "creditless",
@@ -225,7 +265,7 @@ const PAGES: [&str; 11] = [
     "answermedia",
 ];
 
-fn titles(locale: Locale) -> [&'static str; 11] {
+fn titles(locale: Locale) -> [&'static str; 12] {
     match locale {
         Locale::Es => [
             "Idioma",
@@ -234,6 +274,7 @@ fn titles(locale: Locale) -> [&'static str; 11] {
             "Contestar replies a links",
             "Zona horaria",
             "Modelo de IA",
+            "Modelo de imagen",
             "Respuestas random",
             "Quién paga primero",
             "Mensajes por hora con créditos del grupo",
@@ -247,6 +288,7 @@ fn titles(locale: Locale) -> [&'static str; 11] {
             "Answer replies to links",
             "Timezone",
             "AI model",
+            "Image model",
             "Random replies",
             "Who pays first",
             "Messages per hour on group credits",
@@ -256,7 +298,24 @@ fn titles(locale: Locale) -> [&'static str; 11] {
     }
 }
 
-fn descriptions(locale: Locale) -> [&'static str; 11] {
+fn image_description(locale: Locale, uncensored: bool) -> &'static str {
+    match (locale, uncensored) {
+        (Locale::Es, false) => {
+            "Qué modelo genera y edita imágenes en modo normal (OpenRouter).\n\n• Seedream 5.5: rápido y económico.\n• FLUX 3.1: realista y detallado.\n• Nano Banana 3: buenas ediciones y texto.\n• GPT Image 2.6: máxima calidad, cuesta más."
+        }
+        (Locale::En, false) => {
+            "Which model creates and edits pictures in standard mode (OpenRouter).\n\n• Seedream 5.5: fast and affordable.\n• FLUX 3.1: photorealistic and detailed.\n• Nano Banana 3: strong edits and text.\n• GPT Image 2.6: top quality, costs more."
+        }
+        (Locale::Es, true) => {
+            "Qué modelo genera y edita imágenes en modo sin censura (Venice).\n\n• Seedream 5.5: general, 1K.\n• Qwen Image 3.5: económico, 1K.\n• Chroma: fotos realistas (privado).\n• Lustify v8: adulto realista (privado).\n• Anime (WAI): estilo anime (privado)."
+        }
+        (Locale::En, true) => {
+            "Which model creates and edits pictures in uncensored mode (Venice).\n\n• Seedream 5.5: general purpose, 1K.\n• Qwen Image 3.5: lowest cost, 1K.\n• Chroma: realistic photos (private).\n• Lustify v8: adult photorealistic (private).\n• Anime (WAI): anime style (private)."
+        }
+    }
+}
+
+fn descriptions(locale: Locale, uncensored_images: bool) -> [&'static str; 12] {
     match locale {
         Locale::Es => [
             "El idioma de mis mensajes, menús y respuestas.",
@@ -265,6 +324,7 @@ fn descriptions(locale: Locale) -> [&'static str; 11] {
             "Si alguien responde a un link que arreglé, lo tomo como una pregunta para mí.\n\n• Activado: contesto.\n• Desactivado: lo ignoro.",
             "La hora que uso para tareas, recordatorios y fechas.",
             "Qué modelo escribe mis respuestas, los resúmenes y las tareas programadas.\n\n• Normal: DeepSeek.\n• Sin censura: DeepSeek sin filtros, a través de Venice. Puede decir o dibujar cosas ofensivas o para adultos.",
+            image_description(locale, uncensored_images),
             "De vez en cuando me meto en la charla del grupo aunque nadie me llame.",
             "Quién paga los mensajes de IA de alguien que tiene créditos propios.\n\n• Grupo: paga el grupo hasta el límite por hora, después sus créditos.\n• Cada uno: paga con sus créditos, y el grupo cuando no le alcanzan.",
             "Cuántos mensajes de IA por hora puede usar cada persona con los créditos del grupo.\n\n0 = nadie, ∞ = sin límite",
@@ -278,6 +338,7 @@ fn descriptions(locale: Locale) -> [&'static str; 11] {
             "When someone replies to a link I fixed, I treat it as a question for me.\n\n• On: I answer.\n• Off: I ignore it.",
             "The time I use for tasks, reminders and dates.",
             "Which model writes my replies, summaries and scheduled tasks.\n\n• Standard: DeepSeek.\n• Uncensored: DeepSeek without filters, through Venice. It may say or draw offensive or adult things.",
+            image_description(locale, uncensored_images),
             "Every now and then I join the group conversation without being called.",
             "Who pays for the AI messages of someone with their own credits.\n\n• Group: the group pays up to the hourly limit, then their credits.\n• Members: they pay with their credits, and the group when theirs run out.",
             "How many AI messages per hour each person can use from the group credits.\n\n0 = nobody, ∞ = no limit",
@@ -325,11 +386,11 @@ pub fn render_config_page(
         .position(|name| *name == page)
         .filter(|index| menu.has_page(*index));
     if let Some(index) = index {
-        let descriptions = descriptions(locale);
-        let options = render_config_keyboard(config, locale, menu.is_group)
+        let descriptions = descriptions(locale, menu.shows_uncensored_images(config));
+        let options = render_config_keyboard(config, locale, menu)
             .inline_keyboard
             .remove(index);
-        let mut rows = if index == 1 {
+        let mut rows = if matches!(index, 1 | IMAGE_PAGE) {
             options.into_iter().map(|b| vec![b]).collect::<Vec<_>>()
         } else {
             vec![options]
@@ -357,6 +418,7 @@ pub fn render_config_page(
         on_off_text(!config.ignore_link_fix_followups, locale).to_owned(),
         offset_text(config.timezone_offset),
         model_text(config.ai_model, locale).to_owned(),
+        image_model_text(config, menu).to_owned(),
         on_off_text(config.ai_random_replies, locale).to_owned(),
         payer_text(config.group_pays_first, locale).to_owned(),
         creditless_text(config.creditless_user_hourly_limit),
@@ -437,10 +499,10 @@ mod tests {
     fn home_is_compact_and_shows_current_values_only_in_buttons() {
         for locale in [Locale::Es, Locale::En] {
             for (menu, rows) in [
-                (PRIVATE, 6),
-                (GROUP, 11),
-                (with_models(PRIVATE), 7),
-                (with_models(GROUP), 12),
+                (PRIVATE, 7),
+                (GROUP, 12),
+                (with_models(PRIVATE), 8),
+                (with_models(GROUP), 13),
             ] {
                 let (text, keyboard) = render_config(&ChatConfig::default(), locale, menu);
                 assert!(text.lines().count() <= 3);
@@ -515,9 +577,9 @@ mod tests {
                 home.inline_keyboard[1][0].text
             );
             assert!(
-                home.inline_keyboard[7][0].text.ends_with(": 0"),
+                home.inline_keyboard[8][0].text.ends_with(": 0"),
                 "{}",
-                home.inline_keyboard[7][0].text
+                home.inline_keyboard[8][0].text
             );
         }
     }
@@ -538,7 +600,7 @@ mod tests {
             Some("cfg:timezone:14")
         );
         let (_, home) = render_config(&config, Locale::En, GROUP);
-        assert!(home.inline_keyboard[7][0].text.ends_with('∞'));
+        assert!(home.inline_keyboard[8][0].text.ends_with('∞'));
         let config = ChatConfig {
             timezone_offset: TIMEZONE_OFFSET_MIN,
             ..config
@@ -589,7 +651,7 @@ mod tests {
             assert!(!options[1 - selected].text.starts_with('✓'));
             for (locale, label) in [(Locale::Es, es), (Locale::En, en)] {
                 let (_, home) = render_config(&config, locale, GROUP);
-                assert_eq!(home.inline_keyboard[6][0].text, label);
+                assert_eq!(home.inline_keyboard[7][0].text, label);
             }
         }
     }
@@ -630,7 +692,7 @@ mod tests {
             assert!(!options[1 - selected].text.starts_with('✓'));
             for (locale, label) in [(Locale::Es, es), (Locale::En, en)] {
                 let (_, home) = render_config(&config, locale, GROUP);
-                assert_eq!(home.inline_keyboard[9][0].text, label);
+                assert_eq!(home.inline_keyboard[10][0].text, label);
             }
         }
     }
@@ -691,7 +753,7 @@ mod tests {
             assert!(options[selected].text.starts_with('✓'));
             for (locale, label) in [(Locale::Es, es), (Locale::En, en)] {
                 let (_, home) = render_config(&config, locale, GROUP);
-                assert_eq!(home.inline_keyboard[8][0].text, label);
+                assert_eq!(home.inline_keyboard[9][0].text, label);
             }
         }
     }
@@ -788,6 +850,90 @@ mod tests {
                     .flatten()
                     .all(|button| button.callback_data.as_deref() != Some("cfg:page:model"))
             );
+        }
+    }
+
+    #[test]
+    fn image_page_shows_models_for_the_active_mode() {
+        let standard_config = ChatConfig {
+            image_model: StandardImageModel::Flux,
+            uncensored_image_model: UncensoredImageModel::Chroma,
+            ..ChatConfig::default()
+        };
+        for (locale, title, heading) in [
+            (
+                Locale::En,
+                "Image model: FLUX 3.1",
+                "Image model\n\nWhich model creates and edits pictures in standard mode (OpenRouter).",
+            ),
+            (
+                Locale::Es,
+                "Modelo de imagen: FLUX 3.1",
+                "Modelo de imagen\n\nQué modelo genera y edita imágenes en modo normal (OpenRouter).",
+            ),
+        ] {
+            let (text, page) = render_config_page(&standard_config, locale, PRIVATE, "image");
+            assert!(text.starts_with(heading), "{text}");
+            let buttons = page.inline_keyboard[..4]
+                .iter()
+                .map(|row| (row[0].text.as_str(), row[0].callback_data.as_deref()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                buttons,
+                [
+                    ("Seedream 5.5", Some("cfg:image:standard:seedream")),
+                    ("✓ FLUX 3.1", Some("cfg:image:standard:flux")),
+                    ("Nano Banana 3", Some("cfg:image:standard:nano_banana")),
+                    ("GPT Image 2.6", Some("cfg:image:standard:gpt_image")),
+                ]
+            );
+            let (_, home) = render_config(&standard_config, locale, PRIVATE);
+            assert_eq!(home.inline_keyboard[5][0].text, title);
+        }
+
+        let uncensored_config = ChatConfig {
+            ai_model: ChatModel::Uncensored,
+            ..standard_config
+        };
+        // Without Venice available, even a chat with ai_model=Uncensored sees
+        // the standard image models.
+        let (_, fallback_home) = render_config(&uncensored_config, Locale::En, PRIVATE);
+        assert_eq!(
+            fallback_home.inline_keyboard[5][0].text,
+            "Image model: FLUX 3.1"
+        );
+
+        for (locale, title, heading) in [
+            (
+                Locale::En,
+                "Image model: Chroma",
+                "Image model\n\nWhich model creates and edits pictures in uncensored mode (Venice).",
+            ),
+            (
+                Locale::Es,
+                "Modelo de imagen: Chroma",
+                "Modelo de imagen\n\nQué modelo genera y edita imágenes en modo sin censura (Venice).",
+            ),
+        ] {
+            let (text, page) =
+                render_config_page(&uncensored_config, locale, with_models(PRIVATE), "image");
+            assert!(text.starts_with(heading), "{text}");
+            let buttons = page.inline_keyboard[..5]
+                .iter()
+                .map(|row| (row[0].text.as_str(), row[0].callback_data.as_deref()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                buttons,
+                [
+                    ("Seedream 5.5", Some("cfg:image:uncensored:seedream")),
+                    ("Qwen Image 3.5", Some("cfg:image:uncensored:qwen")),
+                    ("✓ Chroma", Some("cfg:image:uncensored:chroma")),
+                    ("Lustify v8", Some("cfg:image:uncensored:lustify")),
+                    ("Anime (WAI)", Some("cfg:image:uncensored:anime")),
+                ]
+            );
+            let (_, home) = render_config(&uncensored_config, locale, with_models(PRIVATE));
+            assert_eq!(home.inline_keyboard[6][0].text, title);
         }
     }
 

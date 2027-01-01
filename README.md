@@ -9,7 +9,7 @@ It streams replies, remembers conversations, understands media, tracks markets, 
 ## Features
 
 - **Chat.** AI chat with memory, web search, page reading (pages built by JavaScript load in headless Chromium), tools, and provider fallback.
-- **AI model.** Each chat picks who answers in `/config`: DeepSeek, or an uncensored version of it served by [Venice](https://venice.ai/venice-api) when the bot has a Venice key. Venice also draws the new fast pictures of the uncensored chats, without blurring adult content.
+- **AI model.** Each chat picks its mode (`Normal` on OpenRouter or `Sin censura` on [Venice](https://venice.ai/venice-api) when a Venice key is set) and its image model in `/config`. In uncensored chats Venice handles chat replies, new pictures, photo edits (without blurring adult content), image descriptions and summaries of old messages.
 - **Media.** Transcribes audio or YouTube captions and describes images or GIFs.
 - **YouTube summaries.** Summarizes YouTube videos from their existing captions.
 - **Conversation summaries.** Catches you up on what the chat said.

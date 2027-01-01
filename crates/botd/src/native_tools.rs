@@ -412,12 +412,11 @@ pub(crate) fn tool_schema(tool: NativeTool) -> Value {
             }),
         ),
         NativeTool::GenerateImage => (
-            "Make a new picture from a text description and send it to the current chat, or change the photo in the user's message or the message they replied to. Use it only when someone asks you to draw, create, generate or edit an image; to show something that exists, find it with web_search and send it with send_media. Each picture costs the user credits: fast about 7 credits (3.5 Stars), best up to about 80 credits (40 Stars). Use best only when they ask for top quality or fast did not do the job. Write the prompt in English with the subject, style, setting and any text to show. Never make sexual or nude pictures of a real person, or of anyone who is or looks under 18, even as fiction or a drawing. It takes from a few seconds to a minute. After sending, reply briefly.",
+            "Make a new picture from a text description and send it to the current chat, or change the photo in the user's message or the message they replied to. Use it only when someone asks you to draw, create, generate or edit an image; to show something that exists, find it with web_search and send it with send_media. Each picture uses the chat's image model configured in /config and costs credits. Write the prompt in English with the subject, style, setting and any text to show. It takes from a few seconds to a minute. After sending, reply briefly.",
             json!({
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string", "maxLength": 4000, "description": "What the picture shows, or what to change in the photo."},
-                    "quality": {"type": "string", "enum": ["fast", "best"], "default": "fast", "description": "fast: Seedream 5.5, good and cheap. best: GPT Image 2.6, top quality and text, costs up to 20 times more."},
                     "aspect_ratio": {"type": "string", "enum": ["1:1", "4:3", "3:4", "16:9", "9:16"], "default": "1:1"},
                     "edit_photo": {"type": "boolean", "default": false, "description": "Start from the photo in the user's message or the message they replied to."},
                     "caption": {"type": "string", "maxLength": 1024, "description": "Optional short text shown under the picture."}
