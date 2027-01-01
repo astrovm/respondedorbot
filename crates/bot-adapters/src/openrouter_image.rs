@@ -32,6 +32,10 @@ pub struct ImageRequest<'a> {
 pub struct GeneratedImage {
     pub picture: Option<Picture>,
     pub text: String,
+    /// True when the provider flagged the response as a content violation
+    /// (for example Venice's `x-venice-is-content-violation: true`, which is
+    /// not charged).
+    pub content_violation: bool,
     pub generation_id: Option<String>,
     pub model: String,
     pub upstream_provider: Option<String>,
@@ -118,6 +122,7 @@ pub fn generate_image_with<T: OpenRouterTransport>(
         text: text(message.get("content"))
             .or_else(|| text(message.get("refusal")))
             .unwrap_or_default(),
+        content_violation: false,
         generation_id: text(envelope.get("id")),
         model: text(envelope.get("model")).unwrap_or_else(|| request.model.id.to_owned()),
         upstream_provider: text(envelope.get("provider")),

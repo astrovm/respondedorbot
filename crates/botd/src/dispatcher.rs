@@ -12422,7 +12422,7 @@ mod tests {
                 .value
                 .as_ref()
                 .map(|config| config.uncensored_image_model),
-            Ok(bot_core::image_model::UncensoredImageModel::Chroma)
+            Ok(bot_core::image_model::UncensoredImageModel::Seedream)
         );
     }
 

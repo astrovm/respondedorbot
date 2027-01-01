@@ -301,16 +301,16 @@ fn titles(locale: Locale) -> [&'static str; 12] {
 fn image_description(locale: Locale, uncensored: bool) -> &'static str {
     match (locale, uncensored) {
         (Locale::Es, false) => {
-            "Qué modelo genera y edita imágenes en modo normal (OpenRouter, cobra el costo real).\n\n• Seedream 5.5: rápido y económico (~7–9 créditos, máx. 10).\n• FLUX 3.1: realista y detallado (hasta 20 créditos).\n• Nano Banana 3: buenas ediciones y texto (hasta 50 créditos).\n• GPT Image 2.6: máxima calidad (hasta 80 créditos)."
+            "Qué modelo genera y edita imágenes en modo normal (OpenRouter, con filtro; cobra el costo real y devuelve lo que sobra de la reserva).\n\n• Seedream 5.5: rápido y económico (~7–9 créditos, reserva 10).\n• FLUX 3.1: realista y detallado (reserva 20 créditos).\n• Nano Banana 3: buenas ediciones y texto (reserva 50 créditos).\n• GPT Image 2.6: máxima calidad (reserva 80 créditos)."
         }
         (Locale::En, false) => {
-            "Which model creates and edits pictures in standard mode (OpenRouter, billed at actual cost).\n\n• Seedream 5.5: fast and affordable (~7–9 credits, max 10).\n• FLUX 3.1: photorealistic and detailed (up to 20 credits).\n• Nano Banana 3: strong edits and text (up to 50 credits).\n• GPT Image 2.6: top quality (up to 80 credits)."
+            "Which model creates and edits pictures in standard mode (OpenRouter, filtered; billed at actual cost and unused hold is refunded).\n\n• Seedream 5.5: fast and affordable (~7–9 credits, 10 credit hold).\n• FLUX 3.1: photorealistic and detailed (20 credit hold).\n• Nano Banana 3: strong edits and text (50 credit hold).\n• GPT Image 2.6: top quality (80 credit hold)."
         }
         (Locale::Es, true) => {
-            "Qué modelo genera imágenes en modo sin censura (servidores privados de Venice, precio fijo).\n\n• Chroma: fotos realistas (2 créditos).\n• Lustify v8: adulto realista (2 créditos).\n• Anime (WAI): estilo anime (2 créditos).\n\nEditar fotos usa Qwen Edit Unrestricted (8 créditos). Las imágenes bloqueadas por Venice no se cobran."
+            "Qué modelo genera y edita imágenes en modo sin censura.\n\nCon filtro (OpenRouter, cobra el costo real y devuelve lo que sobra de la reserva):\n• Seedream 5.5: rápido y económico (~7–9 créditos, reserva 10).\n• FLUX 3.1: realista y detallado (reserva 20 créditos).\n• Nano Banana 3: buenas ediciones y texto (reserva 50 créditos).\n• GPT Image 2.6: máxima calidad (reserva 80 créditos).\n\nSin censura (servidores privados de Venice, precio fijo):\n• Chroma: fotos realistas (2 créditos).\n• Lustify v8: adulto realista (2 créditos).\n• Anime (WAI): estilo anime (2 créditos).\n\nEditar fotos con modelos de Venice usa Qwen Edit Unrestricted (8 créditos, sin censura). Las imágenes bloqueadas por Venice no se cobran."
         }
         (Locale::En, true) => {
-            "Which model creates pictures in uncensored mode (Venice private servers, fixed price).\n\n• Chroma: realistic photos (2 credits).\n• Lustify v8: adult photorealistic (2 credits).\n• Anime (WAI): anime style (2 credits).\n\nPhoto edits use Qwen Edit Unrestricted (8 credits). Images blocked by Venice are not charged."
+            "Which model creates and edits pictures in uncensored mode.\n\nFiltered (OpenRouter, billed at actual cost; unused hold is refunded):\n• Seedream 5.5: fast and affordable (~7–9 credits, 10 credit hold).\n• FLUX 3.1: photorealistic and detailed (20 credit hold).\n• Nano Banana 3: strong edits and text (50 credit hold).\n• GPT Image 2.6: top quality (80 credit hold).\n\nUncensored (Venice private servers, fixed price):\n• Chroma: realistic photos (2 credits).\n• Lustify v8: adult photorealistic (2 credits).\n• Anime (WAI): anime style (2 credits).\n\nPhoto edits with Venice models use Qwen Edit Unrestricted (8 credits, uncensored). Images blocked by Venice are not charged."
         }
     }
 }
@@ -368,8 +368,8 @@ pub fn render_config_page(
         return (
             localized(
                 locale,
-                "Cómo funciona\n\nCada cambio se guarda al instante. En grupos, solo los admins pueden cambiar la configuración.",
-                "How it works\n\nEvery change is saved right away. In groups, only admins can change settings.",
+                "Cómo funciona\n\nCada cambio se guarda al instante. En grupos, solo los admins pueden cambiar la configuración.\n\nUn mensaje típico de IA cuesta ~0.04–0.15 créditos en modo normal (cobra el uso real).",
+                "How it works\n\nEvery change is saved right away. In groups, only admins can change settings.\n\nA typical AI reply costs ~0.04–0.15 credits in standard mode (billed by actual usage).",
             )
             .to_owned(),
             InlineKeyboardMarkup {
@@ -864,14 +864,14 @@ mod tests {
             (
                 Locale::En,
                 "Image model: FLUX 3.1",
-                "Image model\n\nWhich model creates and edits pictures in standard mode (OpenRouter, billed at actual cost).",
-                "up to 80 credits",
+                "Image model\n\nWhich model creates and edits pictures in standard mode (OpenRouter, filtered; billed at actual cost and unused hold is refunded).",
+                "80 credit hold",
             ),
             (
                 Locale::Es,
                 "Modelo de imagen: FLUX 3.1",
-                "Modelo de imagen\n\nQué modelo genera y edita imágenes en modo normal (OpenRouter, cobra el costo real).",
-                "hasta 80 créditos",
+                "Modelo de imagen\n\nQué modelo genera y edita imágenes en modo normal (OpenRouter, con filtro; cobra el costo real y devuelve lo que sobra de la reserva).",
+                "reserva 80 créditos",
             ),
         ] {
             let (text, page) = render_config_page(&standard_config, locale, PRIVATE, "image");
@@ -906,31 +906,38 @@ mod tests {
             "Image model: FLUX 3.1"
         );
 
-        for (locale, title, heading, cost_hint) in [
+        for (locale, title, heading, filtered_hint, uncensored_hint) in [
             (
                 Locale::En,
                 "Image model: Lustify v8",
-                "Image model\n\nWhich model creates pictures in uncensored mode (Venice private servers, fixed price).",
-                "Qwen Edit Unrestricted (8 credits)",
+                "Image model\n\nWhich model creates and edits pictures in uncensored mode.",
+                "Filtered (OpenRouter",
+                "Uncensored (Venice private servers",
             ),
             (
                 Locale::Es,
                 "Modelo de imagen: Lustify v8",
-                "Modelo de imagen\n\nQué modelo genera imágenes en modo sin censura (servidores privados de Venice, precio fijo).",
-                "Qwen Edit Unrestricted (8 créditos)",
+                "Modelo de imagen\n\nQué modelo genera y edita imágenes en modo sin censura.",
+                "Con filtro (OpenRouter",
+                "Sin censura (servidores privados de Venice",
             ),
         ] {
             let (text, page) =
                 render_config_page(&uncensored_config, locale, with_models(PRIVATE), "image");
             assert!(text.starts_with(heading), "{text}");
-            assert!(text.contains(cost_hint), "{text}");
-            let buttons = page.inline_keyboard[..3]
+            assert!(text.contains(filtered_hint), "{text}");
+            assert!(text.contains(uncensored_hint), "{text}");
+            let buttons = page.inline_keyboard[..7]
                 .iter()
                 .map(|row| (row[0].text.as_str(), row[0].callback_data.as_deref()))
                 .collect::<Vec<_>>();
             assert_eq!(
                 buttons,
                 [
+                    ("Seedream 5.5", Some("cfg:image:uncensored:seedream")),
+                    ("FLUX 3.1", Some("cfg:image:uncensored:flux")),
+                    ("Nano Banana 3", Some("cfg:image:uncensored:nano_banana")),
+                    ("GPT Image 2.6", Some("cfg:image:uncensored:gpt_image")),
                     ("Chroma", Some("cfg:image:uncensored:chroma")),
                     ("✓ Lustify v8", Some("cfg:image:uncensored:lustify")),
                     ("Anime (WAI)", Some("cfg:image:uncensored:anime")),
@@ -998,20 +1005,23 @@ mod tests {
     #[test]
     fn help_page_explains_saving_and_links_back_home() {
         let config = ChatConfig::default();
-        for (locale, heading, back_label) in [
+        for (locale, heading, cost_hint, back_label) in [
             (
                 Locale::Es,
                 "Cómo funciona\n\nCada cambio se guarda al instante.",
+                "~0.04–0.15 créditos",
                 "‹ Volver",
             ),
             (
                 Locale::En,
                 "How it works\n\nEvery change is saved right away.",
+                "~0.04–0.15 credits",
                 "‹ Back",
             ),
         ] {
             let (text, keyboard) = render_config_page(&config, locale, GROUP, "help");
             assert!(text.starts_with(heading), "{text}");
+            assert!(text.contains(cost_hint), "{text}");
             let buttons = keyboard
                 .inline_keyboard
                 .concat()

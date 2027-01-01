@@ -199,6 +199,14 @@ where
         };
         let segment = billing_segment(model, &generated, ask.tool_call_id);
         let mut result = match generated.picture {
+            None if generated.content_violation => ToolExecutionResult::output(match locale {
+                Locale::Es => {
+                    "Venice bloqueó la imagen por su política de contenido (no se cobró)".to_owned()
+                }
+                Locale::En => {
+                    "Venice blocked the image under its content policy (not charged)".to_owned()
+                }
+            }),
             None => ToolExecutionResult::output(match (locale, generated.text.as_str()) {
                 (Locale::Es, "") => "el modelo no devolvió ninguna imagen".to_owned(),
                 (Locale::En, "") => "the model returned no picture".to_owned(),
@@ -467,6 +475,7 @@ mod tests {
                 bytes: bytes.to_vec(),
             }),
             text: text.to_owned(),
+            content_violation: false,
             generation_id: Some("gen-1".to_owned()),
             model: SEEDREAM_IMAGE_MODEL.id.to_owned(),
             upstream_provider: Some("ByteDance".to_owned()),
@@ -925,6 +934,14 @@ mod tests {
         );
     }
 
+    /// Minimal valid 1x1 PNG bytes for decoded-image provider tests.
+    const TINY_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0,
+        3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
     struct Transport(RefCell<Vec<HttpRequest>>);
 
     impl OpenRouterTransport for Transport {
@@ -932,7 +949,17 @@ mod tests {
             self.0.borrow_mut().push(request.clone());
             Ok(HttpResponse {
                 status_code: 200,
-                body: r#"{"images":["/9j/4A=="],"choices":[{"message":{"images":[{"image_url":{"url":"data:image/png;base64,iVBORw=="}}]}}]}"#.to_owned(),
+                body: json!({
+                    "images": [TINY_PNG_BASE64],
+                    "choices": [{
+                        "message": {
+                            "images": [{
+                                "image_url": {"url": format!("data:image/png;base64,{TINY_PNG_BASE64}")}
+                            }]
+                        }
+                    }]
+                })
+                .to_string(),
                 headers: BTreeMap::new(),
             })
         }
@@ -944,7 +971,7 @@ mod tests {
             self.0.borrow_mut().push(request.clone());
             Ok(BinaryHttpResponse {
                 status_code: 200,
-                body: JPEG.to_vec(),
+                body: TINY_PNG.to_vec(),
                 headers: BTreeMap::new(),
             })
         }
@@ -1048,7 +1075,7 @@ mod tests {
             api_key: "venice-key".to_owned(),
             base_url: "https://venice.test/api/v1".to_owned(),
         };
-        let run = |body: &[u8], headers: &[(&str, &str)], edit_photo: bool| {
+        let run = |body: &[u8], headers: &[(&str, &str)], edit_photo: bool, locale: Locale| {
             let transport = RawVeniceTransport {
                 body: body.to_vec(),
                 headers: headers
@@ -1078,7 +1105,7 @@ mod tests {
                 MediaToolContext {
                     chat_id: -100,
                     reply_to_message_id: Some(7),
-                    locale: Locale::En,
+                    locale,
                 },
                 MediaBudget::default(),
             )
@@ -1094,6 +1121,7 @@ mod tests {
             br#"{"error":"unavailable"}"#,
             &[("content-type", "application/json")],
             true,
+            Locale::En,
         );
         assert!(sent.is_empty());
         assert_eq!(non_image.output, "the model returned no picture");
@@ -1105,19 +1133,32 @@ mod tests {
             Some(&json!({}))
         );
 
-        let (blocked, sent) = run(
-            br#"{"id":"gen-blk","images":["/9j/4A=="]}"#,
-            &[("x-venice-is-content-violation", "true")],
-            false,
-        );
-        assert!(sent.is_empty());
-        assert!(blocked.output.contains("not charged"), "{}", blocked.output);
-        assert_eq!(
-            blocked
-                .billing_segment
-                .as_ref()
-                .and_then(|s| s.get("usage")),
-            Some(&json!({}))
-        );
+        let blocked_body = json!({"id": "gen-blk", "images": [TINY_PNG_BASE64]}).to_string();
+        for (locale, expected) in [
+            (
+                Locale::En,
+                "Venice blocked the image under its content policy (not charged)",
+            ),
+            (
+                Locale::Es,
+                "Venice bloqueó la imagen por su política de contenido (no se cobró)",
+            ),
+        ] {
+            let (blocked, sent) = run(
+                blocked_body.as_bytes(),
+                &[("x-venice-is-content-violation", "true")],
+                false,
+                locale,
+            );
+            assert!(sent.is_empty());
+            assert_eq!(blocked.output, expected);
+            assert_eq!(
+                blocked
+                    .billing_segment
+                    .as_ref()
+                    .and_then(|s| s.get("usage")),
+                Some(&json!({}))
+            );
+        }
     }
 }

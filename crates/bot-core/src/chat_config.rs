@@ -80,7 +80,7 @@ impl Default for ChatConfig {
             group_pays_tasks: true,
             ai_model: ChatModel::Standard,
             image_model: StandardImageModel::Seedream,
-            uncensored_image_model: UncensoredImageModel::Chroma,
+            uncensored_image_model: UncensoredImageModel::Seedream,
         }
     }
 }
@@ -213,7 +213,6 @@ mod tests {
     fn a_model_this_build_does_not_know_reads_as_the_standard_one() {
         for value in [
             json!("other"),
-            json!("seedream"),
             json!("qwen"),
             json!(null),
             json!(1),
@@ -262,7 +261,7 @@ mod tests {
         let mut with_unknowns = legacy.clone();
         with_unknowns["ai_model"] = json!("retired_chat");
         with_unknowns["image_model"] = json!("retired_image");
-        with_unknowns["uncensored_image_model"] = json!("seedream");
+        with_unknowns["uncensored_image_model"] = json!("qwen");
         assert_eq!(
             serde_json::from_value::<ChatConfig>(with_unknowns).ok(),
             Some(ChatConfig {
@@ -369,7 +368,7 @@ mod tests {
                 group_pays_tasks: true,
                 ai_model: ChatModel::Standard,
                 image_model: StandardImageModel::Seedream,
-                uncensored_image_model: UncensoredImageModel::Chroma,
+                uncensored_image_model: UncensoredImageModel::Seedream,
             })
         );
         let mixed = ChatConfig::from_json(&json!({

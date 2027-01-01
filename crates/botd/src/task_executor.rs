@@ -281,6 +281,13 @@ where
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn read_chat_models(&self, chat_id: &str) -> Result<ChatModels, String> {
+        self.chat_models
+            .as_ref()
+            .map_or(Ok(ChatModels::default()), |models| models(chat_id))
+    }
+
     #[must_use]
     pub fn with_clock(mut self, now: fn() -> i64) -> Self {
         self.now = now;

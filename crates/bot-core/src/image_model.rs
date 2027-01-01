@@ -63,23 +63,41 @@ impl StandardImageModel {
     }
 }
 
-/// Image model options for Uncensored mode (Venice private models only).
+/// Image model options for Uncensored mode: the OpenRouter models from
+/// Standard mode (defaulting to Seedream 5.5 for general quality) plus
+/// Venice's private uncensored models.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UncensoredImageModel {
     #[default]
+    Seedream,
+    Flux,
+    NanoBanana,
+    GptImage,
     Chroma,
     Lustify,
     Anime,
 }
 
 impl UncensoredImageModel {
-    pub const ALL: [Self; 3] = [Self::Chroma, Self::Lustify, Self::Anime];
+    pub const ALL: [Self; 7] = [
+        Self::Seedream,
+        Self::Flux,
+        Self::NanoBanana,
+        Self::GptImage,
+        Self::Chroma,
+        Self::Lustify,
+        Self::Anime,
+    ];
 
     /// The key stored in chat settings and callback data.
     #[must_use]
     pub const fn key(self) -> &'static str {
         match self {
+            Self::Seedream => "seedream",
+            Self::Flux => "flux",
+            Self::NanoBanana => "nano_banana",
+            Self::GptImage => "gpt_image",
             Self::Chroma => "chroma",
             Self::Lustify => "lustify",
             Self::Anime => "anime",
@@ -95,26 +113,40 @@ impl UncensoredImageModel {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Seedream => "Seedream 5.5",
+            Self::Flux => "FLUX 3.1",
+            Self::NanoBanana => "Nano Banana 3",
+            Self::GptImage => "GPT Image 2.6",
             Self::Chroma => "Chroma",
             Self::Lustify => "Lustify v8",
             Self::Anime => "Anime (WAI)",
         }
     }
 
-    /// The Venice private model for new pictures from text.
+    /// The model used for new pictures from text. OpenRouter choices route to
+    /// OpenRouter; Venice choices route to Venice's private models.
     #[must_use]
     pub const fn generate_model(self) -> ImageModel {
         match self {
+            Self::Seedream => SEEDREAM_IMAGE_MODEL,
+            Self::Flux => FLUX_IMAGE_MODEL,
+            Self::NanoBanana => NANO_BANANA_IMAGE_MODEL,
+            Self::GptImage => GPT_IMAGE_MODEL,
             Self::Chroma => VENICE_CHROMA_IMAGE_MODEL,
             Self::Lustify => VENICE_LUSTIFY_IMAGE_MODEL,
             Self::Anime => VENICE_ANIME_IMAGE_MODEL,
         }
     }
 
-    /// The Venice private model for photo edits.
+    /// The model used for photo edits. OpenRouter choices edit with the same
+    /// model; Venice private models pair with `qwen-edit-uncensored`.
     #[must_use]
     pub const fn edit_model(self) -> ImageModel {
         match self {
+            Self::Seedream => SEEDREAM_IMAGE_MODEL,
+            Self::Flux => FLUX_IMAGE_MODEL,
+            Self::NanoBanana => NANO_BANANA_IMAGE_MODEL,
+            Self::GptImage => GPT_IMAGE_MODEL,
             Self::Chroma | Self::Lustify | Self::Anime => VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
         }
     }
@@ -158,7 +190,7 @@ impl ChatModels {
             chat,
             images: SelectedImageModels {
                 standard: StandardImageModel::Seedream,
-                uncensored: UncensoredImageModel::Chroma,
+                uncensored: UncensoredImageModel::Seedream,
             },
         }
     }
@@ -221,8 +253,36 @@ mod tests {
     }
 
     #[test]
-    fn uncensored_image_models_round_trip_and_map_to_venice() {
+    fn uncensored_image_models_round_trip_and_map_to_openrouter_or_venice() {
         for (choice, key, label, gen_model, edit_model) in [
+            (
+                UncensoredImageModel::Seedream,
+                "seedream",
+                "Seedream 5.5",
+                SEEDREAM_IMAGE_MODEL,
+                SEEDREAM_IMAGE_MODEL,
+            ),
+            (
+                UncensoredImageModel::Flux,
+                "flux",
+                "FLUX 3.1",
+                FLUX_IMAGE_MODEL,
+                FLUX_IMAGE_MODEL,
+            ),
+            (
+                UncensoredImageModel::NanoBanana,
+                "nano_banana",
+                "Nano Banana 3",
+                NANO_BANANA_IMAGE_MODEL,
+                NANO_BANANA_IMAGE_MODEL,
+            ),
+            (
+                UncensoredImageModel::GptImage,
+                "gpt_image",
+                "GPT Image 2.6",
+                GPT_IMAGE_MODEL,
+                GPT_IMAGE_MODEL,
+            ),
             (
                 UncensoredImageModel::Chroma,
                 "chroma",
@@ -260,12 +320,12 @@ mod tests {
                 (gen_model, edit_model)
             );
         }
-        for retired in ["seedream", "qwen", "unknown"] {
+        for retired in ["qwen", "unknown"] {
             assert_eq!(UncensoredImageModel::from_key(retired), None);
         }
         assert_eq!(
             UncensoredImageModel::default(),
-            UncensoredImageModel::Chroma
+            UncensoredImageModel::Seedream
         );
         assert_eq!(
             ChatModels::from_chat(ChatModel::Uncensored),
