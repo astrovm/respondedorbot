@@ -2311,6 +2311,29 @@ mod tests {
     }
 
     #[test]
+    fn id_only_links_use_the_canonical_tweet_when_oembed_succeeds() {
+        let page = r#"<html><head><meta content='https://x.com/example_user/status/456' property='og:url'></head><body>preview</body></html>"#;
+        let transport = scripted(vec![
+            Ok(response(503, "")),
+            Ok(response(200, page)),
+            Ok(json_response(r#"{"html":"<p>Recovered status</p>"}"#)),
+        ]);
+        let result = fetch_ai_url(
+            &transport,
+            &public_resolver(),
+            None,
+            "https://fixupx.com/status/456",
+            false,
+        );
+        assert!(matches!(
+            result,
+            Ok(AiFetchOutcome::Tweet(tweet))
+                if tweet.url == "https://x.com/example_user/status/456"
+                    && tweet.text == "Recovered status"
+        ));
+    }
+
+    #[test]
     fn resolves_id_only_frontend_urls_from_og_metadata_and_reports_oembed_failure() {
         let page = r#"<html><head><meta content='https://x.com/example_user/status/456' property='og:url'></head><body>preview</body></html>"#;
         let transport = Transport {
