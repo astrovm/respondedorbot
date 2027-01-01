@@ -217,7 +217,7 @@ pub fn build_task_scheduler(
         },
     )));
     let journal = RedisTaskStore::new(options.redis_endpoint)?;
-    let mut executor =
+    let executor =
         NativeTaskExecutor::new(provider, billing, messenger, journal, StderrTaskDiagnostics)
             .with_member_filter(Box::new(ChatIgnoredMembers::new(
                 Box::new(ChatBanRepository::new(options.database_url)),
@@ -226,11 +226,14 @@ pub fn build_task_scheduler(
                     options.telegram_token,
                     options.redis_endpoint,
                 )),
-            )));
-    // Without Venice a stored choice waits and tasks use the standard model.
-    if options.venice.is_some() {
-        executor = executor.with_chat_models(stored_chat_models(options.database_url));
-    }
+            )))
+            // Read stored image and chat models even without Venice; without a
+            // Venice key, chat mode normalizes to standard while preserving the
+            // chat's selected standard image model.
+            .with_chat_models(stored_chat_models(
+                options.database_url,
+                options.venice.is_some(),
+            ));
     Ok(TaskScheduler::new(
         RedisTaskStore::new(options.redis_endpoint)?,
         executor,

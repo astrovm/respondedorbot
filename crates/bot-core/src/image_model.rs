@@ -6,8 +6,7 @@ use crate::chat_model::ChatModel;
 use crate::provider_pricing::{
     FLUX_IMAGE_MODEL, GPT_IMAGE_MODEL, ImageModel, NANO_BANANA_IMAGE_MODEL, SEEDREAM_IMAGE_MODEL,
     VENICE_ANIME_IMAGE_MODEL, VENICE_CHROMA_IMAGE_MODEL, VENICE_LUSTIFY_IMAGE_MODEL,
-    VENICE_QWEN_EDIT_MODEL, VENICE_QWEN_IMAGE_MODEL, VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
-    VENICE_SEEDREAM_EDIT_MODEL, VENICE_SEEDREAM_IMAGE_MODEL,
+    VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
 };
 
 /// Image model options for Standard mode (OpenRouter). Each option handles
@@ -64,33 +63,23 @@ impl StandardImageModel {
     }
 }
 
-/// Image model options for Uncensored mode (Venice).
+/// Image model options for Uncensored mode (Venice private models only).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UncensoredImageModel {
     #[default]
-    Seedream,
-    Qwen,
     Chroma,
     Lustify,
     Anime,
 }
 
 impl UncensoredImageModel {
-    pub const ALL: [Self; 5] = [
-        Self::Seedream,
-        Self::Qwen,
-        Self::Chroma,
-        Self::Lustify,
-        Self::Anime,
-    ];
+    pub const ALL: [Self; 3] = [Self::Chroma, Self::Lustify, Self::Anime];
 
     /// The key stored in chat settings and callback data.
     #[must_use]
     pub const fn key(self) -> &'static str {
         match self {
-            Self::Seedream => "seedream",
-            Self::Qwen => "qwen",
             Self::Chroma => "chroma",
             Self::Lustify => "lustify",
             Self::Anime => "anime",
@@ -106,33 +95,26 @@ impl UncensoredImageModel {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Seedream => "Seedream 5.5",
-            Self::Qwen => "Qwen Image 3.5",
             Self::Chroma => "Chroma",
             Self::Lustify => "Lustify v8",
             Self::Anime => "Anime (WAI)",
         }
     }
 
-    /// The Venice model for new pictures from text.
+    /// The Venice private model for new pictures from text.
     #[must_use]
     pub const fn generate_model(self) -> ImageModel {
         match self {
-            Self::Seedream => VENICE_SEEDREAM_IMAGE_MODEL,
-            Self::Qwen => VENICE_QWEN_IMAGE_MODEL,
             Self::Chroma => VENICE_CHROMA_IMAGE_MODEL,
             Self::Lustify => VENICE_LUSTIFY_IMAGE_MODEL,
             Self::Anime => VENICE_ANIME_IMAGE_MODEL,
         }
     }
 
-    /// The Venice model for photo edits. Models without their own edit
-    /// variant pair with `qwen-edit-uncensored`.
+    /// The Venice private model for photo edits.
     #[must_use]
     pub const fn edit_model(self) -> ImageModel {
         match self {
-            Self::Seedream => VENICE_SEEDREAM_EDIT_MODEL,
-            Self::Qwen => VENICE_QWEN_EDIT_MODEL,
             Self::Chroma | Self::Lustify | Self::Anime => VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
         }
     }
@@ -176,7 +158,7 @@ impl ChatModels {
             chat,
             images: SelectedImageModels {
                 standard: StandardImageModel::Seedream,
-                uncensored: UncensoredImageModel::Seedream,
+                uncensored: UncensoredImageModel::Chroma,
             },
         }
     }
@@ -189,8 +171,7 @@ mod tests {
     use crate::provider_pricing::{
         FLUX_IMAGE_MODEL, GPT_IMAGE_MODEL, NANO_BANANA_IMAGE_MODEL, SEEDREAM_IMAGE_MODEL,
         VENICE_ANIME_IMAGE_MODEL, VENICE_CHROMA_IMAGE_MODEL, VENICE_LUSTIFY_IMAGE_MODEL,
-        VENICE_QWEN_EDIT_MODEL, VENICE_QWEN_IMAGE_MODEL, VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
-        VENICE_SEEDREAM_EDIT_MODEL, VENICE_SEEDREAM_IMAGE_MODEL,
+        VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
     };
 
     #[test]
@@ -243,20 +224,6 @@ mod tests {
     fn uncensored_image_models_round_trip_and_map_to_venice() {
         for (choice, key, label, gen_model, edit_model) in [
             (
-                UncensoredImageModel::Seedream,
-                "seedream",
-                "Seedream 5.5",
-                VENICE_SEEDREAM_IMAGE_MODEL,
-                VENICE_SEEDREAM_EDIT_MODEL,
-            ),
-            (
-                UncensoredImageModel::Qwen,
-                "qwen",
-                "Qwen Image 3.5",
-                VENICE_QWEN_IMAGE_MODEL,
-                VENICE_QWEN_EDIT_MODEL,
-            ),
-            (
                 UncensoredImageModel::Chroma,
                 "chroma",
                 "Chroma",
@@ -293,10 +260,12 @@ mod tests {
                 (gen_model, edit_model)
             );
         }
-        assert_eq!(UncensoredImageModel::from_key("unknown"), None);
+        for retired in ["seedream", "qwen", "unknown"] {
+            assert_eq!(UncensoredImageModel::from_key(retired), None);
+        }
         assert_eq!(
             UncensoredImageModel::default(),
-            UncensoredImageModel::Seedream
+            UncensoredImageModel::Chroma
         );
         assert_eq!(
             ChatModels::from_chat(ChatModel::Uncensored),

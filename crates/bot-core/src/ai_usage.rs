@@ -179,6 +179,29 @@ mod tests {
             "metadata": {"tool_call_id": "call-2", "firecrawl_credits_used": 2}
         }));
         assert_ne!(first, second);
+
+        let edit_a = serde_json::json!({
+            "kind": "image_generation",
+            "model": "qwen-edit-uncensored",
+            "source": "venice",
+            "usage": {"cost": "0.040000"},
+            "metadata": {"provider": "venice", "tool_call_id": "edit-1"}
+        });
+        let edit_b = serde_json::json!({
+            "kind": "image_generation",
+            "model": "qwen-edit-uncensored",
+            "source": "venice",
+            "usage": {"cost": "0.040000"},
+            "metadata": {"provider": "venice", "tool_call_id": "edit-2"}
+        });
+        assert_ne!(
+            stable_provider_segment_id(&edit_a),
+            stable_provider_segment_id(&edit_b)
+        );
+        assert_eq!(
+            stable_provider_segment_id(&edit_a),
+            stable_provider_segment_id(&edit_a)
+        );
     }
 
     #[test]

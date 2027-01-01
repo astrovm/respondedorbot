@@ -653,17 +653,19 @@ mod tests {
             image_model: crate::image_model::StandardImageModel::Flux,
             ..standard.clone()
         };
-        let chroma = ChatConfig {
-            uncensored_image_model: crate::image_model::UncensoredImageModel::Chroma,
+        let lustify = ChatConfig {
+            uncensored_image_model: crate::image_model::UncensoredImageModel::Lustify,
             ..standard.clone()
         };
         for (data, current, expected, changed) in [
             ("cfg:image:standard:flux", &standard, &flux, true),
             ("cfg:image:standard:seedream", &flux, &standard, true),
             ("cfg:image:standard:other", &flux, &flux, false),
-            ("cfg:image:uncensored:chroma", &standard, &chroma, true),
-            ("cfg:image:uncensored:seedream", &chroma, &standard, true),
-            ("cfg:image:uncensored:other", &chroma, &chroma, false),
+            ("cfg:image:uncensored:lustify", &standard, &lustify, true),
+            ("cfg:image:uncensored:chroma", &lustify, &standard, true),
+            ("cfg:image:uncensored:seedream", &lustify, &lustify, false),
+            ("cfg:image:uncensored:qwen", &lustify, &lustify, false),
+            ("cfg:image:uncensored:other", &lustify, &lustify, false),
             ("cfg:image:other", &standard, &standard, false),
         ] {
             assert!(

@@ -301,16 +301,16 @@ fn titles(locale: Locale) -> [&'static str; 12] {
 fn image_description(locale: Locale, uncensored: bool) -> &'static str {
     match (locale, uncensored) {
         (Locale::Es, false) => {
-            "Qué modelo genera y edita imágenes en modo normal (OpenRouter).\n\n• Seedream 5.5: rápido y económico.\n• FLUX 3.1: realista y detallado.\n• Nano Banana 3: buenas ediciones y texto.\n• GPT Image 2.6: máxima calidad, cuesta más."
+            "Qué modelo genera y edita imágenes en modo normal (OpenRouter, cobra el costo real).\n\n• Seedream 5.5: rápido y económico (~7–9 créditos, máx. 10).\n• FLUX 3.1: realista y detallado (hasta 20 créditos).\n• Nano Banana 3: buenas ediciones y texto (hasta 50 créditos).\n• GPT Image 2.6: máxima calidad (hasta 80 créditos)."
         }
         (Locale::En, false) => {
-            "Which model creates and edits pictures in standard mode (OpenRouter).\n\n• Seedream 5.5: fast and affordable.\n• FLUX 3.1: photorealistic and detailed.\n• Nano Banana 3: strong edits and text.\n• GPT Image 2.6: top quality, costs more."
+            "Which model creates and edits pictures in standard mode (OpenRouter, billed at actual cost).\n\n• Seedream 5.5: fast and affordable (~7–9 credits, max 10).\n• FLUX 3.1: photorealistic and detailed (up to 20 credits).\n• Nano Banana 3: strong edits and text (up to 50 credits).\n• GPT Image 2.6: top quality (up to 80 credits)."
         }
         (Locale::Es, true) => {
-            "Qué modelo genera y edita imágenes en modo sin censura (Venice).\n\n• Seedream 5.5: general, 1K.\n• Qwen Image 3.5: económico, 1K.\n• Chroma: fotos realistas (privado).\n• Lustify v8: adulto realista (privado).\n• Anime (WAI): estilo anime (privado)."
+            "Qué modelo genera imágenes en modo sin censura (servidores privados de Venice, precio fijo).\n\n• Chroma: fotos realistas (2 créditos).\n• Lustify v8: adulto realista (2 créditos).\n• Anime (WAI): estilo anime (2 créditos).\n\nEditar fotos usa Qwen Edit Unrestricted (8 créditos). Las imágenes bloqueadas por Venice no se cobran."
         }
         (Locale::En, true) => {
-            "Which model creates and edits pictures in uncensored mode (Venice).\n\n• Seedream 5.5: general purpose, 1K.\n• Qwen Image 3.5: lowest cost, 1K.\n• Chroma: realistic photos (private).\n• Lustify v8: adult photorealistic (private).\n• Anime (WAI): anime style (private)."
+            "Which model creates pictures in uncensored mode (Venice private servers, fixed price).\n\n• Chroma: realistic photos (2 credits).\n• Lustify v8: adult photorealistic (2 credits).\n• Anime (WAI): anime style (2 credits).\n\nPhoto edits use Qwen Edit Unrestricted (8 credits). Images blocked by Venice are not charged."
         }
     }
 }
@@ -323,7 +323,7 @@ fn descriptions(locale: Locale, uncensored_images: bool) -> [&'static str; 12] {
             "Si respondés a una respuesta mía de un comando, sigo la conversación sin que tengas que usar /ask.",
             "Si alguien responde a un link que arreglé, lo tomo como una pregunta para mí.\n\n• Activado: contesto.\n• Desactivado: lo ignoro.",
             "La hora que uso para tareas, recordatorios y fechas.",
-            "Qué modelo escribe mis respuestas, los resúmenes y las tareas programadas.\n\n• Normal: DeepSeek.\n• Sin censura: DeepSeek sin filtros, a través de Venice. Puede decir o dibujar cosas ofensivas o para adultos.",
+            "Qué modelo escribe mis respuestas, los resúmenes y las tareas programadas.\n\n• Normal: DeepSeek vía OpenRouter (~0.04–0.15 créditos por mensaje típico; cobra el uso real).\n• Sin censura: DeepSeek sin filtros vía Venice (~0.07–0.35 créditos por mensaje típico; suele costar un poco más por menor caché). Puede decir o dibujar cosas ofensivas o para adultos.",
             image_description(locale, uncensored_images),
             "De vez en cuando me meto en la charla del grupo aunque nadie me llame.",
             "Quién paga los mensajes de IA de alguien que tiene créditos propios.\n\n• Grupo: paga el grupo hasta el límite por hora, después sus créditos.\n• Cada uno: paga con sus créditos, y el grupo cuando no le alcanzan.",
@@ -337,7 +337,7 @@ fn descriptions(locale: Locale, uncensored_images: bool) -> [&'static str; 12] {
             "When you reply to one of my command answers, I keep the conversation going without /ask.",
             "When someone replies to a link I fixed, I treat it as a question for me.\n\n• On: I answer.\n• Off: I ignore it.",
             "The time I use for tasks, reminders and dates.",
-            "Which model writes my replies, summaries and scheduled tasks.\n\n• Standard: DeepSeek.\n• Uncensored: DeepSeek without filters, through Venice. It may say or draw offensive or adult things.",
+            "Which model writes my replies, summaries and scheduled tasks.\n\n• Standard: DeepSeek via OpenRouter (~0.04–0.15 credits per typical reply; billed by actual usage).\n• Uncensored: DeepSeek without filters via Venice (~0.07–0.35 credits per typical reply; usually costs a bit more due to less caching). It may say or draw offensive or adult things.",
             image_description(locale, uncensored_images),
             "Every now and then I join the group conversation without being called.",
             "Who pays for the AI messages of someone with their own credits.\n\n• Group: the group pays up to the hourly limit, then their credits.\n• Members: they pay with their credits, and the group when theirs run out.",
@@ -807,12 +807,12 @@ mod tests {
                 let (text, page) = render_config_page(&config, Locale::En, menu, "model");
                 assert_eq!(
                     text,
-                    "AI model\n\nWhich model writes my replies, summaries and scheduled tasks.\n\n• Standard: DeepSeek.\n• Uncensored: DeepSeek without filters, through Venice. It may say or draw offensive or adult things."
+                    "AI model\n\nWhich model writes my replies, summaries and scheduled tasks.\n\n• Standard: DeepSeek via OpenRouter (~0.04–0.15 credits per typical reply; billed by actual usage).\n• Uncensored: DeepSeek without filters via Venice (~0.07–0.35 credits per typical reply; usually costs a bit more due to less caching). It may say or draw offensive or adult things."
                 );
                 let (spanish, _) = render_config_page(&config, Locale::Es, menu, "model");
                 assert_eq!(
                     spanish,
-                    "Modelo de IA\n\nQué modelo escribe mis respuestas, los resúmenes y las tareas programadas.\n\n• Normal: DeepSeek.\n• Sin censura: DeepSeek sin filtros, a través de Venice. Puede decir o dibujar cosas ofensivas o para adultos."
+                    "Modelo de IA\n\nQué modelo escribe mis respuestas, los resúmenes y las tareas programadas.\n\n• Normal: DeepSeek vía OpenRouter (~0.04–0.15 créditos por mensaje típico; cobra el uso real).\n• Sin censura: DeepSeek sin filtros vía Venice (~0.07–0.35 créditos por mensaje típico; suele costar un poco más por menor caché). Puede decir o dibujar cosas ofensivas o para adultos."
                 );
                 let options = &page.inline_keyboard[0];
                 assert_eq!(
@@ -857,23 +857,26 @@ mod tests {
     fn image_page_shows_models_for_the_active_mode() {
         let standard_config = ChatConfig {
             image_model: StandardImageModel::Flux,
-            uncensored_image_model: UncensoredImageModel::Chroma,
+            uncensored_image_model: UncensoredImageModel::Lustify,
             ..ChatConfig::default()
         };
-        for (locale, title, heading) in [
+        for (locale, title, heading, cost_hint) in [
             (
                 Locale::En,
                 "Image model: FLUX 3.1",
-                "Image model\n\nWhich model creates and edits pictures in standard mode (OpenRouter).",
+                "Image model\n\nWhich model creates and edits pictures in standard mode (OpenRouter, billed at actual cost).",
+                "up to 80 credits",
             ),
             (
                 Locale::Es,
                 "Modelo de imagen: FLUX 3.1",
-                "Modelo de imagen\n\nQué modelo genera y edita imágenes en modo normal (OpenRouter).",
+                "Modelo de imagen\n\nQué modelo genera y edita imágenes en modo normal (OpenRouter, cobra el costo real).",
+                "hasta 80 créditos",
             ),
         ] {
             let (text, page) = render_config_page(&standard_config, locale, PRIVATE, "image");
             assert!(text.starts_with(heading), "{text}");
+            assert!(text.contains(cost_hint), "{text}");
             let buttons = page.inline_keyboard[..4]
                 .iter()
                 .map(|row| (row[0].text.as_str(), row[0].callback_data.as_deref()))
@@ -903,32 +906,33 @@ mod tests {
             "Image model: FLUX 3.1"
         );
 
-        for (locale, title, heading) in [
+        for (locale, title, heading, cost_hint) in [
             (
                 Locale::En,
-                "Image model: Chroma",
-                "Image model\n\nWhich model creates and edits pictures in uncensored mode (Venice).",
+                "Image model: Lustify v8",
+                "Image model\n\nWhich model creates pictures in uncensored mode (Venice private servers, fixed price).",
+                "Qwen Edit Unrestricted (8 credits)",
             ),
             (
                 Locale::Es,
-                "Modelo de imagen: Chroma",
-                "Modelo de imagen\n\nQué modelo genera y edita imágenes en modo sin censura (Venice).",
+                "Modelo de imagen: Lustify v8",
+                "Modelo de imagen\n\nQué modelo genera imágenes en modo sin censura (servidores privados de Venice, precio fijo).",
+                "Qwen Edit Unrestricted (8 créditos)",
             ),
         ] {
             let (text, page) =
                 render_config_page(&uncensored_config, locale, with_models(PRIVATE), "image");
             assert!(text.starts_with(heading), "{text}");
-            let buttons = page.inline_keyboard[..5]
+            assert!(text.contains(cost_hint), "{text}");
+            let buttons = page.inline_keyboard[..3]
                 .iter()
                 .map(|row| (row[0].text.as_str(), row[0].callback_data.as_deref()))
                 .collect::<Vec<_>>();
             assert_eq!(
                 buttons,
                 [
-                    ("Seedream 5.5", Some("cfg:image:uncensored:seedream")),
-                    ("Qwen Image 3.5", Some("cfg:image:uncensored:qwen")),
-                    ("✓ Chroma", Some("cfg:image:uncensored:chroma")),
-                    ("Lustify v8", Some("cfg:image:uncensored:lustify")),
+                    ("Chroma", Some("cfg:image:uncensored:chroma")),
+                    ("✓ Lustify v8", Some("cfg:image:uncensored:lustify")),
                     ("Anime (WAI)", Some("cfg:image:uncensored:anime")),
                 ]
             );

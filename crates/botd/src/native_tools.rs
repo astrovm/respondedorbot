@@ -417,7 +417,7 @@ pub(crate) fn tool_schema(tool: NativeTool) -> Value {
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string", "maxLength": 4000, "description": "What the picture shows, or what to change in the photo."},
-                    "aspect_ratio": {"type": "string", "enum": ["1:1", "4:3", "3:4", "16:9", "9:16"], "default": "1:1"},
+                    "aspect_ratio": {"type": "string", "enum": ["1:1", "4:3", "3:4", "16:9", "9:16"], "description": "Output aspect ratio. Defaults to 1:1 for new pictures; omit on edits to keep the photo's shape."},
                     "edit_photo": {"type": "boolean", "default": false, "description": "Start from the photo in the user's message or the message they replied to."},
                     "caption": {"type": "string", "maxLength": 1024, "description": "Optional short text shown under the picture."}
                 },

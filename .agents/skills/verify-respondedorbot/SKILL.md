@@ -87,9 +87,9 @@ The assertions in `crates/botd/tests/telegram_end_to_end.rs` cover the
 `/help` keyboard, an edited `/ask hola` reply, and one poll despite a failed
 send and retry. The funded group drops from 4,507 to 4,506 internal units
 while the member keeps 230. A chat that picks the uncensored model in
-`/config` pays 102 units for each of its twelve Venice calls, 600 for each
-of its two Seedream pictures, 840 for its photo edit and 200 for its Chroma
-picture, and none of them reach OpenRouter. Back on the standard model,
+`/config` pays 102 units for each of its twelve Venice calls, 200 for each
+of its three private pictures (two Chroma and one Lustify v8) and 800 for
+its `qwen-edit-uncensored` photo edit, and none of them reach OpenRouter. Back on the standard model,
 picking FLUX 3.1 sends its picture to OpenRouter with that model. Only the top-up offer is public. The synthetic Lightning
 payment notice goes to the payer privately. SIGINT must stop the bot cleanly.
 

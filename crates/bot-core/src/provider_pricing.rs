@@ -30,13 +30,6 @@ pub struct ImageModel {
     /// The `modalities` the model accepts on OpenRouter. An image-only model
     /// refuses a request that also asks for text.
     pub modalities: &'static [&'static str],
-    /// The resolution tier on Venice models that take one (`"1K"`). `None`
-    /// for OpenRouter models, exact-canvas Venice models (which take pixel
-    /// width and height), and edit models without resolution tiers.
-    pub resolution: Option<&'static str>,
-    /// Aspect ratio to substitute when `"4:3"` is requested on a Venice model
-    /// that does not accept `"4:3"`.
-    pub fallback_4_3: Option<&'static str>,
     pub max_usd_micros: i128,
 }
 
@@ -46,8 +39,6 @@ pub const SEEDREAM_IMAGE_MODEL: ImageModel = ImageModel {
     id: "bytedance-seed/seedream-5-5",
     provider: OPENROUTER_PROVIDER,
     modalities: &["image"],
-    resolution: None,
-    fallback_4_3: None,
     max_usd_micros: 50_000,
 };
 
@@ -57,8 +48,6 @@ pub const FLUX_IMAGE_MODEL: ImageModel = ImageModel {
     id: "black-forest-labs/flux-3-1-image",
     provider: OPENROUTER_PROVIDER,
     modalities: &["image"],
-    resolution: None,
-    fallback_4_3: None,
     max_usd_micros: 100_000,
 };
 
@@ -68,8 +57,6 @@ pub const NANO_BANANA_IMAGE_MODEL: ImageModel = ImageModel {
     id: "google/gemini-nano-banana-3",
     provider: OPENROUTER_PROVIDER,
     modalities: &["image", "text"],
-    resolution: None,
-    fallback_4_3: None,
     max_usd_micros: 250_000,
 };
 
@@ -79,52 +66,7 @@ pub const GPT_IMAGE_MODEL: ImageModel = ImageModel {
     id: "openai/gpt-image-2.6-sunburst",
     provider: OPENROUTER_PROVIDER,
     modalities: &["image"],
-    resolution: None,
-    fallback_4_3: None,
     max_usd_micros: 400_000,
-};
-
-/// Seedream 5.5 through Venice (1K, US$0.03 published on 2027-01-01).
-pub const VENICE_SEEDREAM_IMAGE_MODEL: ImageModel = ImageModel {
-    id: "seedream-v5-5",
-    provider: VENICE_PROVIDER,
-    modalities: &["image"],
-    resolution: Some("1K"),
-    fallback_4_3: None,
-    max_usd_micros: 30_000,
-};
-
-/// Seedream 5.5 photo editing through Venice (1K US$0.03 + US$0.012 input
-/// image, `inputImages.included: 0` on 2027-01-01).
-pub const VENICE_SEEDREAM_EDIT_MODEL: ImageModel = ImageModel {
-    id: "seedream-v5-5-edit",
-    provider: VENICE_PROVIDER,
-    modalities: &["image"],
-    resolution: Some("1K"),
-    fallback_4_3: None,
-    max_usd_micros: 42_000,
-};
-
-/// Qwen Image 3.5 through Venice (1K, US$0.02 published on 2027-01-01).
-/// Venice's constraints omit `4:3`, so `4:3` maps to `3:2`.
-pub const VENICE_QWEN_IMAGE_MODEL: ImageModel = ImageModel {
-    id: "qwen-image-3-5",
-    provider: VENICE_PROVIDER,
-    modalities: &["image"],
-    resolution: Some("1K"),
-    fallback_4_3: Some("3:2"),
-    max_usd_micros: 20_000,
-};
-
-/// Qwen Image 3.5 photo editing through Venice (1K US$0.02 + US$0.01 input
-/// image, `inputImages.included: 0` on 2027-01-01).
-pub const VENICE_QWEN_EDIT_MODEL: ImageModel = ImageModel {
-    id: "qwen-image-3-5-edit",
-    provider: VENICE_PROVIDER,
-    modalities: &["image"],
-    resolution: Some("1K"),
-    fallback_4_3: Some("3:2"),
-    max_usd_micros: 30_000,
 };
 
 /// Chroma through Venice (private, exact canvas, US$0.01 on 2027-01-01).
@@ -132,8 +74,6 @@ pub const VENICE_CHROMA_IMAGE_MODEL: ImageModel = ImageModel {
     id: "chroma",
     provider: VENICE_PROVIDER,
     modalities: &["image"],
-    resolution: None,
-    fallback_4_3: None,
     max_usd_micros: 10_000,
 };
 
@@ -142,8 +82,6 @@ pub const VENICE_LUSTIFY_IMAGE_MODEL: ImageModel = ImageModel {
     id: "lustify-v8",
     provider: VENICE_PROVIDER,
     modalities: &["image"],
-    resolution: None,
-    fallback_4_3: None,
     max_usd_micros: 10_000,
 };
 
@@ -152,20 +90,15 @@ pub const VENICE_ANIME_IMAGE_MODEL: ImageModel = ImageModel {
     id: "wai-Illustrious",
     provider: VENICE_PROVIDER,
     modalities: &["image"],
-    resolution: None,
-    fallback_4_3: None,
     max_usd_micros: 10_000,
 };
 
 /// Qwen Edit Unrestricted through Venice (private, flat US$0.04 on
-/// 2027-01-01), used for photo edits when a chat selects a generate-only
-/// private Venice model.
+/// 2027-01-01), used for photo edits in uncensored mode.
 pub const VENICE_QWEN_UNRESTRICTED_EDIT_MODEL: ImageModel = ImageModel {
     id: "qwen-edit-uncensored",
     provider: VENICE_PROVIDER,
     modalities: &["image"],
-    resolution: None,
-    fallback_4_3: None,
     max_usd_micros: 40_000,
 };
 
