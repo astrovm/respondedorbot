@@ -381,6 +381,15 @@ mod tests {
     }
 
     #[test]
+    fn a_timeframe_can_stand_alone() {
+        assert!(matches!(
+            parse_price_query(" 7D ", &timeframes()),
+            PriceQuery::Assets { query, timeframe: Some(period), .. }
+                if query.is_empty() && period == "7d"
+        ));
+    }
+
+    #[test]
     fn extracts_valid_timeframes_before_other_parsing() {
         assert_eq!(
             parse_price_query("crypto:BTC 7D", &timeframes()),
