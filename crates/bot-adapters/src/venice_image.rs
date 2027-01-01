@@ -141,12 +141,12 @@ fn edit_venice_image_with<T: OpenRouterTransport>(
     })
 }
 
-/// Mandatory 12-byte PNG `IEND` trailer (0 length + `IEND` + CRC `0xAE426082`).
-const PNG_IEND_CHUNK: &[u8] = b"\x00\x00\x00\x00IEND\xAE\x42\x60\x82";
+/// Maximum decoded PNG pixel buffer accepted from Venice (64 MiB).
+const MAX_PNG_DECODE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Verifies the payload decodes cleanly as a complete JPEG, PNG, or WebP image
-/// so truncated, corrupt, or non-image HTTP 200 responses are never billed or
-/// sent to Telegram.
+/// Verifies the payload decodes as a valid JPEG (strict mode with EOI), PNG
+/// (decoded through `IEND`), or WebP image so truncated, corrupt, or non-image
+/// HTTP 200 responses are never billed or sent to Telegram.
 fn verified_picture(bytes: Vec<u8>) -> Option<Picture> {
     let media = classify_media("", &bytes, "").ok()?;
     let valid = match media.content_type.as_str() {
@@ -157,16 +157,27 @@ fn verified_picture(bytes: Vec<u8>) -> Option<Picture> {
                     .decode()
                     .is_ok()
         }
-        "image/png" => {
-            bytes.ends_with(PNG_IEND_CHUNK)
-                && image::load_from_memory_with_format(&bytes, ImageFormat::Png).is_ok()
-        }
+        "image/png" => valid_png(&bytes),
         "image/webp" => image::load_from_memory_with_format(&bytes, ImageFormat::WebP).is_ok(),
         _ => false,
     };
     valid.then_some(Picture {
         content_type: media.content_type,
         bytes,
+    })
+}
+
+fn valid_png(bytes: &[u8]) -> bool {
+    let limits = png::Limits {
+        bytes: MAX_PNG_DECODE_BYTES,
+    };
+    let Ok(mut reader) = png::Decoder::new_with_limits(Cursor::new(bytes), limits).read_info()
+    else {
+        return false;
+    };
+    reader.output_buffer_size().is_some_and(|size| {
+        let mut buffer = vec![0; size];
+        reader.next_frame(&mut buffer).is_ok() && reader.finish().is_ok()
     })
 }
 
@@ -559,6 +570,14 @@ mod tests {
 
         let full_png = tiny_image(ImageFormat::Png)?;
         let missing_iend_crc_png = full_png[..full_png.len() - 4].to_vec();
+        // Flip a byte inside the IDAT payload while keeping the IEND trailer intact.
+        let mut corrupt_idat_png = full_png.clone();
+        let idat_offset = full_png.len() - 18;
+        corrupt_idat_png[idat_offset] ^= 0xFF;
+        // Insert a truncated 32-byte tEXt chunk header immediately before IEND.
+        let mut trailing_chunk_png = full_png[..full_png.len() - 12].to_vec();
+        trailing_chunk_png.extend_from_slice(&[0x00, 0x00, 0x00, 0x20, b't', b'E', b'X', b't']);
+        trailing_chunk_png.extend_from_slice(&full_png[full_png.len() - 12..]);
 
         let full_webp = tiny_image(ImageFormat::WebP)?;
         let truncated_webp = full_webp[..full_webp.len() - 4].to_vec();
@@ -575,6 +594,9 @@ mod tests {
             json!([BASE64_STANDARD.encode(&missing_eoi_jpeg)]).to_string(),
             json!([BASE64_STANDARD.encode(&corrupt_mid_jpeg)]).to_string(),
             json!([BASE64_STANDARD.encode(&missing_iend_crc_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&corrupt_idat_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&trailing_chunk_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&truncated_webp)]).to_string(),
             "[7]".to_owned(),
         ] {
             let body = format!(r#"{{"images": {images}}}"#);
@@ -595,6 +617,8 @@ mod tests {
             (corrupt_mid_jpeg.as_slice(), "image/jpeg"),
             (b"\x89PNG\r\n\x1A\ntruncated".as_slice(), "image/png"),
             (missing_iend_crc_png.as_slice(), "image/png"),
+            (corrupt_idat_png.as_slice(), "image/png"),
+            (trailing_chunk_png.as_slice(), "image/png"),
             (b"RIFF\0\0\0\0WEBPVP8 ".as_slice(), "image/webp"),
             (truncated_webp.as_slice(), "image/webp"),
             (br#"{"error":"unavailable"}"#.as_slice(), "application/json"),

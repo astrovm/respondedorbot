@@ -202,6 +202,7 @@ dependencies = [
  "image",
  "imageproc",
  "native-tls",
+ "png",
  "postgres",
  "postgres-native-tls",
  "proptest",
