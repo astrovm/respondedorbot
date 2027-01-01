@@ -6,12 +6,15 @@
 //! without decodable image bytes are dropped and not charged.
 
 use std::collections::BTreeMap;
+use std::io::Cursor;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bot_core::media_reply::classify_media;
 use image::ImageFormat;
 use serde_json::{Map, Value, json};
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::openrouter_chat::{
     HttpRequest, OpenRouterChatError, OpenRouterTransport, endpoint_url, http_error, invalid_json,
@@ -138,19 +141,30 @@ fn edit_venice_image_with<T: OpenRouterTransport>(
     })
 }
 
-/// Verifies the payload decodes as a supported JPEG, PNG, or WebP image so
-/// truncated, corrupt, or non-image HTTP 200 responses are never billed or
+/// Mandatory 12-byte PNG `IEND` trailer (0 length + `IEND` + CRC `0xAE426082`).
+const PNG_IEND_CHUNK: &[u8] = b"\x00\x00\x00\x00IEND\xAE\x42\x60\x82";
+
+/// Verifies the payload decodes cleanly as a complete JPEG, PNG, or WebP image
+/// so truncated, corrupt, or non-image HTTP 200 responses are never billed or
 /// sent to Telegram.
 fn verified_picture(bytes: Vec<u8>) -> Option<Picture> {
     let media = classify_media("", &bytes, "").ok()?;
-    let format = match media.content_type.as_str() {
-        "image/jpeg" => ImageFormat::Jpeg,
-        "image/png" => ImageFormat::Png,
-        "image/webp" => ImageFormat::WebP,
-        _ => return None,
+    let valid = match media.content_type.as_str() {
+        "image/jpeg" => {
+            let options = DecoderOptions::default().set_strict_mode(true);
+            bytes.ends_with(b"\xFF\xD9")
+                && JpegDecoder::new_with_options(Cursor::new(&bytes), options)
+                    .decode()
+                    .is_ok()
+        }
+        "image/png" => {
+            bytes.ends_with(PNG_IEND_CHUNK)
+                && image::load_from_memory_with_format(&bytes, ImageFormat::Png).is_ok()
+        }
+        "image/webp" => image::load_from_memory_with_format(&bytes, ImageFormat::WebP).is_ok(),
+        _ => false,
     };
-    image::load_from_memory_with_format(&bytes, format).ok()?;
-    Some(Picture {
+    valid.then_some(Picture {
         content_type: media.content_type,
         bytes,
     })
@@ -522,14 +536,46 @@ mod tests {
 
     #[test]
     fn non_image_truncated_and_empty_replies_are_free() -> TestResult {
+        // Build a real multi-block 64x64 JPEG so mid-scan truncation, middle
+        // corruption, and missing EOI markers are all exercised.
+        let mut big_jpeg_out = Cursor::new(Vec::new());
+        let big_img = RgbImage::from_fn(64, 64, |x, y| {
+            Rgb([
+                u8::try_from((x * 7 + y * 3) % 256).unwrap_or(0),
+                u8::try_from((x * 11 + y * 5) % 256).unwrap_or(0),
+                u8::try_from((x * 13 + y * 17) % 256).unwrap_or(0),
+            ])
+        });
+        big_img.write_to(&mut big_jpeg_out, ImageFormat::Jpeg)?;
+        let full_jpeg = big_jpeg_out.into_inner();
+        let tiny_cut_jpeg = full_jpeg[..full_jpeg.len() / 20].to_vec();
+        let half_jpeg = full_jpeg[..full_jpeg.len() / 2].to_vec();
+        let missing_eoi_jpeg = full_jpeg[..full_jpeg.len() - 2].to_vec();
+        let mut corrupt_mid_jpeg = full_jpeg.clone();
+        let mid = corrupt_mid_jpeg.len() * 3 / 5;
+        // Invalid unstuffed marker inside entropy-coded scan data.
+        corrupt_mid_jpeg[mid] = 0xFF;
+        corrupt_mid_jpeg[mid + 1] = 0xAA;
+
+        let full_png = tiny_image(ImageFormat::Png)?;
+        let missing_iend_crc_png = full_png[..full_png.len() - 4].to_vec();
+
+        let full_webp = tiny_image(ImageFormat::WebP)?;
+        let truncated_webp = full_webp[..full_webp.len() - 4].to_vec();
+
         for images in [
-            "[]",
-            r#"[""]"#,
-            r#"["not base64"]"#,
-            r#"["SGVsbG8="]"#,
+            "[]".to_owned(),
+            r#"[""]"#.to_owned(),
+            r#"["not base64"]"#.to_owned(),
+            r#"["SGVsbG8="]"#.to_owned(),
             // Only JPEG magic bytes, not a decodable JPEG.
-            r#"["/9j/4A=="]"#,
-            "[7]",
+            r#"["/9j/4A=="]"#.to_owned(),
+            json!([BASE64_STANDARD.encode(&tiny_cut_jpeg)]).to_string(),
+            json!([BASE64_STANDARD.encode(&half_jpeg)]).to_string(),
+            json!([BASE64_STANDARD.encode(&missing_eoi_jpeg)]).to_string(),
+            json!([BASE64_STANDARD.encode(&corrupt_mid_jpeg)]).to_string(),
+            json!([BASE64_STANDARD.encode(&missing_iend_crc_png)]).to_string(),
+            "[7]".to_owned(),
         ] {
             let body = format!(r#"{{"images": {images}}}"#);
             let image = generate(&replying(200, &body), "key", BASE)?;
@@ -543,8 +589,14 @@ mod tests {
             (b"".as_slice(), "image/jpeg"),
             (b"\xFF\xD8\xFF".as_slice(), "image/jpeg"),
             (b"\xFF\xD8\xFF\xE0truncated".as_slice(), "image/jpeg"),
+            (tiny_cut_jpeg.as_slice(), "image/jpeg"),
+            (half_jpeg.as_slice(), "image/jpeg"),
+            (missing_eoi_jpeg.as_slice(), "image/jpeg"),
+            (corrupt_mid_jpeg.as_slice(), "image/jpeg"),
             (b"\x89PNG\r\n\x1A\ntruncated".as_slice(), "image/png"),
+            (missing_iend_crc_png.as_slice(), "image/png"),
             (b"RIFF\0\0\0\0WEBPVP8 ".as_slice(), "image/webp"),
+            (truncated_webp.as_slice(), "image/webp"),
             (br#"{"error":"unavailable"}"#.as_slice(), "application/json"),
             (b"<html>error</html>".as_slice(), "text/html"),
             (b"GIF89a....".as_slice(), "image/gif"),
