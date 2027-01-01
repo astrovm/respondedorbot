@@ -1,9 +1,17 @@
 use bot_core::chat_config::ChatConfig;
+use bot_core::chat_model::ChatModel;
 use bot_core::config_callbacks::{ConfigCallbackOutcome, plan_config_callback};
-use bot_core::config_command::{plan_config_command, render_config};
+use bot_core::config_command::{ConfigMenu, plan_config_command, render_config};
 use bot_core::locale::Locale;
 use bot_core::telegram_actions::TelegramAction;
 use bot_core::telegram_input::{ChatId, MessageId};
+
+fn menu(is_group: bool) -> ConfigMenu {
+    ConfigMenu {
+        is_group,
+        uncensored_model: false,
+    }
+}
 
 #[test]
 fn public_config_renderer_covers_bilingual_private_and_group_states() {
@@ -21,6 +29,7 @@ fn public_config_renderer_covers_bilingual_private_and_group_states() {
                 group_pays_first: true,
                 ignore_media_replies: true,
                 group_pays_tasks: false,
+                ai_model: ChatModel::Uncensored,
             },
             Locale::Es,
             false,
@@ -54,7 +63,7 @@ fn public_config_renderer_covers_bilingual_private_and_group_states() {
         ),
     ];
     for (config, locale, is_group, expected, row_count) in cases {
-        let (text, keyboard) = render_config(&config, locale, is_group);
+        let (text, keyboard) = render_config(&config, locale, menu(is_group));
         assert!(text.contains(expected));
         assert_eq!(keyboard.inline_keyboard.len(), row_count);
     }
@@ -67,7 +76,7 @@ fn public_config_renderer_covers_bilingual_private_and_group_states() {
             "@mybot",
             Locale::En,
             &ChatConfig::default(),
-            false,
+            menu(false),
         ),
         Some(TelegramAction::SendMessage(_))
     ));
@@ -79,7 +88,7 @@ fn public_config_renderer_covers_bilingual_private_and_group_states() {
             "@mybot",
             Locale::Es,
             &ChatConfig::default(),
-            true,
+            menu(true),
         )
         .is_none()
     );
@@ -105,6 +114,7 @@ fn public_config_callback_planner_covers_every_transition_family() {
         "cfg:creditless:increase",
         "cfg:creditless:unlimited",
         "cfg:creditless:-2",
+        "cfg:model:uncensored",
         "cfg:unknown:value",
     ] {
         let (outcome, _updated) = plan_config_callback(data, &current);

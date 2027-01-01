@@ -8,6 +8,7 @@ use bot_adapters::openrouter_chat::OpenRouterPricingCache;
 use bot_adapters::redis_creditless_cap::{RedisCreditlessCap, creditless_cap_key};
 use bot_adapters::redis_task_store::RedisTaskStore;
 use bot_adapters::task_record::TaskRecordDocument;
+use bot_core::chat_model::ChatModel;
 use bot_core::credit_units::{CreditUnits, display_credit_units};
 use bot_core::locale::Locale;
 use bot_core::scheduled_tasks::{
@@ -149,6 +150,8 @@ pub struct TaskToolContext {
     pub user_id: Option<i64>,
     pub timezone_offset: i32,
     pub locale: Locale,
+    /// The model the chat's tasks run with.
+    pub chat_model: ChatModel,
 }
 
 pub struct TaskSetTool<Store, Balance, Ids, Now> {
@@ -250,6 +253,7 @@ where
         let required = match estimate_task_reserve_credit_units(
             &text,
             locale_code,
+            self.context.chat_model,
             self.openrouter_pricing.as_deref(),
         ) {
             Ok(required) => required.max(1),
@@ -1077,6 +1081,7 @@ mod tests {
             user_id: Some(7),
             timezone_offset: -3,
             locale,
+            chat_model: ChatModel::Standard,
         }
     }
 
@@ -1795,6 +1800,29 @@ mod tests {
             assert!(calls.borrow().is_empty());
             assert!(state.borrow().saved.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tasks_are_priced_for_the_model_the_chat_picked() -> TestResult {
+        // Without the catalog only the uncensored model has a price.
+        let pricing = Arc::new(OpenRouterPricingCache::new("synthetic-key", "not-a-url")?);
+        let mut tool = TaskSetTool::new(
+            Store(Rc::new(RefCell::new(StoreState::default()))),
+            Balance::personal(Ok(i64::MAX)),
+            Ids(vec![Ok("abc12345")]),
+            fixed_clock as Clock,
+            TaskToolContext {
+                chat_model: ChatModel::Uncensored,
+                ..context(Locale::En)
+            },
+        )
+        .with_openrouter_pricing(pricing);
+        let result = tool.execute(set_request(Some(3_600), None, None), "call");
+        assert_eq!(
+            result.output,
+            "Task scheduled: in 1 hour\ncheck the synthetic result\nID: abc12345"
+        );
         Ok(())
     }
 

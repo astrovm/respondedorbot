@@ -9,6 +9,7 @@ It streams replies, remembers conversations, understands media, tracks markets, 
 ## Features
 
 - **Chat.** AI chat with memory, web search, page reading (pages built by JavaScript load in headless Chromium), tools, and provider fallback.
+- **AI model.** Each chat picks who answers in `/config`: DeepSeek, or an uncensored version of it served by [Venice](https://venice.ai/venice-api) when the bot has a Venice key.
 - **Media.** Transcribes audio or YouTube captions and describes images or GIFs.
 - **YouTube summaries.** Summarizes YouTube videos from their existing captions.
 - **Conversation summaries.** Catches you up on what the chat said.
@@ -51,7 +52,7 @@ Every command and alias also works with `!` instead of `/`, for groups where a m
 
 | Command | Purpose |
 | --- | --- |
-| `/config`, `/settings` | Chat settings |
+| `/config`, `/settings` | Chat settings, including the AI model |
 | `/language`, `/idioma` | Language settings |
 | `/ignore`, `/unignore`, `/ignorar`, `/designorar`, `/vetar`, `/desvetar` | Group admins: reply to someone, or name them (pick them from the @ list, or type their @username), to make the bot ignore them in that group or stop ignoring them. While ignored, their scheduled tasks in that group don't run. `/ban` and `/unban` only count as `/ban@bot`, since moderation bots like Rose and GroupHelp answer the bare ones |
 | `/ignored`, `/ignorados`, `/vetados` | List who the bot ignores in the group |
@@ -154,6 +155,8 @@ Edit `.env` and set these values:
 
 Create both `workspace/SOUL.md` and `workspace/RULES.md` with nonempty text.
 These files are the only source of the bot's personality and response rules.
+
+To offer the uncensored model in `/config`, also set `VENICE_API_KEY`. The key pays for those replies from its own Venice balance. Without it, every chat uses the standard model.
 
 Redis uses `localhost:6379` by default. See [.env.example](.env.example) for optional providers, monitoring, polling, and maintenance settings.
 

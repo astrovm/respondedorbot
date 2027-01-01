@@ -22,6 +22,7 @@ pub mod chat_bans;
 pub mod chat_config;
 pub mod chat_limits;
 pub mod chat_members;
+pub mod chat_model;
 pub mod command_normalization;
 pub mod command_parsing;
 pub mod command_state;

@@ -75,7 +75,11 @@ pub fn plan_language_command(
         crate::config_command::render_config_page(
             effective_config,
             effective_locale,
-            false,
+            // The language page is the same in every menu.
+            crate::config_command::ConfigMenu {
+                is_group: false,
+                uncensored_model: false,
+            },
             "language",
         )
         .1,

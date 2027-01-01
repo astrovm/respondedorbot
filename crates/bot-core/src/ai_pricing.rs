@@ -5,6 +5,7 @@ use thiserror::Error;
 
 use crate::provider_pricing::{
     CREDIT_UNIT_USD_MICROS, FIRECRAWL_STANDARD_USD_MICROS_PER_CREDIT, PRICING_VERSION,
+    TokenPricing, VENICE_PROVIDER, VENICE_UNCENSORED_PRICING,
     YOUTUBE_TRANSCRIPT_USD_MICROS_PER_SUCCESS,
 };
 
@@ -167,6 +168,22 @@ impl ExactDecimal {
     }
 }
 
+/// Adds two costs in dollars and keeps 12 decimals. A credit unit is
+/// US$0.00005, so the rest is noise that could charge one more unit or have
+/// too many decimals to price. It is cut off, as rounding up in each round of a
+/// reply could also reach the next unit.
+///
+/// A Venice call costs from US$0.000000004, one cached token, to US$0.12, a
+/// full context. All 12 decimals are right up to a few dollars. From there to
+/// US$1,000 a part, the last one can be one lower but never higher.
+#[must_use]
+pub fn add_costs(left: f64, right: f64) -> String {
+    // Three more decimals first absorb the floating-point error.
+    let mut total = format!("{:.15}", left + right);
+    total.truncate(total.len() - 3);
+    total
+}
+
 fn pow10(exponent: u32) -> Option<i128> {
     10_i128.checked_pow(exponent)
 }
@@ -321,34 +338,44 @@ fn reported_cost(
     Ok(upstream_cost)
 }
 
+/// What a call's tokens cost at `pricing`, in millionths of a dollar.
+fn token_cost(tokens: &TokenUsage, pricing: &TokenPricing) -> ExactDecimal {
+    let input = i128::from(tokens.input_non_cached_tokens) * pricing.input_per_million;
+    let cached = i128::from(tokens.input_cached_tokens)
+        * pricing
+            .cached_input_per_million
+            .unwrap_or(pricing.input_per_million);
+    let output = i128::from(tokens.output_tokens) * pricing.output_per_million;
+    ExactDecimal {
+        coefficient: input + cached + output,
+        // The rates are per million tokens.
+        scale: 6,
+    }
+}
+
+/// The cost the provider reported, or the tokens at `published` rates for a
+/// provider whose missing costs can't be looked up later.
 fn model_cost(
     usage: &Map<String, Value>,
     accept_reported_zero: bool,
+    published: Option<&TokenPricing>,
 ) -> Result<ModelCost, AiPricingError> {
     let tokens = token_usage(usage)?;
-    if usage.is_empty() {
-        return Ok(ModelCost {
-            usd_micros: 0,
-            exact: ExactDecimal::ZERO,
-            pricing_basis: "missing",
-            tokens,
-        });
-    }
-    if let Some(exact) = reported_cost(usage, accept_reported_zero)? {
-        return Ok(ModelCost {
-            usd_micros: exact.floor_i64()?,
-            exact,
-            pricing_basis: "provider_reported",
-            tokens,
-        });
-    }
+    let (exact, pricing_basis) = if let Some(exact) = reported_cost(usage, accept_reported_zero)? {
+        (exact, "provider_reported")
+    } else if let Some(pricing) = published {
+        (token_cost(&tokens, pricing), "published_rate")
+    } else {
+        (ExactDecimal::ZERO, "missing")
+    };
     Ok(ModelCost {
-        usd_micros: 0,
-        exact: ExactDecimal::ZERO,
-        pricing_basis: "missing",
+        usd_micros: exact.floor_i64()?,
+        exact,
+        pricing_basis,
         tokens,
     })
 }
+
 fn firecrawl_cost(
     metadata: &Map<String, Value>,
     kind: &str,
@@ -537,7 +564,8 @@ pub fn calculate_billing_for_segments(segments: &Value) -> Result<Value, AiPrici
             continue;
         }
 
-        let model_cost = model_cost(usage, usage_reconciled)?;
+        let published = (provider == VENICE_PROVIDER).then_some(&VENICE_UNCENSORED_PRICING);
+        let model_cost = model_cost(usage, usage_reconciled, published)?;
         total = total.add(model_cost.exact)?;
         let mut model_item = model_cost.tokens.json_fields();
         model_item.insert("model".to_owned(), json!(model));
@@ -549,7 +577,7 @@ pub fn calculate_billing_for_segments(segments: &Value) -> Result<Value, AiPrici
         if let Some(tool_cost) = tool_cost {
             tool_breakdown.push(tool_cost);
         }
-        let complete = reported.is_some();
+        let complete = reported.is_some() || published.is_some();
         if !complete {
             unsupported_notes.push(format!(
                 "missing_usage_or_cost:segment={segment_index}:provider={}:model={}",
@@ -596,8 +624,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        AiPricingError, ExactDecimal, calculate_billing_for_segments, format_credit_units,
-        transcription_cost,
+        AiPricingError, ExactDecimal, add_costs, calculate_billing_for_segments,
+        format_credit_units, transcription_cost,
     };
 
     #[test]
@@ -792,7 +820,7 @@ mod tests {
     fn openrouter_model_costs_require_provider_reported_settlement() -> Result<(), AiPricingError> {
         let missing = calculate_billing_for_segments(&json!([{
             "kind": "chat",
-            "model": "deepseek/deepseek-v4.1-flash-1017",
+            "model": "deepseek/deepseek-v4.1-flash-1214",
             "usage": {
                 "input_tokens": 1_000,
                 "input_cached_tokens": 100,
@@ -809,7 +837,7 @@ mod tests {
         assert_eq!(missing["model_breakdown"][0]["output_tokens"], 50);
         let settled = calculate_billing_for_segments(&json!([{
             "kind": "chat",
-            "model": "deepseek/deepseek-v4.1-flash-1017",
+            "model": "deepseek/deepseek-v4.1-flash-1214",
             "usage": {
                 "input_tokens": 1_000,
                 "input_cached_tokens": 100,
@@ -826,6 +854,55 @@ mod tests {
             "provider_reported"
         );
         assert_eq!(settled["model_breakdown"][0]["usd_micros"], 123);
+        Ok(())
+    }
+
+    #[test]
+    fn venice_calls_settle_at_the_reported_cost_or_the_published_rate() -> Result<(), AiPricingError>
+    {
+        for (usage, exact, units, basis) in [
+            // The reported cost wins over the tokens.
+            (
+                json!({"prompt_tokens": 1_000, "completion_tokens": 50, "cost": 0.00042}),
+                "420.00000",
+                9,
+                "provider_reported",
+            ),
+            // 900 x 0.075 + 100 x 0.00375 + 50 x 0.3 micro-dollars.
+            (
+                json!({
+                    "prompt_tokens": 1_000,
+                    "prompt_tokens_details": {"cached_tokens": 100},
+                    "completion_tokens": 50
+                }),
+                "82.875000",
+                2,
+                "published_rate",
+            ),
+            // A cost of zero for a call with tokens is not trusted.
+            (
+                json!({"prompt_tokens": 1_000, "completion_tokens": 0, "cost": 0}),
+                "75.000000",
+                2,
+                "published_rate",
+            ),
+            // Venice has no later lookup, so a call it never priced is free
+            // instead of waiting for a cost or keeping the whole hold.
+            (json!({}), "0.000000", 0, "published_rate"),
+        ] {
+            let output = calculate_billing_for_segments(&json!([{
+                "kind": "chat",
+                "model": "deepseek-v4-1-flash-1214-unrestricted",
+                "usage": usage,
+                "source": "venice",
+                "metadata": {"provider": "venice"}
+            }]))?;
+            assert_eq!(output["raw_usd_micros_exact"], exact);
+            assert_eq!(output["charged_credit_units"], units);
+            assert_eq!(output["pricing_complete"], true);
+            assert_eq!(output["segment_breakdown"][0]["pricing_basis"], basis);
+            assert_eq!(output["segment_breakdown"][0]["provider"], "venice");
+        }
         Ok(())
     }
 
@@ -1046,6 +1123,37 @@ mod tests {
     }
 
     #[test]
+    fn a_cost_split_in_two_is_charged_to_the_exact_unit() -> Result<(), AiPricingError> {
+        // US$0.0003 is 6 units. As floating-point numbers, the first parts add
+        // up to a little more, and the sum of the last ones has too many
+        // decimals to price.
+        for (left, right) in [
+            (0.0001, 0.0002),
+            (0.000_100_000_000_000_000_03, 0.000_199_999_999_999_999_97),
+            (1.355_252_715_606_880_5e-20, 0.0003),
+        ] {
+            let cost = add_costs(left, right);
+            assert_eq!(cost, "0.000300000000");
+            let output = calculate_billing_for_segments(&json!([
+                {
+                    "kind": "chat",
+                    "model": "deepseek-v4-1-flash-1214-unrestricted",
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 10, "cost": cost},
+                    "metadata": {"provider": "venice"}
+                },
+                {
+                    "kind": "chat",
+                    "model": "deepseek/deepseek-v4.1-flash-1214",
+                    "usage": {"cost": 0.0017},
+                    "metadata": {"provider": "openrouter"}
+                }
+            ]))?;
+            assert_eq!(output["charged_credit_units"], 6 + 34);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reconciled_usage_accepts_zero_but_never_a_negative_cost() -> Result<(), AiPricingError> {
         let reconciled = |usage: Value| {
             calculate_billing_for_segments(&json!([{
@@ -1158,6 +1266,63 @@ mod tests {
                 text.clone()
             };
             proptest::prop_assert_eq!(rendered, Some(Ok(expected)));
+        }
+
+        /// Costs with 12 decimals, up to US$1 each, add up like integers.
+        #[test]
+        fn added_costs_match_integer_sums(
+            left in 0_u64..1_000_000_000_000,
+            right in 0_u64..1_000_000_000_000,
+        ) {
+            let cost = |trillionths: u64| {
+                format!("{}.{:012}", trillionths / 10_u64.pow(12), trillionths % 10_u64.pow(12))
+            };
+            let sum = cost(left).parse().ok().zip(cost(right).parse().ok());
+            let sum = sum.map(|(left, right)| add_costs(left, right));
+            proptest::prop_assert_eq!(sum, Some(cost(left + right)));
+        }
+
+        /// Up to US$1,000 each, the last decimal can be one lower, never higher.
+        #[test]
+        fn added_costs_never_exceed_integer_sums(
+            left in 0_u64..1_000_000_000_000_000,
+            right in 0_u64..1_000_000_000_000_000,
+        ) {
+            let cost = |trillionths: u64| {
+                format!("{}.{:012}", trillionths / 10_u64.pow(12), trillionths % 10_u64.pow(12))
+            };
+            let sum = cost(left).parse().ok().zip(cost(right).parse().ok());
+            let sum = sum.map(|(left, right)| add_costs(left, right));
+            let total = left + right;
+            let allowed = [Some(cost(total)), Some(cost(total.saturating_sub(1)))];
+            proptest::prop_assert!(allowed.contains(&sum), "{sum:?} for {allowed:?}");
+        }
+
+        /// Rounds of one reply that add up to a whole number of credit units
+        /// cost exactly that, however many decimals each one has.
+        #[test]
+        fn rounds_never_cost_more_than_their_sum(
+            mut rounds in proptest::collection::vec(1_u64..1_000_000_000_000, 1..8),
+        ) {
+            // Costs in quadrillionths of a dollar; a unit is US$0.00005.
+            const UNIT: u64 = 50_000_000_000;
+            let total = rounds.iter().sum::<u64>().next_multiple_of(UNIT);
+            rounds.push(total - rounds.iter().sum::<u64>());
+            let segments = rounds
+                .iter()
+                .map(|round| {
+                    let cost = add_costs(format!("0.{round:015}").parse().unwrap_or(1.0), 0.0);
+                    json!({
+                        "kind": "chat",
+                        "model": "deepseek-v4-1-flash-1214-unrestricted",
+                        "usage": {"cost": cost},
+                        "metadata": {"provider": "venice"}
+                    })
+                })
+                .collect::<Vec<_>>();
+            let output = calculate_billing_for_segments(&Value::Array(segments))
+                .map(|output| output["charged_credit_units"].as_u64());
+            proptest::prop_assert_eq!(output, Ok(Some(total / UNIT)));
         }
     }
 

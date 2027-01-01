@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use bot_core::chat_model::ChatModel;
 use bot_core::locale::Locale;
 use bot_core::telegram_input::{ChatId, MessageId, UserId};
 
@@ -96,6 +97,8 @@ pub struct AiConversationInput {
     pub creditless_limit: CreditlessLimit,
     /// The group pays before the member's own credits, up to the hourly limit.
     pub group_pays_first: bool,
+    /// The model that writes the reply.
+    pub chat_model: ChatModel,
     pub timestamp: i64,
     pub spontaneous: bool,
     /// Bounded preview metadata (title/description) for links in the message.
@@ -231,6 +234,7 @@ pub fn reply_context(
 
 #[cfg(test)]
 mod tests {
+    use bot_core::chat_model::ChatModel;
     use bot_core::locale::Locale;
     use bot_core::telegram_input::{ChatId, MessageId, UserId};
 
@@ -316,6 +320,7 @@ mod tests {
             timezone_offset_hours: 0,
             creditless_limit: CreditlessLimit::Group(0),
             group_pays_first: false,
+            chat_model: ChatModel::Standard,
             timestamp: 1_700_000_000,
             spontaneous: false,
             link_context: None,

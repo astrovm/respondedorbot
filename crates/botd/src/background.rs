@@ -25,6 +25,7 @@ use crate::reconciliation::{
 use crate::scheduler::SchedulerMode;
 use crate::scheduler::{ScheduledTaskExecutor, SchedulerStep, SchedulerStore, TaskScheduler};
 use crate::task_service::{TaskServiceOptions, build_task_scheduler};
+use crate::venice::VeniceOptions;
 use bot_adapters::billing_read::BillingRepository;
 use bot_adapters::openrouter_chat::OpenRouterPricingCache;
 use bot_adapters::redis_connection::RedisEndpoint;
@@ -45,6 +46,7 @@ pub struct ProductionBackgroundOptions<'a> {
     pub openrouter_api_key: &'a str,
     pub openrouter_base_url: &'a str,
     pub openrouter_pricing: Arc<OpenRouterPricingCache>,
+    pub venice: Option<VeniceOptions>,
     pub firecrawl_api_key: Option<&'a str>,
     pub system_prompt: &'a str,
     pub owner_token: &'a str,
@@ -79,6 +81,7 @@ fn build_background_specs_with(
             openrouter_api_key: options.openrouter_api_key,
             openrouter_base_url: options.openrouter_base_url,
             openrouter_pricing: Arc::clone(&options.openrouter_pricing),
+            venice: options.venice.as_ref(),
             firecrawl_api_key: options.firecrawl_api_key,
             coinmarketcap_key: options.coinmarketcap_key,
             system_prompt: options.system_prompt,
@@ -539,6 +542,7 @@ mod tests {
     use crate::operational_reporting::{OperationalReport, OperationalReporter};
     use crate::reconciliation::{ActiveOperationRegistry, ReconciliationSettings};
     use crate::scheduler::SchedulerMode;
+    use crate::venice::VeniceOptions;
     use std::time::{Duration, Instant};
 
     struct Worker {
@@ -793,6 +797,10 @@ mod tests {
                     openrouter_api_key: "synthetic-openrouter-key",
                     openrouter_base_url,
                     openrouter_pricing: Arc::clone(&pricing),
+                    venice: Some(VeniceOptions {
+                        api_key: "synthetic-venice-key".to_owned(),
+                        base_url: "https://venice.example.test/api/v1".to_owned(),
+                    }),
                     firecrawl_api_key: None,
                     system_prompt: "synthetic persona",
                     owner_token: "synthetic-owner",
@@ -1171,6 +1179,7 @@ mod tests {
             openrouter_api_key: "synthetic-openrouter-key",
             openrouter_base_url: "https://openrouter.example.test/api/v1",
             openrouter_pricing: pricing,
+            venice: None,
             firecrawl_api_key: None,
             system_prompt: "synthetic persona",
             owner_token: "",
