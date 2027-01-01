@@ -223,10 +223,11 @@ fn has_conversion_modifier(text: &str) -> bool {
 
 fn parse_timeframe(text: &str, valid: &[String]) -> (String, Option<String>) {
     let trimmed = text.trim();
-    let (remaining, candidate) = trimmed.rfind(char::is_whitespace).map_or_else(
-        || ("", trimmed),
-        |position| (&trimmed[..position], trimmed[position..].trim_start()),
-    );
+    let (remaining, candidate) = trimmed
+        .rfind(char::is_whitespace)
+        .map_or(("", trimmed), |position| {
+            (&trimmed[..position], trimmed[position..].trim_start())
+        });
     let normalized = candidate.to_lowercase();
     if valid.iter().any(|item| item == &normalized) {
         return (remaining.trim().to_owned(), Some(normalized));

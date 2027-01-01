@@ -498,8 +498,8 @@ pub fn fetch_ai_url<T: WebFetchTransport, R: HostResolver>(
     render: bool,
 ) -> Result<AiFetchOutcome, PublicFetchError> {
     if let Some(canonical_url) = canonical_tweet_url(raw_url) {
-        return Ok(fetch_tweet(transport, resolver, raw_url).map_or_else(
-            || AiFetchOutcome::TweetError { url: canonical_url },
+        return Ok(fetch_tweet(transport, resolver, raw_url).map_or(
+            AiFetchOutcome::TweetError { url: canonical_url },
             AiFetchOutcome::Tweet,
         ));
     }
@@ -512,8 +512,8 @@ pub fn fetch_ai_url<T: WebFetchTransport, R: HostResolver>(
         && let Some(canonical_url) = page.canonical_url.as_deref().and_then(canonical_tweet_url)
     {
         return Ok(
-            fetch_tweet_oembed(transport, resolver, &canonical_url).map_or_else(
-                || AiFetchOutcome::TweetError { url: canonical_url },
+            fetch_tweet_oembed(transport, resolver, &canonical_url).map_or(
+                AiFetchOutcome::TweetError { url: canonical_url },
                 AiFetchOutcome::Tweet,
             ),
         );
