@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use bot_adapters::billing_read::BillingRepository;
+use bot_adapters::compaction_job::CompactionJobRecord;
 use bot_adapters::openrouter_chat::{
-    ChatCompletionRequest, ChatMessage, ChatRole, OpenRouterPricingCache, OpenRouterTransport,
-    ReqwestOpenRouterTransport, complete_with,
+    ChatCompletionRequest, ChatGateway, ChatMessage, ChatRole, OpenRouterPricingCache,
+    OpenRouterTransport, ReqwestOpenRouterTransport, complete_with,
 };
 use bot_adapters::redis_compaction_queue::RedisCompactionQueue;
 use bot_adapters::redis_connection::RedisEndpoint;
@@ -13,6 +14,7 @@ use bot_adapters::redis_message_state::RedisMessageState;
 use bot_core::ai_pricing::calculate_billing_for_segments;
 use bot_core::ai_reserve::{chat_output_token_limit, credit_units_from_usd_micros};
 use bot_core::ai_usage::stable_provider_segment_id;
+use bot_core::chat_model::ChatModel;
 use bot_core::command_state::CHAT_STATE_TTL_SECONDS;
 use bot_core::credit_units::{CREDIT_SCALE, rescale_credit_units};
 use bot_core::message_state::{chat_compacted_until_key, chat_summary_key};
@@ -24,6 +26,7 @@ use crate::compaction_worker::{
     CompactionBilling, CompactionProvider, CompactionProviderResult, CompactionState,
     CompactionWorker, SettlementRequest,
 };
+use crate::venice::VeniceOptions;
 
 pub const COMPACTION_MODEL: &str = DEEPSEEK_FLASH_MODEL;
 const MAX_SUMMARY_MESSAGES: usize = 200;
@@ -40,9 +43,9 @@ pub type ProductionCompactionWorker = CompactionWorker<
 pub fn production_compaction_worker(
     endpoint: &RedisEndpoint,
     database_url: &str,
-    openrouter_api_key: &str,
-    openrouter_base_url: &str,
+    (openrouter_api_key, openrouter_base_url): (&str, &str),
     pricing: Arc<OpenRouterPricingCache>,
+    venice: Option<&VeniceOptions>,
     system_prompt: &str,
     owner_prefix: &str,
 ) -> Result<ProductionCompactionWorker, String> {
@@ -62,7 +65,8 @@ pub fn production_compaction_worker(
             COMPACTION_MODEL,
             system_prompt,
         )
-        .with_openrouter_pricing(pricing),
+        .with_openrouter_pricing(pricing)
+        .with_venice(venice),
         PostgresCompactionBilling::new(database_url),
         token,
     )
@@ -130,6 +134,7 @@ pub struct OpenRouterCompactionProvider<Transport> {
     model: String,
     system_prompt: String,
     pricing: Option<Arc<OpenRouterPricingCache>>,
+    venice: Option<VeniceOptions>,
 }
 
 impl<Transport> OpenRouterCompactionProvider<Transport> {
@@ -148,7 +153,15 @@ impl<Transport> OpenRouterCompactionProvider<Transport> {
             model: model.to_owned(),
             system_prompt: system_prompt.to_owned(),
             pricing: None,
+            venice: None,
         }
+    }
+
+    /// Where the chats that picked the uncensored model are summarized.
+    #[must_use]
+    pub fn with_venice(mut self, venice: Option<&VeniceOptions>) -> Self {
+        self.venice = venice.cloned();
+        self
     }
 
     #[must_use]
@@ -159,16 +172,15 @@ impl<Transport> OpenRouterCompactionProvider<Transport> {
 
     fn request(
         &self,
-        messages: &[Value],
-        prior_summary: Option<&str>,
-        locale: &str,
+        job: &CompactionJobRecord,
+        venice: bool,
     ) -> Result<ChatCompletionRequest, String> {
         let mut prompt = vec![ChatMessage::text(ChatRole::System, &self.system_prompt)];
-        if let Some(prior_summary) = prior_summary.filter(|value| !value.is_empty()) {
+        if let Some(prior_summary) = job.prior_summary.as_ref().filter(|value| !value.is_empty()) {
             prompt.push(ChatMessage::text(ChatRole::Assistant, prior_summary));
         }
         prompt.extend(
-            messages
+            job.messages
                 .iter()
                 .rev()
                 .take(MAX_SUMMARY_MESSAGES)
@@ -179,19 +191,26 @@ impl<Transport> OpenRouterCompactionProvider<Transport> {
         );
         prompt.push(ChatMessage::text(
             ChatRole::User,
-            if locale.starts_with("es") {
+            if job.locale.starts_with("es") {
                 "actualizá el resumen previo con los mensajes nuevos. usá formato denso: temas, hechos clave, decisiones y pendientes. omití saludos y chat casual. mantené el idioma original. NUNCA uses markdown: no negritas, no headers, no tablas."
             } else {
                 "update the previous summary with the new messages. use a dense format with topics, key facts, decisions, and pending work. omit greetings and casual chat. preserve the original language. NEVER use markdown: no bold, headings, or tables."
             },
         ));
-        let mut request = ChatCompletionRequest::new(&self.model, prompt);
-        if let Some(pricing) = self.pricing.as_ref() {
+        let model = if venice {
+            ChatModel::Uncensored.id()
+        } else {
+            &self.model
+        };
+        let mut request = ChatCompletionRequest::new(model, prompt);
+        if venice {
+            request.for_venice();
+        } else if let Some(pricing) = self.pricing.as_ref() {
             pricing
                 .apply_to_request(&mut request)
                 .map_err(crate::error_text)?;
         }
-        request.max_tokens = u64::try_from(chat_output_token_limit(&self.model)).ok();
+        request.max_tokens = u64::try_from(chat_output_token_limit(model)).ok();
         Ok(request)
     }
 }
@@ -203,31 +222,31 @@ impl<Transport: OpenRouterTransport> CompactionProvider
 
     fn compact(
         &mut self,
-        messages: &[Value],
-        prior_summary: Option<&str>,
-        locale: &str,
+        job: &CompactionJobRecord,
     ) -> Result<CompactionProviderResult, Self::Error> {
-        let completion = complete_with(
-            &self.transport,
-            &self.api_key,
-            &self.base_url,
-            &self
-                .request(messages, prior_summary, locale)
-                .map_err(crate::error_text)?,
-        )
-        .map_err(crate::error_text)?;
+        let venice = self
+            .venice
+            .as_ref()
+            .filter(|_| job.reservation["model"] == ChatModel::Uncensored.id());
+        let request = self.request(job, venice.is_some())?;
+        let (gateway, api_key, base_url) = match venice {
+            Some(venice) => (ChatGateway::Venice, &venice.api_key, &venice.base_url),
+            None => (ChatGateway::OpenRouter, &self.api_key, &self.base_url),
+        };
+        let completion = complete_with(&self.transport, api_key, base_url, &request)
+            .map_err(crate::error_text)?;
         let cleaned = sanitize_summary_text(&completion.text);
         if cleaned.is_empty() {
             return Err("summary provider returned empty text".to_owned());
         }
-        let summary = if locale.starts_with("es") {
+        let summary = if job.locale.starts_with("es") {
             format!("[contexto anterior: {cleaned}]")
         } else {
             format!("[previous context: {cleaned}]")
         };
-        let mut metadata = Map::from_iter([("provider".to_owned(), json!("openrouter"))]);
-        if completion.model != self.model {
-            metadata.insert("requested_model".to_owned(), json!(&self.model));
+        let mut metadata = Map::from_iter([("provider".to_owned(), json!(gateway.name()))]);
+        if completion.model != request.model {
+            metadata.insert("requested_model".to_owned(), json!(request.model));
         }
         insert_optional(
             &mut metadata,
@@ -246,7 +265,7 @@ impl<Transport: OpenRouterTransport> CompactionProvider
             "text": completion.text,
             "model": completion.model,
             "usage": completion.usage,
-            "source": "openrouter",
+            "source": gateway.name(),
             "metadata": metadata,
         });
         let cost_usd_micros = calculate_billing_for_segments(&json!([segment.clone()]))
@@ -282,10 +301,7 @@ impl PostgresCompactionBilling {
 impl CompactionBilling for PostgresCompactionBilling {
     type Error = String;
 
-    fn is_settled(
-        &mut self,
-        job: &bot_adapters::compaction_job::CompactionJobRecord,
-    ) -> Result<bool, Self::Error> {
+    fn is_settled(&mut self, job: &CompactionJobRecord) -> Result<bool, Self::Error> {
         let operation_id = reservation_nested_string(&job.reservation, "operation_id");
         let usage_tag = reservation_nested_string(&job.reservation, "usage_tag");
         self.repository
@@ -305,7 +321,7 @@ impl CompactionBilling for PostgresCompactionBilling {
 
     fn record_provider_segment(
         &mut self,
-        job: &bot_adapters::compaction_job::CompactionJobRecord,
+        job: &CompactionJobRecord,
         operation_id: &str,
         segment: &Value,
     ) -> Result<(), Self::Error> {
@@ -566,6 +582,7 @@ mod tests {
         HttpRequest, HttpResponse, OpenRouterChatError, OpenRouterPricingCache, OpenRouterTransport,
     };
     use bot_adapters::redis_connection::RedisEndpoint;
+    use bot_core::chat_model::ChatModel;
     use serde_json::{Value, json};
 
     use super::{
@@ -576,6 +593,7 @@ mod tests {
         CompactionBilling, CompactionProvider, CompactionState,
         SettlementRequest as CompactionSettlementRequest,
     };
+    use crate::venice::VeniceOptions;
 
     const SUMMARY: &str = "**fact**\n\n# pending";
 
@@ -780,6 +798,10 @@ mod tests {
             "synthetic-openrouter-key",
             "https://openrouter.example.test/api/v1",
         );
+        let venice = VeniceOptions {
+            api_key: "synthetic-venice-key".to_owned(),
+            base_url: "https://venice.example.test/api/v1".to_owned(),
+        };
         let result = production_compaction_worker(
             &RedisEndpoint {
                 host: "synthetic.invalid".to_owned(),
@@ -787,13 +809,17 @@ mod tests {
                 password: Some("synthetic-password".to_owned()),
             },
             "postgresql://synthetic.invalid/database",
-            "synthetic-openrouter-key",
-            "https://openrouter.example.test/api/v1",
+            (
+                "synthetic-openrouter-key",
+                "https://openrouter.example.test/api/v1",
+            ),
             Arc::new(pricing?),
+            Some(&venice),
             "synthetic persona",
             "synthetic-owner",
         );
-        let (_queue, _state, _provider, _billing, mut token) = result?.into_parts();
+        let (_queue, _state, provider, _billing, mut token) = result?.into_parts();
+        assert_eq!(provider.venice, Some(venice));
         assert_eq!(token(), "synthetic-owner:compaction:0");
         assert_eq!(token(), "synthetic-owner:compaction:1");
         Ok(())
@@ -817,6 +843,73 @@ mod tests {
         }
     }
 
+    fn hello() -> Vec<Value> {
+        vec![json!({"role":"user","text":"hello"})]
+    }
+
+    /// A job queued before reservations named their model.
+    fn job(messages: Vec<Value>, prior_summary: Option<&str>, locale: &str) -> CompactionJobRecord {
+        CompactionJobRecord {
+            schema_version: COMPACTION_JOB_SCHEMA_VERSION,
+            chat_id: "synthetic-chat".to_owned(),
+            messages,
+            prior_summary: prior_summary.map(str::to_owned),
+            expected_marker: None,
+            target_marker: "message-7".to_owned(),
+            reservation: json!({}),
+            user_id: 42,
+            message_id: None,
+            locale: locale.to_owned(),
+            attempts: 0,
+            next_attempt_at: 0.0,
+            result_summary: None,
+            result_cost_usd_micros: 0,
+            result_billing_segment: None,
+        }
+    }
+
+    #[test]
+    fn only_the_jobs_of_uncensored_chats_go_to_venice() -> Result<(), Box<dyn Error>> {
+        let venice = VeniceOptions {
+            api_key: "venice-key".to_owned(),
+            base_url: "https://venice.test/api/v1".to_owned(),
+        };
+        let uncensored = ChatModel::Uncensored.id();
+        for (reserved_for, venice, source) in [
+            (uncensored, Some(&venice), "venice"),
+            (uncensored, None, "openrouter"),
+            ("requested/model", Some(&venice), "openrouter"),
+        ] {
+            let mut provider = OpenRouterCompactionProvider::new(
+                transport(SUMMARY),
+                "key",
+                "https://synthetic.invalid/api/v1",
+                "requested/model",
+                "persona",
+            )
+            .with_venice(venice);
+            let mut job = job(hello(), None, "en");
+            job.reservation = json!({"model": reserved_for});
+            let segment = provider.compact(&job)?.billing_segment.unwrap_or_default();
+            let sent = provider.transport.request.borrow();
+            let sent = sent.as_ref().ok_or("nothing was sent")?;
+            let body: Value = serde_json::from_str(&sent.body)?;
+            let (model, url, key) = if source == "venice" {
+                (uncensored, "https://venice.test/api/v1", "venice-key")
+            } else {
+                ("requested/model", "https://synthetic.invalid/api/v1", "key")
+            };
+            assert_eq!(sent.url, format!("{url}/chat/completions"));
+            assert_eq!(sent.bearer_token, key);
+            assert_eq!(body["model"], model);
+            assert_eq!(body["venice_parameters"].is_null(), source != "venice");
+            assert_eq!(segment["source"], source);
+            assert_eq!(segment["metadata"]["provider"], source);
+            assert_eq!(segment["metadata"]["requested_model"], model);
+        }
+        Ok(())
+    }
+
     #[test]
     fn builds_legacy_compatible_summary_request_and_billing_segment() -> Result<(), Box<dyn Error>>
     {
@@ -828,8 +921,7 @@ mod tests {
             "requested/model",
             "persona",
         );
-        let messages = [json!({"role":"user","text":"hello"})];
-        let result = provider.compact(&messages, Some("old context"), "en")?;
+        let result = provider.compact(&job(hello(), Some("old context"), "en"))?;
         assert_eq!(result.summary, "[previous context: fact\n\npending]");
         let segment = result.billing_segment.unwrap_or(Value::Null);
         assert_eq!(segment["kind"], "summary");
@@ -863,7 +955,7 @@ mod tests {
                 .contains("NEVER use markdown")
         );
 
-        let spanish = provider.compact(&messages, None, "es-AR")?;
+        let spanish = provider.compact(&job(hello(), None, "es-AR"))?;
         assert_eq!(spanish.summary, "[contexto anterior: fact\n\npending]");
         let body: Value = serde_json::from_str(&sent_body(&provider))?;
         assert_eq!(body["messages"][1]["content"], "hello");
@@ -888,7 +980,7 @@ mod tests {
             "requested/model",
             "persona",
         );
-        let result = provider.compact(&[json!({"role": "user", "text": "hello"})], None, "en")?;
+        let result = provider.compact(&job(hello(), None, "en"))?;
         let segment = result.billing_segment.ok_or("missing billing segment")?;
         assert_eq!(segment["model"], "requested/model");
         assert!(segment["metadata"].get("requested_model").is_none());
@@ -907,11 +999,7 @@ mod tests {
         )
         .with_openrouter_pricing(pricing);
 
-        assert!(
-            provider
-                .compact(&[json!({"role":"user","text":"hello"})], None, "en")
-                .is_err()
-        );
+        assert!(provider.compact(&job(hello(), None, "en")).is_err());
         assert!(provider.transport.request.borrow().is_none());
         Ok(())
     }
@@ -925,8 +1013,8 @@ mod tests {
             "requested/model",
             "synthetic prompt",
         );
-        let result = provider.compact(
-            &[
+        let result = provider.compact(&job(
+            vec![
                 json!({"role":"system","content":"system context"}),
                 json!({"role":"assistant","text":"assistant context"}),
                 json!({"role":"tool","content":"tool context"}),
@@ -935,7 +1023,7 @@ mod tests {
             ],
             Some(""),
             "es-AR",
-        );
+        ));
         assert!(matches!(
             result,
             Err(ref error) if error == "summary provider returned empty text"

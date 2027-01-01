@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::chat_model::ChatModel;
+use crate::image_model::{StandardImageModel, UncensoredImageModel};
 
 pub const DEFAULT_TIMEZONE_OFFSET: i64 = -3;
 pub const DEFAULT_CREDITLESS_USER_HOURLY_LIMIT: i64 = 5;
@@ -27,6 +28,8 @@ pub struct ChatConfig {
     /// who created them (hourly allowance, who pays first, then the group).
     pub group_pays_tasks: bool,
     pub ai_model: ChatModel,
+    pub image_model: StandardImageModel,
+    pub uncensored_image_model: UncensoredImageModel,
 }
 
 impl Default for ChatConfig {
@@ -43,6 +46,8 @@ impl Default for ChatConfig {
             ignore_media_replies: false,
             group_pays_tasks: true,
             ai_model: ChatModel::Standard,
+            image_model: StandardImageModel::Seedream,
+            uncensored_image_model: UncensoredImageModel::Seedream,
         }
     }
 }
@@ -151,6 +156,16 @@ impl ChatConfig {
                 .and_then(Value::as_str)
                 .and_then(ChatModel::from_key)
                 .unwrap_or(defaults.ai_model),
+            image_model: values
+                .get("image_model")
+                .and_then(Value::as_str)
+                .and_then(StandardImageModel::from_key)
+                .unwrap_or(defaults.image_model),
+            uncensored_image_model: values
+                .get("uncensored_image_model")
+                .and_then(Value::as_str)
+                .and_then(UncensoredImageModel::from_key)
+                .unwrap_or(defaults.uncensored_image_model),
         })
     }
 }
@@ -159,21 +174,29 @@ impl ChatConfig {
 mod tests {
     use serde_json::json;
 
-    use super::{ChatConfig, ChatConfigError, ChatModel};
+    use super::{ChatConfig, ChatConfigError, ChatModel, StandardImageModel, UncensoredImageModel};
 
     #[test]
     fn a_model_this_build_does_not_know_reads_as_the_standard_one() {
         for value in [json!("other"), json!(null), json!(1), json!("Uncensored")] {
             assert_eq!(
-                ChatConfig::from_json(&json!({"ai_model": value})),
+                ChatConfig::from_json(&json!({
+                    "ai_model": value,
+                    "image_model": value,
+                    "uncensored_image_model": value,
+                })),
                 Ok(ChatConfig::default())
             );
         }
         let stored = serde_json::to_value(ChatConfig {
             ai_model: ChatModel::Uncensored,
+            image_model: StandardImageModel::Flux,
+            uncensored_image_model: UncensoredImageModel::Chroma,
             ..ChatConfig::default()
         });
-        assert!(stored.is_ok_and(|stored| stored["ai_model"] == "uncensored"));
+        assert!(stored.is_ok_and(|stored| stored["ai_model"] == "uncensored"
+            && stored["image_model"] == "flux"
+            && stored["uncensored_image_model"] == "chroma"));
     }
 
     #[test]
@@ -195,7 +218,9 @@ mod tests {
                 "group_pays_first": "on",
                 "ignore_media_replies": 1,
                 "group_pays_tasks": "off",
-                "ai_model": "uncensored"
+                "ai_model": "uncensored",
+                "image_model": "nano_banana",
+                "uncensored_image_model": "qwen"
             })),
             Ok(ChatConfig {
                 language: "en".to_owned(),
@@ -209,6 +234,8 @@ mod tests {
                 ignore_media_replies: true,
                 group_pays_tasks: false,
                 ai_model: ChatModel::Uncensored,
+                image_model: StandardImageModel::NanoBanana,
+                uncensored_image_model: UncensoredImageModel::Qwen,
             })
         );
     }
@@ -253,6 +280,8 @@ mod tests {
                 ignore_media_replies: false,
                 group_pays_tasks: true,
                 ai_model: ChatModel::Standard,
+                image_model: StandardImageModel::Seedream,
+                uncensored_image_model: UncensoredImageModel::Seedream,
             })
         );
         let mixed = ChatConfig::from_json(&json!({

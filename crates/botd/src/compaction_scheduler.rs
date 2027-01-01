@@ -11,6 +11,7 @@ use bot_core::ai_reserve::{
     EstimatedMessage, TokenEstimateValue, chat_output_token_limit,
     estimate_chat_reserve_credit_units_with_pricing,
 };
+use bot_core::chat_model::ChatModel;
 use bot_core::credit_units::CREDIT_SCALE;
 use bot_core::locale::Locale;
 use serde_json::{Map, Value, json};
@@ -34,6 +35,7 @@ pub struct CompactionScheduleContext {
     pub origin_chat_id: i64,
     pub message_id: i64,
     pub locale: Locale,
+    pub chat_model: ChatModel,
     pub payer_source: Option<PayerSource>,
 }
 
@@ -136,7 +138,15 @@ impl<Queue, Billing, Token> NativeCompactionScheduler<Queue, Billing, Token> {
         (self.queue, self.billing, self.token)
     }
 
-    fn estimate(&self, plan: &MemoryCompactionPlan) -> Result<i64, String> {
+    /// The model that summarizes a chat which picked `chat_model`.
+    fn model(&self, chat_model: ChatModel) -> &str {
+        match chat_model {
+            ChatModel::Standard => &self.model,
+            ChatModel::Uncensored => chat_model.id(),
+        }
+    }
+
+    fn estimate(&self, plan: &MemoryCompactionPlan, model: &str) -> Result<i64, String> {
         let system = estimated_message("system", &self.system_prompt);
         let mut messages = Vec::new();
         if let Some(prior) = plan
@@ -151,13 +161,13 @@ impl<Queue, Billing, Token> NativeCompactionScheduler<Queue, Billing, Token> {
             "user",
             "update the previous summary with the new messages",
         ));
-        let pricing = reservation_pricing_for_model(&self.model, self.pricing.as_deref())?;
+        let pricing = reservation_pricing_for_model(model, self.pricing.as_deref())?;
         estimate_chat_reserve_credit_units_with_pricing(
             Some(&system),
             &messages,
-            Some(chat_output_token_limit(&self.model)),
+            Some(chat_output_token_limit(model)),
             0,
-            &self.model,
+            model,
             &pricing,
         )
         .map(|units| units.max(1))
@@ -184,7 +194,8 @@ where
         {
             return Ok(false);
         }
-        let reserve_credit_units = self.estimate(&plan)?;
+        let model = self.model(context.chat_model).to_owned();
+        let reserve_credit_units = self.estimate(&plan, &model)?;
         let usage_tag = format!(
             "memory_compaction:{}:{}:{}",
             plan.chat_id,
@@ -206,6 +217,8 @@ where
         };
         if let Some(reservation) = reservation.as_object_mut() {
             reservation.insert("credit_scale".to_owned(), json!(CREDIT_SCALE));
+            // The worker calls the model this hold was sized for.
+            reservation.insert("model".to_owned(), json!(model));
         }
         let job = CompactionJobRecord {
             schema_version: COMPACTION_JOB_SCHEMA_VERSION,
@@ -431,6 +444,7 @@ mod tests {
 
     use bot_adapters::billing_read::BillingRepository;
     use bot_adapters::billing_schema::BillingSchemaRepository;
+    use bot_adapters::openrouter_chat::OpenRouterPricingCache;
     use bot_adapters::redis_compaction_queue::RedisCompactionQueue;
     use bot_adapters::redis_connection::RedisEndpoint;
     use serde_json::{Value, json};
@@ -440,6 +454,7 @@ mod tests {
         CompactionScheduleContext, MemoryCompactionPlan, MemoryCompactionScheduler,
         NativeCompactionScheduler, PostgresCompactionReservations,
     };
+    use bot_core::chat_model::ChatModel;
     use bot_core::locale::Locale;
 
     #[derive(Default)]
@@ -534,6 +549,7 @@ mod tests {
             origin_chat_id: -100,
             message_id: 9,
             locale: Locale::En,
+            chat_model: ChatModel::Standard,
             payer_source: Some(super::PayerSource::Chat),
         }
     }
@@ -575,6 +591,7 @@ mod tests {
             origin_chat_id: user_id,
             message_id: 7,
             locale: Locale::En,
+            chat_model: ChatModel::Standard,
             payer_source: Some(super::PayerSource::User),
         };
         let usage_tag = format!("synthetic-compaction-{nonce}");
@@ -720,6 +737,35 @@ mod tests {
         let (queue, _, _) = scheduler.into_parts();
         assert_eq!(queue.payloads[0]["locale"], "es");
         assert_eq!(queue.payloads[0]["message_id"], "9");
+    }
+
+    #[test]
+    fn a_job_names_the_model_its_hold_was_sized_for() -> Result<(), String> {
+        // Nobody answers this catalog, so only the uncensored model has a price.
+        let catalog = OpenRouterPricingCache::new("key", "no url").map_err(crate::error_text)?;
+        let mut scheduler = NativeCompactionScheduler::new(
+            Queue {
+                insert: true,
+                ..Queue::default()
+            },
+            Billing::default(),
+            || "token".to_owned(),
+            COMPACTION_MODEL,
+            "synthetic persona",
+        )
+        .with_openrouter_pricing(std::sync::Arc::new(catalog));
+        assert!(scheduler.schedule(plan(), context()).is_err());
+        let uncensored = CompactionScheduleContext {
+            chat_model: ChatModel::Uncensored,
+            ..context()
+        };
+        assert_eq!(scheduler.schedule(plan(), uncensored), Ok(true));
+        let (queue, ..) = scheduler.into_parts();
+        assert_eq!(
+            queue.payloads[0]["reservation"]["model"],
+            ChatModel::Uncensored.id()
+        );
+        Ok(())
     }
 
     #[test]

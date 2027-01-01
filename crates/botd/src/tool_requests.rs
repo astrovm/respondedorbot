@@ -66,8 +66,6 @@ pub enum ExternalToolRequest {
     },
     GenerateImage {
         prompt: String,
-        /// The top-quality model instead of the cheap one.
-        best: bool,
         aspect_ratio: String,
         /// Start from the photo in the message or the one it replies to.
         edit_photo: bool,
@@ -426,17 +424,6 @@ fn image_request(arguments: &Value, locale: Locale) -> Result<ExternalToolReques
             "provide a picture description of at most 4000 characters",
         ));
     }
-    let best = match arguments.get("quality").and_then(Value::as_str) {
-        None | Some("fast") => false,
-        Some("best") => true,
-        Some(_) => {
-            return Err(localized(
-                locale,
-                "la calidad tiene que ser fast o best",
-                "quality must be fast or best",
-            ));
-        }
-    };
     let aspect_ratio = match arguments.get("aspect_ratio").and_then(Value::as_str) {
         None => "1:1",
         Some(ratio) if IMAGE_ASPECT_RATIOS.contains(&ratio) => ratio,
@@ -450,7 +437,6 @@ fn image_request(arguments: &Value, locale: Locale) -> Result<ExternalToolReques
     };
     Ok(ExternalToolRequest::GenerateImage {
         prompt,
-        best,
         aspect_ratio: aspect_ratio.to_owned(),
         edit_photo: arguments
             .get("edit_photo")
@@ -1027,21 +1013,19 @@ mod tests {
             validate(json!({"prompt": " a red cube "}), Locale::En),
             Ok(ExternalToolRequest::GenerateImage {
                 prompt: "a red cube".to_owned(),
-                best: false,
                 aspect_ratio: "1:1".to_owned(),
                 edit_photo: false,
                 caption: String::new(),
             })
         );
         let request = validate(
-            json!({"prompt": "make it blue", "quality": "best", "aspect_ratio": "9:16", "edit_photo": true, "caption": "Blue"}),
+            json!({"prompt": "make it blue", "aspect_ratio": "9:16", "edit_photo": true, "caption": "Blue"}),
             Locale::Es,
         );
         assert_eq!(
             request,
             Ok(ExternalToolRequest::GenerateImage {
                 prompt: "make it blue".to_owned(),
-                best: true,
                 aspect_ratio: "9:16".to_owned(),
                 edit_photo: true,
                 caption: "Blue".to_owned(),
@@ -1049,11 +1033,6 @@ mod tests {
         );
         assert_eq!(
             request.map(|request| request.tool()),
-            Ok(NativeTool::GenerateImage)
-        );
-        assert_eq!(
-            validate(json!({"prompt": "x", "quality": "fast"}), Locale::En)
-                .map(|request| request.tool()),
             Ok(NativeTool::GenerateImage)
         );
         for (arguments, locale, error) in [
@@ -1066,16 +1045,6 @@ mod tests {
                 json!({"prompt": "a".repeat(4001)}),
                 Locale::En,
                 "provide a picture description of at most 4000 characters",
-            ),
-            (
-                json!({"prompt": "x", "quality": "ultra"}),
-                Locale::Es,
-                "la calidad tiene que ser fast o best",
-            ),
-            (
-                json!({"prompt": "x", "quality": "ultra"}),
-                Locale::En,
-                "quality must be fast or best",
             ),
             (
                 json!({"prompt": "x", "aspect_ratio": "21:9"}),

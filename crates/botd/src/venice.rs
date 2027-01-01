@@ -3,7 +3,7 @@
 use std::fmt;
 
 use bot_adapters::chat_config::ChatConfigRepository;
-use bot_core::chat_model::ChatModel;
+use bot_core::image_model::{ChatModels, SelectedImageModels};
 
 /// How to reach Venice. Without it the bot offers no uncensored model.
 #[derive(Clone, PartialEq, Eq)]
@@ -22,15 +22,25 @@ impl fmt::Debug for VeniceOptions {
     }
 }
 
-/// Reads the model a chat picked, for work that starts without a message.
-pub type ChatModelSource = Box<dyn Fn(&str) -> Result<ChatModel, String> + Send>;
+/// Reads the chat and image models a chat picked, for work that starts
+/// without a message.
+pub type ChatModelSource = Box<dyn Fn(&str) -> Result<ChatModels, String> + Send>;
 
 pub fn stored_chat_models(database_url: &str) -> ChatModelSource {
     let configs = ChatConfigRepository::new(database_url);
     Box::new(move |chat_id| {
         configs
             .get(chat_id)
-            .map(|config| config.unwrap_or_default().ai_model)
+            .map(|config| {
+                let config = config.unwrap_or_default();
+                ChatModels {
+                    chat: config.ai_model,
+                    images: SelectedImageModels {
+                        standard: config.image_model,
+                        uncensored: config.uncensored_image_model,
+                    },
+                }
+            })
             .map_err(|error| error.to_string())
     })
 }
@@ -40,6 +50,9 @@ mod tests {
     use bot_adapters::chat_config::ChatConfigRepository;
     use bot_core::chat_config::ChatConfig;
     use bot_core::chat_model::ChatModel;
+    use bot_core::image_model::{
+        ChatModels, SelectedImageModels, StandardImageModel, UncensoredImageModel,
+    };
 
     use super::{VeniceOptions, stored_chat_models};
 
@@ -68,15 +81,26 @@ mod tests {
     fn assert_stored_model(url: &str) -> crate::test_env::TestResult {
         let chat = format!("venice-model-{}", rand::random::<u64>());
         let models = stored_chat_models(url);
-        assert_eq!(models(&chat), Ok(ChatModel::Standard));
+        assert_eq!(models(&chat), Ok(ChatModels::default()));
         ChatConfigRepository::new(url).set(
             &chat,
             &ChatConfig {
                 ai_model: ChatModel::Uncensored,
+                image_model: StandardImageModel::Flux,
+                uncensored_image_model: UncensoredImageModel::Chroma,
                 ..ChatConfig::default()
             },
         )?;
-        assert_eq!(models(&chat), Ok(ChatModel::Uncensored));
+        assert_eq!(
+            models(&chat),
+            Ok(ChatModels {
+                chat: ChatModel::Uncensored,
+                images: SelectedImageModels {
+                    standard: StandardImageModel::Flux,
+                    uncensored: UncensoredImageModel::Chroma,
+                },
+            })
+        );
         Ok(())
     }
 }

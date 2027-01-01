@@ -349,6 +349,7 @@ pub struct NativeConversation<Provider, Tools, State, Billing> {
     model: String,
     max_tool_rounds: usize,
     media: Option<Box<dyn MediaRuntime>>,
+    uncensored_media: Option<Box<dyn MediaRuntime>>,
     youtube: Option<Box<dyn YoutubeContextRuntime>>,
     compaction_scheduler: Option<Box<dyn MemoryCompactionScheduler>>,
     openrouter_pricing: Option<Arc<OpenRouterPricingCache>>,
@@ -377,6 +378,7 @@ impl<Provider, Tools, State, Billing> NativeConversation<Provider, Tools, State,
             model: model.to_owned(),
             max_tool_rounds,
             media: None,
+            uncensored_media: None,
             youtube: None,
             compaction_scheduler: None,
             openrouter_pricing: None,
@@ -410,6 +412,27 @@ impl<Provider, Tools, State, Billing> NativeConversation<Provider, Tools, State,
     pub fn with_media(mut self, media: Box<dyn MediaRuntime>) -> Self {
         self.media = Some(media);
         self
+    }
+
+    /// Reads the media of the chats that pick the uncensored model. The
+    /// others, and all of them without it, use [`Self::with_media`].
+    #[must_use]
+    pub fn with_uncensored_media(mut self, media: Box<dyn MediaRuntime>) -> Self {
+        self.uncensored_media = Some(media);
+        self
+    }
+
+    fn media_for(
+        &mut self,
+        input: &AiConversationInput,
+    ) -> Result<&mut Box<dyn MediaRuntime>, String> {
+        match (input.chat_model, &mut self.uncensored_media) {
+            (ChatModel::Uncensored, Some(media)) => Ok(media),
+            _ => self
+                .media
+                .as_mut()
+                .ok_or_else(|| "native media runtime disappeared".to_owned()),
+        }
     }
 
     #[must_use]
@@ -847,11 +870,7 @@ where
         let LinkImage::Attached { bytes, source_url } = &input.link_image else {
             return Ok(PreparedConversationMedia::default());
         };
-        let prepared = self
-            .media
-            .as_mut()
-            .ok_or("native media runtime disappeared")?
-            .prepare_image_bytes_for_prompt(bytes);
+        let prepared = self.media_for(input)?.prepare_image_bytes_for_prompt(bytes);
         Ok(match prepared {
             Ok(image) => {
                 println!(
@@ -902,9 +921,7 @@ where
         };
         if kind == MediaKind::Image {
             let direct_image = self
-                .media
-                .as_mut()
-                .ok_or("native media runtime disappeared")?
+                .media_for(input)?
                 .prepare_image_for_prompt(file_id)
                 .unwrap_or_default();
             if let Some(image) = direct_image {
@@ -917,12 +934,7 @@ where
                 });
             }
         }
-        let prepared = match self
-            .media
-            .as_mut()
-            .ok_or("native media runtime disappeared")?
-            .prepare(kind, file_id, duration)
-        {
+        let prepared = match self.media_for(input)?.prepare(kind, file_id, duration) {
             Ok(prepared) => prepared,
             Err(error) => {
                 println!(
@@ -962,12 +974,7 @@ where
             });
         }
         let prompt = media_prompt(kind, input.locale);
-        match self
-            .media
-            .as_mut()
-            .ok_or("native media runtime disappeared")?
-            .execute(prepared, prompt)
-        {
+        match self.media_for(input)?.execute(prepared, prompt) {
             Ok(execution) => {
                 let segments = execution
                     .billing_segment
@@ -1035,12 +1042,7 @@ where
         // prepare checks the media cache before downloading, decoding, or
         // looking up provider pricing. Cached results are therefore free even
         // when the pricing catalog is unavailable.
-        let prepared = match self
-            .media
-            .as_mut()
-            .ok_or("native media runtime disappeared")?
-            .prepare(kind, file_id, duration)
-        {
+        let prepared = match self.media_for(&input)?.prepare(kind, file_id, duration) {
             Ok(prepared) => prepared,
             Err(error) => {
                 println!(
@@ -1073,40 +1075,31 @@ where
             _ => media_prompt(kind, input.locale),
         };
         if matches!(prepared, PreparedMedia::Cached { .. }) {
-            return Ok(
-                match self
-                    .media
-                    .as_mut()
-                    .ok_or("native media runtime disappeared")?
-                    .execute(prepared, prompt)
-                {
-                    Ok(execution) => {
-                        AiPreparation::reply(sanitize_summary_text(&execution.text), None)
+            return Ok(match self.media_for(&input)?.execute(prepared, prompt) {
+                Ok(execution) => AiPreparation::reply(sanitize_summary_text(&execution.text), None),
+                Err(error) => {
+                    println!(
+                        "Media trace: {}",
+                        serde_json::json!({
+                            "event": "media_command_cached_failure",
+                            "operation_id": operation_id,
+                            "kind": format!("{kind:?}"),
+                            "file_id": file_id,
+                            "error": error.chars().take(300).collect::<String>(),
+                        })
+                    );
+                    AiPreparation::Reply {
+                        text: media_command_provider_error(
+                            kind,
+                            input.visual_media_kind.as_deref(),
+                            input.locale,
+                        )
+                        .to_owned(),
+                        completion_id: None,
+                        diagnostics: vec![format!("media command cached result: {error}")],
                     }
-                    Err(error) => {
-                        println!(
-                            "Media trace: {}",
-                            serde_json::json!({
-                                "event": "media_command_cached_failure",
-                                "operation_id": operation_id,
-                                "kind": format!("{kind:?}"),
-                                "file_id": file_id,
-                                "error": error.chars().take(300).collect::<String>(),
-                            })
-                        );
-                        AiPreparation::Reply {
-                            text: media_command_provider_error(
-                                kind,
-                                input.visual_media_kind.as_deref(),
-                                input.locale,
-                            )
-                            .to_owned(),
-                            completion_id: None,
-                            diagnostics: vec![format!("media command cached result: {error}")],
-                        }
-                    }
-                },
-            );
+                }
+            });
         }
 
         // Preparation determines the exact audio/image reserve. Reserve it
@@ -1121,11 +1114,7 @@ where
         if !admission.authorized {
             return Ok(Self::denied(&input, &admission));
         }
-        let (text, segments, diagnostics) = match self
-            .media
-            .as_mut()
-            .ok_or("native media runtime disappeared")?
-            .execute(prepared, prompt)
+        let (text, segments, diagnostics) = match self.media_for(&input)?.execute(prepared, prompt)
         {
             Ok(execution) => {
                 let text = sanitize_summary_text(&execution.text);
@@ -2015,6 +2004,7 @@ where
                         origin_chat_id: pending.input.chat_id.0,
                         message_id: pending.input.message_id.0,
                         locale: pending.input.locale,
+                        chat_model: pending.input.chat_model,
                         payer_source: pending.compaction_payer,
                     },
                 );
@@ -3103,6 +3093,7 @@ mod tests {
             creditless_limit: CreditlessLimit::Group(5),
             group_pays_first: false,
             chat_model: ChatModel::Standard,
+            image_models: bot_core::image_model::SelectedImageModels::default(),
             timestamp: 1_672_531_200,
             spontaneous: false,
             link_context: None,
@@ -3828,6 +3819,7 @@ mod tests {
         assert_eq!(scheduled[0].1.group_chat_id, None);
         assert_eq!(scheduled[0].1.message_id, 7);
         assert_eq!(scheduled[0].1.payer_source, Some(PayerSource::User));
+        assert_eq!(scheduled[0].1.chat_model, ChatModel::Standard);
         Ok(())
     }
 
@@ -6270,6 +6262,36 @@ mod tests {
     }
 
     #[test]
+    fn images_are_described_by_the_model_the_chat_picked() {
+        let described = |with_uncensored: bool, chat_model| {
+            let mut service = conversation(Vec::new(), Billing::default()).with_media(Box::new(
+                FakeMedia::cached("standard description", "Describe"),
+            ));
+            if with_uncensored {
+                service = service.with_uncensored_media(Box::new(FakeMedia::cached(
+                    "uncensored description",
+                    "Describe",
+                )));
+            }
+            let request = AiConversationInput {
+                command: "/describe".to_owned(),
+                has_reply: true,
+                photo_file_id: Some("synthetic-photo".to_owned()),
+                chat_model,
+                ..input()
+            };
+            command_reply(service.prepare_media_command(request)).0
+        };
+        for (with_uncensored, chat_model, expected) in [
+            (true, ChatModel::Uncensored, "uncensored description"),
+            (true, ChatModel::Standard, "standard description"),
+            (false, ChatModel::Uncensored, "standard description"),
+        ] {
+            assert_eq!(described(with_uncensored, chat_model), expected);
+        }
+    }
+
+    #[test]
     fn task_commands_check_credits_for_the_model_the_chat_picked() {
         let mut service = uncensored_conversation(vec![Ok(venice_round("uncensored"))])
             .with_openrouter_pricing(unreachable_catalog());
@@ -6924,5 +6946,25 @@ mod tests {
     #[test]
     fn type_signatures_remain_infallible_for_no_tool_execution() {
         let _: Result<(), Infallible> = Ok(());
+    }
+
+    #[test]
+    fn missing_media_runtime_is_reported() {
+        let mut service = NativeConversation::new(
+            Provider {
+                rounds: RefCell::new(VecDeque::new()),
+                prompts: RefCell::new(Vec::new()),
+            },
+            Tools::default(),
+            State::default(),
+            Billing::default(),
+            "system",
+            "model",
+            1,
+        );
+        assert_eq!(
+            service.media_for(&input()).err().as_deref(),
+            Some("native media runtime disappeared")
+        );
     }
 }

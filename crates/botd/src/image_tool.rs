@@ -1,18 +1,22 @@
 //! The `generate_image` tool: makes a picture, or edits the photo in the
-//! message, with an OpenRouter image model and sends it to the chat.
+//! message, with the chat's chosen image model and sends it to the chat.
 //!
 //! The picture is paid like the rest of the reply. The tool holds the
 //! model's highest price from the payer's balance before the call, and the
-//! reply's settlement charges what OpenRouter reports and gives back the rest.
+//! reply's settlement charges what OpenRouter reports, or Venice's published
+//! price, and gives back the rest.
 
 use bot_adapters::openrouter_chat::{OpenRouterChatError, ReqwestOpenRouterTransport};
 use bot_adapters::openrouter_image::{
     GeneratedImage, ImageRequest, SourceImage, generate_image_with,
 };
+use bot_adapters::venice_image::generate_venice_image_with;
 use bot_core::ai_reserve::credit_units_from_usd_micros;
 use bot_core::locale::Locale;
 use bot_core::media_reply::classify_media;
-use bot_core::provider_pricing::{BEST_IMAGE_MODEL, FAST_IMAGE_MODEL, ImageModel};
+use bot_core::provider_pricing::{
+    ImageModel, OPENROUTER_PROVIDER, SEEDREAM_IMAGE_MODEL, VENICE_PROVIDER,
+};
 use serde_json::{Map, Value, json};
 
 use crate::chat_tool_loop::ToolExecutionResult;
@@ -24,6 +28,7 @@ use crate::media_tools::{
 };
 use crate::tool_output;
 use crate::tool_requests::{ExternalToolExecutor, ExternalToolRequest};
+use crate::venice::VeniceOptions;
 
 const TOOL: &str = "generate_image";
 /// The reservation kind and the billing segment kind of a picture.
@@ -35,27 +40,48 @@ pub trait ImageGenerator {
     fn generate(&self, request: &ImageRequest<'_>) -> Result<GeneratedImage, OpenRouterChatError>;
 }
 
-pub struct OpenRouterImageGenerator<Transport = ReqwestOpenRouterTransport> {
+/// Sends each request to the provider that runs its model.
+pub struct ProviderImageGenerator<Transport = ReqwestOpenRouterTransport> {
     transport: Transport,
     api_key: String,
     base_url: String,
+    venice: Option<VeniceOptions>,
 }
 
-impl<Transport> OpenRouterImageGenerator<Transport> {
+impl<Transport> ProviderImageGenerator<Transport> {
+    /// `api_key` and `base_url` are OpenRouter's.
     #[must_use]
-    pub fn new(transport: Transport, api_key: &str, base_url: &str) -> Self {
+    pub fn new(
+        transport: Transport,
+        api_key: &str,
+        base_url: &str,
+        venice: Option<&VeniceOptions>,
+    ) -> Self {
         Self {
             transport,
             api_key: api_key.to_owned(),
             base_url: base_url.to_owned(),
+            venice: venice.cloned(),
         }
     }
 }
 
 impl<Transport: bot_adapters::openrouter_chat::OpenRouterTransport> ImageGenerator
-    for OpenRouterImageGenerator<Transport>
+    for ProviderImageGenerator<Transport>
 {
     fn generate(&self, request: &ImageRequest<'_>) -> Result<GeneratedImage, OpenRouterChatError> {
+        if request.model.provider == VENICE_PROVIDER {
+            let venice = self
+                .venice
+                .as_ref()
+                .ok_or(OpenRouterChatError::MissingApiKey)?;
+            return generate_venice_image_with(
+                &self.transport,
+                &venice.api_key,
+                &venice.base_url,
+                request,
+            );
+        }
         generate_image_with(&self.transport, &self.api_key, &self.base_url, request)
     }
 }
@@ -63,7 +89,6 @@ impl<Transport: bot_adapters::openrouter_chat::OpenRouterTransport> ImageGenerat
 /// What one `generate_image` call asks for.
 struct ImageAsk<'a> {
     prompt: &'a str,
-    best: bool,
     aspect_ratio: &'a str,
     edit_photo: bool,
     caption: &'a str,
@@ -78,6 +103,8 @@ pub struct ImageTool<Generator, Photos, Credits, Sender> {
     sender: Sender,
     context: MediaToolContext,
     budget: MediaBudget,
+    generate_model: ImageModel,
+    edit_model: ImageModel,
 }
 
 impl<Generator, Photos, Credits, Sender> ImageTool<Generator, Photos, Credits, Sender> {
@@ -100,7 +127,17 @@ impl<Generator, Photos, Credits, Sender> ImageTool<Generator, Photos, Credits, S
             sender,
             context,
             budget,
+            generate_model: SEEDREAM_IMAGE_MODEL,
+            edit_model: SEEDREAM_IMAGE_MODEL,
         }
+    }
+
+    /// Sets `(generate_model, edit_model)` for this chat's image calls.
+    #[must_use]
+    pub const fn with_models(mut self, models: (ImageModel, ImageModel)) -> Self {
+        self.generate_model = models.0;
+        self.edit_model = models.1;
+        self
     }
 }
 
@@ -117,10 +154,10 @@ where
         if self.budget.spent() {
             return ToolExecutionResult::output(budget_spent_message(locale));
         }
-        let model = if ask.best {
-            BEST_IMAGE_MODEL
+        let model = if ask.edit_photo {
+            self.edit_model
         } else {
-            FAST_IMAGE_MODEL
+            self.generate_model
         };
         let source = if ask.edit_photo {
             match self.source_photo() {
@@ -243,22 +280,12 @@ where
         let held = self.credits.hold(USAGE_KIND, amount);
         match held {
             Ok(decision) if decision.authorized => None,
-            Ok(_) => Some(ToolExecutionResult::output(
-                match (locale, model == BEST_IMAGE_MODEL) {
-                    (Locale::Es, true) => {
-                        "no alcanzan los créditos para una imagen de la mejor calidad; probá con quality fast o cargá con /topup"
-                    }
-                    (Locale::En, true) => {
-                        "there are not enough credits for a best-quality picture; try quality fast or top up with /topup"
-                    }
-                    (Locale::Es, false) => {
-                        "no alcanzan los créditos para hacer la imagen; cargá con /topup"
-                    }
-                    (Locale::En, false) => {
-                        "there are not enough credits to make the picture; top up with /topup"
-                    }
-                },
-            )),
+            Ok(_) => Some(ToolExecutionResult::output(match locale {
+                Locale::Es => "no alcanzan los créditos para hacer la imagen; cargá con /topup",
+                Locale::En => {
+                    "there are not enough credits to make the picture; top up with /topup"
+                }
+            })),
             Err(error) => Some(ToolExecutionResult::with_diagnostics(
                 tool_output::failed(locale, TOOL),
                 vec![format!("{TOOL} credit hold failed: {error}")],
@@ -268,10 +295,10 @@ where
 }
 
 /// The picture's cost for the reply's settlement, in the shape of a chat
-/// round from OpenRouter. Without a reported cost, the reconciler reads it
-/// later from the generation id.
+/// round. Without a reported cost, the reconciler reads it later from
+/// OpenRouter's generation id. Venice has no such lookup.
 fn billing_segment(model: ImageModel, generated: &GeneratedImage) -> Value {
-    let mut metadata = Map::from_iter([("provider".to_owned(), json!("openrouter"))]);
+    let mut metadata = Map::from_iter([("provider".to_owned(), json!(model.provider))]);
     if generated.model != model.id {
         metadata.insert("requested_model".to_owned(), json!(model.id));
     }
@@ -281,14 +308,14 @@ fn billing_segment(model: ImageModel, generated: &GeneratedImage) -> Value {
     if let Some(provider) = &generated.upstream_provider {
         metadata.insert("upstream_provider".to_owned(), json!(provider));
     }
-    if generated.usage.is_empty() {
+    if generated.usage.is_empty() && model.provider == OPENROUTER_PROVIDER {
         metadata.insert("provider_usage_pending".to_owned(), json!(true));
     }
     json!({
         "kind": USAGE_KIND,
         "model": generated.model,
         "usage": generated.usage,
-        "source": "openrouter",
+        "source": model.provider,
         "metadata": metadata,
     })
 }
@@ -309,13 +336,11 @@ where
         match request {
             ExternalToolRequest::GenerateImage {
                 prompt,
-                best,
                 aspect_ratio,
                 edit_photo,
                 caption,
             } => self.generate(&ImageAsk {
                 prompt: &prompt,
-                best,
                 aspect_ratio: &aspect_ratio,
                 edit_photo,
                 caption: &caption,
@@ -336,6 +361,12 @@ mod tests {
     use bot_core::media_reply::MediaKind;
     use bot_core::telegram_actions::TelegramAction;
     use bot_core::telegram_input::{ChatId, MessageId};
+
+    use bot_core::provider_pricing::{
+        FLUX_IMAGE_MODEL, GPT_IMAGE_MODEL, VENICE_CHROMA_IMAGE_MODEL,
+        VENICE_QWEN_UNRESTRICTED_EDIT_MODEL, VENICE_SEEDREAM_EDIT_MODEL,
+        VENICE_SEEDREAM_IMAGE_MODEL,
+    };
 
     use super::*;
     use crate::conversation::ReserveDecision;
@@ -434,7 +465,7 @@ mod tests {
             }),
             text: text.to_owned(),
             generation_id: Some("gen-1".to_owned()),
-            model: FAST_IMAGE_MODEL.id.to_owned(),
+            model: SEEDREAM_IMAGE_MODEL.id.to_owned(),
             upstream_provider: Some("ByteDance".to_owned()),
             usage: Map::from_iter([("cost".to_owned(), json!(0.02))]),
         }
@@ -476,10 +507,9 @@ mod tests {
         tool(reply, (None, Ok(None)), Ok(true), locale)
     }
 
-    fn ask(best: bool, edit_photo: bool) -> ExternalToolRequest {
+    fn ask(edit_photo: bool) -> ExternalToolRequest {
         ExternalToolRequest::GenerateImage {
             prompt: "a red cube".to_owned(),
-            best,
             aspect_ratio: "16:9".to_owned(),
             edit_photo,
             caption: "Cube".to_owned(),
@@ -489,7 +519,7 @@ mod tests {
     #[test]
     fn a_new_picture_is_paid_for_made_and_sent_with_its_cost() {
         let mut tool = new_picture(Ok(made(Some(("image/webp", WEBP)), "")), Locale::En);
-        let result = tool.execute(ask(false, false), "call");
+        let result = tool.execute(ask(false), "call");
         assert_eq!(
             result.output,
             "Sent the image to the chat. People can see it: do not paste the link or describe it again unless asked"
@@ -553,8 +583,9 @@ mod tests {
             (Some("photo-1"), Ok(Some(JPEG.to_vec()))),
             Ok(true),
             Locale::Es,
-        );
-        let result = tool.execute(ask(true, true), "call");
+        )
+        .with_models((GPT_IMAGE_MODEL, GPT_IMAGE_MODEL));
+        let result = tool.execute(ask(true), "call");
         assert!(result.output.starts_with("Mandé la imagen al chat"));
         assert_eq!(
             result.billing_segment,
@@ -576,12 +607,98 @@ mod tests {
             tool.generator.asked.borrow()[0].3,
             Some(("image/jpeg".to_owned(), JPEG.to_vec()))
         );
-        assert_eq!(tool.generator.asked.borrow()[0].0, BEST_IMAGE_MODEL.id);
+        assert_eq!(tool.generator.asked.borrow()[0].0, GPT_IMAGE_MODEL.id);
         assert!(matches!(
             &tool.sender.sent[..],
             [TelegramAction::SendMedia { content_type, file_name, .. }]
                 if content_type == "image/png" && file_name == "image.png"
         ));
+    }
+
+    #[test]
+    fn each_chat_uses_its_configured_generate_and_edit_models() {
+        for (models, edit_photo, expected_model, held) in [
+            (
+                (VENICE_SEEDREAM_IMAGE_MODEL, VENICE_SEEDREAM_EDIT_MODEL),
+                false,
+                VENICE_SEEDREAM_IMAGE_MODEL,
+                600,
+            ),
+            (
+                (VENICE_SEEDREAM_IMAGE_MODEL, VENICE_SEEDREAM_EDIT_MODEL),
+                true,
+                VENICE_SEEDREAM_EDIT_MODEL,
+                840,
+            ),
+            (
+                (
+                    VENICE_CHROMA_IMAGE_MODEL,
+                    VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                ),
+                false,
+                VENICE_CHROMA_IMAGE_MODEL,
+                200,
+            ),
+            (
+                (
+                    VENICE_CHROMA_IMAGE_MODEL,
+                    VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                ),
+                true,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                800,
+            ),
+            (
+                (FLUX_IMAGE_MODEL, FLUX_IMAGE_MODEL),
+                false,
+                FLUX_IMAGE_MODEL,
+                2_000,
+            ),
+            (
+                (FLUX_IMAGE_MODEL, FLUX_IMAGE_MODEL),
+                true,
+                FLUX_IMAGE_MODEL,
+                2_000,
+            ),
+        ] {
+            let mut tool = tool(
+                Ok(made(Some(("image/jpeg", JPEG)), "")),
+                (Some("photo-1"), Ok(Some(JPEG.to_vec()))),
+                Ok(true),
+                Locale::En,
+            )
+            .with_models(models);
+            let segment = tool
+                .execute(ask(edit_photo), "call")
+                .billing_segment
+                .unwrap_or_default();
+            assert_eq!(tool.generator.asked.borrow()[0].0, expected_model.id);
+            assert_eq!(tool.credits.held, [("image_generation".to_owned(), held)]);
+            assert_eq!(segment["source"], expected_model.provider);
+            assert_eq!(segment["metadata"]["provider"], expected_model.provider);
+            assert_eq!(tool.sender.sent.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_venice_call_without_a_cost_waits_for_no_lookup() {
+        let mut generated = made(None, "");
+        generated.model = VENICE_SEEDREAM_IMAGE_MODEL.id.to_owned();
+        generated.upstream_provider = None;
+        generated.usage = Map::new();
+        let result = new_picture(Ok(generated), Locale::En)
+            .with_models((VENICE_SEEDREAM_IMAGE_MODEL, VENICE_SEEDREAM_EDIT_MODEL))
+            .execute(ask(false), "call");
+        assert_eq!(
+            result.billing_segment,
+            Some(json!({
+                "kind": "image_generation",
+                "model": "seedream-v5-5",
+                "usage": {},
+                "source": "venice",
+                "metadata": {"provider": "venice", "provider_generation_id": "gen-1"},
+            }))
+        );
     }
 
     #[test]
@@ -624,7 +741,7 @@ mod tests {
                     Ok(true),
                     locale,
                 );
-                let result = tool.execute(ask(false, true), "call");
+                let result = tool.execute(ask(true), "call");
                 assert_eq!(result.output, expected);
                 assert_eq!(result.diagnostics.len(), usize::from(logged));
                 assert!(tool.credits.held.is_empty());
@@ -639,33 +756,21 @@ mod tests {
         let cases = [
             (
                 Locale::En,
-                true,
-                "there are not enough credits for a best-quality picture; try quality fast or top up with /topup",
-            ),
-            (
-                Locale::Es,
-                true,
-                "no alcanzan los créditos para una imagen de la mejor calidad; probá con quality fast o cargá con /topup",
-            ),
-            (
-                Locale::En,
-                false,
                 "there are not enough credits to make the picture; top up with /topup",
             ),
             (
                 Locale::Es,
-                false,
                 "no alcanzan los créditos para hacer la imagen; cargá con /topup",
             ),
         ];
-        for (locale, best, expected) in cases {
+        for (locale, expected) in cases {
             let mut tool = tool(
                 Ok(made(Some(("image/webp", WEBP)), "")),
                 (None, Ok(None)),
                 Ok(false),
                 locale,
             );
-            assert_eq!(tool.execute(ask(best, false), "call").output, expected);
+            assert_eq!(tool.execute(ask(false), "call").output, expected);
             assert!(tool.generator.asked.borrow().is_empty());
         }
 
@@ -675,7 +780,7 @@ mod tests {
             Err("database down".to_owned()),
             Locale::En,
         );
-        let result = broken.execute(ask(false, false), "call");
+        let result = broken.execute(ask(false), "call");
         assert_eq!(result.output, "tool 'generate_image' failed");
         assert_eq!(
             result.diagnostics,
@@ -685,9 +790,9 @@ mod tests {
 
         let mut tool = new_picture(Ok(made(Some(("image/webp", WEBP)), "")), Locale::En);
         for _ in 0..crate::media_tools::MAX_MEDIA_PER_REPLY {
-            tool.execute(ask(false, false), "call");
+            tool.execute(ask(false), "call");
         }
-        let result = tool.execute(ask(false, false), "call");
+        let result = tool.execute(ask(false), "call");
         assert_eq!(
             result.output,
             "already sent 10 files in this reply; no more can be sent"
@@ -719,7 +824,7 @@ mod tests {
             (Locale::Es, reset, "no pude hacer la imagen"),
         ];
         for (locale, error, expected) in failures {
-            let result = new_picture(Err(error), locale).execute(ask(false, false), "call");
+            let result = new_picture(Err(error), locale).execute(ask(false), "call");
             assert_eq!(result.output, expected);
             assert_eq!(result.billing_segment, None);
             assert!(
@@ -736,7 +841,7 @@ mod tests {
         ];
         for (locale, text, expected) in declines {
             let mut tool = new_picture(Ok(made(None, text)), locale);
-            let result = tool.execute(ask(false, false), "call");
+            let result = tool.execute(ask(false), "call");
             assert_eq!(result.output, expected);
             // The call can still cost money, so the reply pays for it.
             assert!(result.billing_segment.is_some());
@@ -744,7 +849,7 @@ mod tests {
         }
 
         let mut page = new_picture(Ok(made(Some(("text/html", b"<html>")), "")), Locale::En);
-        let result = page.execute(ask(false, false), "call");
+        let result = page.execute(ask(false), "call");
         assert!(result.output.starts_with("that link is a web page"));
         assert!(result.billing_segment.is_some());
         assert!(page.sender.sent.is_empty());
@@ -754,7 +859,7 @@ mod tests {
             status_code: Some(403),
             description: "bot was blocked".to_owned(),
         }));
-        let result = unsent.execute(ask(false, false), "call");
+        let result = unsent.execute(ask(false), "call");
         assert_eq!(
             result.output,
             "Telegram did not accept the file: bot was blocked"
@@ -779,32 +884,75 @@ mod tests {
             self.0.borrow_mut().push(request.clone());
             Ok(HttpResponse {
                 status_code: 200,
-                body: r#"{"choices":[{"message":{"images":[{"image_url":{"url":"data:image/png;base64,iVBORw=="}}]}}]}"#.to_owned(),
+                body: r#"{"images":["/9j/4A=="],"choices":[{"message":{"images":[{"image_url":{"url":"data:image/png;base64,iVBORw=="}}]}}]}"#.to_owned(),
                 headers: BTreeMap::new(),
             })
         }
     }
 
     #[test]
-    fn the_openrouter_generator_posts_with_its_key_to_its_base_url() -> TestResult {
-        let generator = OpenRouterImageGenerator::new(
-            Transport(RefCell::new(Vec::new())),
-            "key",
-            "https://openrouter.test/api/v1",
-        );
-        let image = generator.generate(&ImageRequest {
-            model: FAST_IMAGE_MODEL,
+    fn each_provider_gets_its_own_models_and_key() -> TestResult {
+        let venice = VeniceOptions {
+            api_key: "venice-key".to_owned(),
+            base_url: "https://venice.test/api/v1".to_owned(),
+        };
+        let generator = |venice| {
+            ProviderImageGenerator::new(
+                Transport(RefCell::new(Vec::new())),
+                "key",
+                "https://openrouter.test/api/v1",
+                venice,
+            )
+        };
+        let request = |model, source| ImageRequest {
+            model,
             prompt: "a red cube",
             aspect_ratio: "1:1",
-            source: None,
-        })?;
-        assert!(image.picture.is_some());
-        let sent = generator.transport.0.borrow();
+            source,
+        };
+        let source = SourceImage {
+            content_type: "image/jpeg",
+            bytes: JPEG,
+        };
+        for (model, source, url, key) in [
+            (
+                SEEDREAM_IMAGE_MODEL,
+                None,
+                "https://openrouter.test/api/v1/chat/completions",
+                "key",
+            ),
+            (
+                VENICE_SEEDREAM_IMAGE_MODEL,
+                None,
+                "https://venice.test/api/v1/image/generate",
+                "venice-key",
+            ),
+            (
+                VENICE_SEEDREAM_EDIT_MODEL,
+                Some(source),
+                "https://venice.test/api/v1/image/edit",
+                "venice-key",
+            ),
+        ] {
+            let generator = generator(Some(&venice));
+            let image = generator.generate(&request(model, source))?;
+            assert!(image.picture.is_some());
+            let sent = generator.transport.0.borrow();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].url, url);
+            assert_eq!(sent[0].bearer_token, key);
+        }
+
+        let keyless = generator(None);
         assert_eq!(
-            sent[0].url,
-            "https://openrouter.test/api/v1/chat/completions"
+            keyless.generate(&request(VENICE_SEEDREAM_IMAGE_MODEL, None)),
+            Err(OpenRouterChatError::MissingApiKey)
         );
-        assert_eq!(sent[0].bearer_token, "key");
+        assert_eq!(
+            keyless.generate(&request(VENICE_SEEDREAM_EDIT_MODEL, Some(source))),
+            Err(OpenRouterChatError::MissingApiKey)
+        );
+        assert!(keyless.transport.0.borrow().is_empty());
         Ok(())
     }
 }

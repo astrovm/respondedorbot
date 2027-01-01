@@ -11,7 +11,8 @@ use bot_adapters::media_provider::{
     transcribe_audio_openrouter_with,
 };
 use bot_adapters::openrouter_chat::{
-    OpenRouterChatError, OpenRouterPricingCache, OpenRouterTransport, ReqwestOpenRouterTransport,
+    ChatGateway, OpenRouterChatError, OpenRouterPricingCache, OpenRouterTransport,
+    ReqwestOpenRouterTransport,
 };
 use bot_adapters::redis_connection::RedisEndpoint;
 use bot_adapters::redis_media_cache::{cache_media, get_cached_media};
@@ -19,6 +20,7 @@ use bot_adapters::telegram_http::{
     TELEGRAM_FILE_MAX_BYTES, TelegramFileOutcome, TelegramFileTransport, TelegramHttpOutcome,
     TelegramTransport, download_file_with, request_with,
 };
+use bot_core::chat_model::ChatModel;
 use serde_json::{Value, json};
 
 use crate::error_text;
@@ -26,6 +28,7 @@ use crate::media::{
     MediaCache, MediaFileSource, MediaProcessor, PreparedAudio, PreparedImage,
     TranscriptionProvider, VisionProvider,
 };
+use crate::venice::VeniceOptions;
 
 const MEDIA_CACHE_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
 const TELEGRAM_FILE_TIMEOUT_SECONDS: u64 = 30;
@@ -609,6 +612,7 @@ impl MediaProcessor for FfmpegMediaProcessor {
 
 pub struct OpenRouterVisionProvider<Transport> {
     transport: Transport,
+    gateway: ChatGateway,
     api_key: String,
     base_url: String,
     model: String,
@@ -627,11 +631,27 @@ impl<Transport> OpenRouterVisionProvider<Transport> {
     ) -> Self {
         Self {
             transport,
+            gateway: ChatGateway::OpenRouter,
             api_key: api_key.to_owned(),
             base_url: base_url.to_owned(),
             model: model.to_owned(),
             max_tokens,
             pricing: None,
+        }
+    }
+
+    /// Describes images with the uncensored model.
+    #[must_use]
+    pub fn venice(transport: Transport, options: &VeniceOptions, max_tokens: u64) -> Self {
+        Self {
+            gateway: ChatGateway::Venice,
+            ..Self::new(
+                transport,
+                &options.api_key,
+                &options.base_url,
+                ChatModel::Uncensored.id(),
+                max_tokens,
+            )
         }
     }
 
@@ -641,6 +661,7 @@ impl<Transport> OpenRouterVisionProvider<Transport> {
         self
     }
 }
+
 impl<Transport: OpenRouterTransport> VisionProvider for OpenRouterVisionProvider<Transport> {
     fn describe(
         &mut self,
@@ -662,6 +683,7 @@ impl<Transport: OpenRouterTransport> VisionProvider for OpenRouterVisionProvider
         describe_image_with(
             &self.transport,
             VisionRequest {
+                gateway: self.gateway,
                 api_key: &self.api_key,
                 base_url: &self.base_url,
                 model: &self.model,
@@ -1247,6 +1269,39 @@ mod tests {
                 "synthetic-file"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn uncensored_descriptions_come_from_venice() -> TestResult {
+        let mut provider = OpenRouterVisionProvider::venice(
+            VisionTransport {
+                requests: RefCell::new(Vec::new()),
+                responses: RefCell::new(vec![Ok(vision_response("synthetic description"))]),
+            },
+            &VeniceOptions {
+                api_key: "synthetic-venice-key".to_owned(),
+                base_url: "https://venice.test/api/v1".to_owned(),
+            },
+            321,
+        );
+        let image = PreparedImage {
+            bytes: vec![1, 2, 3],
+            mime: "image/png".to_owned(),
+        };
+        let result = provider
+            .describe(&image, "describe", "synthetic-file")?
+            .ok_or("no description")?;
+        assert_eq!(result.billing_segment["source"], "venice");
+        let requests = provider.transport.requests.borrow();
+        assert_eq!(
+            requests[0].url,
+            "https://venice.test/api/v1/chat/completions"
+        );
+        assert_eq!(requests[0].bearer_token, "synthetic-venice-key");
+        let payload = serde_json::from_str::<Value>(&requests[0].body)?;
+        assert_eq!(payload["model"], ChatModel::Uncensored.id());
+        assert_eq!(payload["max_tokens"], 321);
         Ok(())
     }
 

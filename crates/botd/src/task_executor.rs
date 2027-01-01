@@ -5,6 +5,7 @@ use bot_core::ai_response_cleanup::{
     clean_duplicate_response, remove_gordo_prefix, strip_markdown_formatting,
 };
 use bot_core::chat_model::ChatModel;
+use bot_core::image_model::ChatModels;
 use bot_core::locale::Locale;
 use bot_core::polls::PollRequest;
 use bot_core::scheduled_tasks::{MISFIRE_GRACE_SECONDS, ScheduledTask};
@@ -68,7 +69,7 @@ pub trait TaskAiProvider {
         messages: &[TaskPromptMessage],
         task: &ScheduledTask,
         execution_id: &str,
-        model: ChatModel,
+        models: ChatModels,
     ) -> Result<TaskProviderReply, TaskProviderFailure<Self::Error>>;
 }
 
@@ -511,15 +512,15 @@ where
 
         // Read once: the hold, the tools and every retry use the same model.
         // A failed read stops the run, as another model means another provider.
-        let model = self
+        let models = self
             .chat_models
             .as_ref()
-            .map_or(Ok(ChatModel::Standard), |models| models(chat_id))
+            .map_or(Ok(ChatModels::default()), |models| models(chat_id))
             .map_err(|message| NativeTaskExecutorError::Settings { message })?;
         let mut messages = build_task_messages(&task.text, &task.locale);
         match self
             .billing
-            .reserve(task, execution_id, &messages, model)
+            .reserve(task, execution_id, &messages, models.chat)
             .map_err(|error| Self::billing_error("reserve", error))?
         {
             TaskReserveOutcome::Authorized => {}
@@ -536,7 +537,10 @@ where
         let mut empty_retries = 0_usize;
         let mut segments = Vec::new();
         loop {
-            let reply = match self.provider.complete(&messages, task, execution_id, model) {
+            let reply = match self
+                .provider
+                .complete(&messages, task, execution_id, models)
+            {
                 Ok(reply) => reply,
                 Err(error) => {
                     let message = error.to_string();
@@ -789,6 +793,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use bot_core::chat_model::ChatModel;
+    use bot_core::image_model::ChatModels;
     use bot_core::polls::PollRequest;
 
     use super::{
@@ -815,9 +820,9 @@ mod tests {
             messages: &[TaskPromptMessage],
             _task: &ScheduledTask,
             execution_id: &str,
-            model: ChatModel,
+            models: ChatModels,
         ) -> Result<TaskProviderReply, TaskProviderFailure<Self::Error>> {
-            self.models.push(model);
+            self.models.push(models.chat);
             self.prompts.push(messages.to_vec());
             self.execution_ids.push(execution_id.to_owned());
             self.replies.pop_front().unwrap_or(Ok(TaskProviderReply {
@@ -1091,8 +1096,8 @@ mod tests {
             ..Provider::default()
         };
         let reads = std::sync::Mutex::new(VecDeque::from([
-            Ok(ChatModel::Uncensored),
-            Ok(ChatModel::Standard),
+            Ok(ChatModels::from_chat(ChatModel::Uncensored)),
+            Ok(ChatModels::from_chat(ChatModel::Standard)),
         ]));
         let mut executor = executor(provider, Billing::default(), Messenger::default())
             .with_chat_models(Box::new(move |chat_id| {

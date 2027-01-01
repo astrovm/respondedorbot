@@ -132,7 +132,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
-    use bot_core::provider_pricing::{BEST_IMAGE_MODEL, FAST_IMAGE_MODEL};
+    use bot_core::provider_pricing::{GPT_IMAGE_MODEL, SEEDREAM_IMAGE_MODEL};
 
     use super::*;
     use crate::openrouter_chat::HttpResponse;
@@ -164,7 +164,7 @@ mod tests {
 
     fn request(source: Option<SourceImage<'_>>) -> ImageRequest<'_> {
         ImageRequest {
-            model: FAST_IMAGE_MODEL,
+            model: SEEDREAM_IMAGE_MODEL,
             prompt: "a red cube on a white table",
             aspect_ratio: "16:9",
             source,
@@ -252,7 +252,7 @@ mod tests {
             "key",
             "https://openrouter.test/api/v1",
             &ImageRequest {
-                model: BEST_IMAGE_MODEL,
+                model: GPT_IMAGE_MODEL,
                 ..request(Some(source))
             },
         )?;

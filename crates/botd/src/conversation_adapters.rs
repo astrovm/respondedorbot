@@ -1281,6 +1281,7 @@ mod tests {
             creditless_limit: crate::ai_dispatch::CreditlessLimit::Group(10),
             group_pays_first: false,
             chat_model: ChatModel::Standard,
+            image_models: bot_core::image_model::SelectedImageModels::default(),
             timestamp: 1_700_000_000 + message_id,
             spontaneous: false,
             link_context: None,

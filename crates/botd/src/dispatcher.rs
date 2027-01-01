@@ -53,6 +53,7 @@ use bot_core::group_charges::{
     GROUP_CHARGES_LIMIT, GroupChargesPlan, GroupSpender, classify_group_charges_command,
     group_charges_failed, plan_group_charges_command, render_group_charges,
 };
+use bot_core::image_model::SelectedImageModels;
 use bot_core::language_command::{LanguageCommandPlan, plan_language_command};
 use bot_core::lightning_topup::{
     LightningCallback, LightningInvoice, lightning_invoice_failed, lightning_invoice_message,
@@ -5211,10 +5212,13 @@ where
             return Ok(DispatchOutcome::Handled);
         }
         let (outcome, mut config) = plan_config_callback(&context.data, &current_config);
-        // An older menu can still show the uncensored model after the bot
-        // stops offering it. The standard one always works.
+        // An older menu can still show the uncensored models after the bot
+        // stops offering them. The standard ones always work.
         if self.chat_model(&config) != config.ai_model {
             config.ai_model = current_config.ai_model;
+        }
+        if !self.uncensored_model {
+            config.uncensored_image_model = current_config.uncensored_image_model;
         }
         let (changed, diagnostic) = match outcome {
             ConfigCallbackOutcome::Render {
@@ -6063,6 +6067,10 @@ where
             creditless_limit,
             group_pays_first: config.group_pays_first,
             chat_model: self.chat_model(config),
+            image_models: SelectedImageModels {
+                standard: config.image_model,
+                uncensored: config.uncensored_image_model,
+            },
             timestamp,
             spontaneous,
             link_context: None,
@@ -6288,6 +6296,10 @@ where
             creditless_limit,
             group_pays_first: config.group_pays_first,
             chat_model,
+            image_models: SelectedImageModels {
+                standard: config.image_model,
+                uncensored: config.uncensored_image_model,
+            },
             timestamp,
             spontaneous: false,
             link_context: None,
@@ -6450,6 +6462,10 @@ where
             creditless_limit,
             group_pays_first: config.group_pays_first,
             chat_model: self.chat_model(config),
+            image_models: SelectedImageModels {
+                standard: config.image_model,
+                uncensored: config.uncensored_image_model,
+            },
             timestamp,
             spontaneous: false,
             link_context: None,
@@ -6826,7 +6842,7 @@ where
             LanguageCommandPlan::Action {
                 action,
                 updated_config,
-            } => (StatelessCommandPlan::Action(action), updated_config),
+            } => (StatelessCommandPlan::Action(*action), updated_config),
             // Group language commands are settings commands, which the admin
             // check above either rejects or unlocks, so the planner never
             // asks for group authorization here.
@@ -12240,7 +12256,7 @@ mod tests {
                 .reply_markup
                 .as_ref()
                 .map(|markup| markup.inline_keyboard.len()),
-            Some(6)
+            Some(7)
         );
         assert_eq!(dispatcher.state.incoming.len(), 1);
         assert_eq!(dispatcher.state.outgoing.len(), 1);
@@ -12288,7 +12304,7 @@ mod tests {
                 .reply_markup
                 .as_ref()
                 .map(|markup| markup.inline_keyboard.len()),
-            Some(11)
+            Some(12)
         );
         assert_eq!(dispatcher.state.incoming.len(), 1);
         assert_eq!(dispatcher.state.outgoing.len(), 1);
@@ -12368,6 +12384,46 @@ mod tests {
         );
         let page = format!("{:?}", dispatcher.actions.0.first());
         assert!(page.contains("✓ Sin censura"), "{page}");
+
+        // Choosing an image model saves it and marks it on the image page.
+        assert_eq!(
+            dispatcher.dispatch(callback_update(
+                "cfg:image:uncensored:chroma",
+                "private",
+                Some("es")
+            )),
+            Ok(DispatchOutcome::Handled)
+        );
+        assert_eq!(
+            dispatcher
+                .config
+                .value
+                .as_ref()
+                .map(|config| config.uncensored_image_model),
+            Ok(bot_core::image_model::UncensoredImageModel::Chroma)
+        );
+        let image_page = format!("{:?}", dispatcher.actions.0.get(2));
+        assert!(image_page.contains("✓ Chroma"), "{image_page}");
+
+        // Without Venice available, stale uncensored image buttons cannot
+        // overwrite the stored uncensored image model.
+        let mut standard_only = model_dispatcher(ChatModel::Standard, false);
+        assert_eq!(
+            standard_only.dispatch(callback_update(
+                "cfg:image:uncensored:chroma",
+                "private",
+                Some("es")
+            )),
+            Ok(DispatchOutcome::Handled)
+        );
+        assert_eq!(
+            standard_only
+                .config
+                .value
+                .as_ref()
+                .map(|config| config.uncensored_image_model),
+            Ok(bot_core::image_model::UncensoredImageModel::Seedream)
+        );
     }
 
     #[test]
@@ -12485,7 +12541,7 @@ mod tests {
         assert!(matches!(
             dispatcher.actions.0.first(),
             Some(TelegramAction::EditMessage { reply_markup: Some(markup), .. })
-                if markup.inline_keyboard.len() == 6
+                if markup.inline_keyboard.len() == 7
         ));
         assert!(matches!(
             dispatcher.actions.0.get(1),

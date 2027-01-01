@@ -17,6 +17,7 @@ use bot_core::ai_reserve::{
 use bot_core::ai_usage::stable_provider_segment_id;
 use bot_core::chat_model::ChatModel;
 use bot_core::credit_units::{CreditUnits, display_credit_units};
+use bot_core::image_model::ChatModels;
 use bot_core::locale::{Locale, format_date};
 use bot_core::polls::PollRequest;
 #[cfg(test)]
@@ -59,11 +60,11 @@ pub const FINISH_TASK_TOOL: &str = "finish_task";
 /// reply gets, except `web_search` and `create_poll`: the task runs those
 /// itself, so it can bill the searches and deliver the poll after billing.
 pub trait TaskToolFactory: Send {
-    /// Builds the tools for a run that uses `model`.
+    /// Builds the tools for a run that uses `models`.
     fn create(
         &mut self,
         task: &ScheduledTask,
-        model: ChatModel,
+        models: ChatModels,
         execution_id: &str,
     ) -> Result<Box<dyn crate::chat_tool_loop::NativeToolRuntime>, String>;
 
@@ -326,10 +327,10 @@ impl<Transport: OpenRouterTransport> TaskAiProvider for OpenRouterTaskProvider<T
         messages: &[TaskPromptMessage],
         task: &ScheduledTask,
         execution_id: &str,
-        model: ChatModel,
+        models: ChatModels,
     ) -> Result<TaskProviderReply, TaskProviderFailure<Self::Error>> {
         let trace_id = operation_id(execution_id);
-        let endpoint = self.endpoint(model).clone();
+        let endpoint = self.endpoint(models.chat).clone();
         let (mut tools, replay) = self.tools.as_mut().map_or((None, false), |factory| {
             // A failed check counts as a retry: the run may then skip a
             // picture, but it never posts one twice.
@@ -341,7 +342,7 @@ impl<Transport: OpenRouterTransport> TaskAiProvider for OpenRouterTaskProvider<T
                 true
             });
             let tools = factory
-                .create(task, model, execution_id)
+                .create(task, models, execution_id)
                 .map_err(|error| {
                     eprintln!(
                         "scheduled task {} tools unavailable: {error}",
@@ -1236,6 +1237,7 @@ mod tests {
         HttpRequest, HttpResponse, OpenRouterChatError, OpenRouterPricingCache, OpenRouterTransport,
     };
     use bot_core::chat_model::ChatModel;
+    use bot_core::image_model::ChatModels;
     use bot_core::locale::Locale;
     use bot_core::polls::PollRequest;
     use bot_core::scheduled_tasks::{ScheduledTask, TaskId, TaskSchedule};
@@ -1371,7 +1373,7 @@ mod tests {
             ],
             &task("en"),
             "task123:1000",
-            ChatModel::Standard,
+            ChatModels::from_chat(ChatModel::Standard),
         );
         let Ok(reply) = reply else { panic!() };
         assert_eq!(reply.text, "synthetic answer");
@@ -1450,7 +1452,7 @@ mod tests {
             &prompt(),
             &task("en"),
             "task123:1000",
-            ChatModel::Uncensored,
+            ChatModels::from_chat(ChatModel::Uncensored),
         );
         let Ok(reply) = reply else { panic!() };
         assert_eq!(reply.billing_segments[0]["source"], "venice");
@@ -1458,11 +1460,21 @@ mod tests {
 
         assert!(
             provider
-                .complete(&prompt(), &task("en"), "task123:1001", ChatModel::Standard)
+                .complete(
+                    &prompt(),
+                    &task("en"),
+                    "task123:1001",
+                    ChatModels::from_chat(ChatModel::Standard)
+                )
                 .is_err()
         );
         provider.pricing = None;
-        let reply = provider.complete(&prompt(), &task("en"), "task123:1002", ChatModel::Standard);
+        let reply = provider.complete(
+            &prompt(),
+            &task("en"),
+            "task123:1002",
+            ChatModels::from_chat(ChatModel::Standard),
+        );
         let Ok(reply) = reply else { panic!() };
         assert_eq!(reply.billing_segments[0]["source"], "openrouter");
         assert_eq!(
@@ -1535,7 +1547,7 @@ mod tests {
             &prompt(),
             &task("en"),
             "task123:1000",
-            ChatModel::Uncensored,
+            ChatModels::from_chat(ChatModel::Uncensored),
         );
         let Ok(reply) = reply else { panic!() };
         assert_eq!(reply.text, "synthetic answer");
@@ -1626,7 +1638,7 @@ mod tests {
                 }],
                 &task("en"),
                 "task123:1000",
-                ChatModel::Standard,
+                ChatModels::from_chat(ChatModel::Standard),
             )
             .err();
         let Some(failure) = failure else { panic!() };
@@ -1696,7 +1708,7 @@ mod tests {
             }],
             &task("en"),
             "task123:1000",
-            ChatModel::Standard,
+            ChatModels::from_chat(ChatModel::Standard),
         );
         let Ok(reply) = reply else { panic!() };
 
@@ -1768,7 +1780,7 @@ mod tests {
                 }],
                 &task("en"),
                 "task123:1000",
-                ChatModel::Standard,
+                ChatModels::from_chat(ChatModel::Standard),
             )
             .err();
         let Some(failure) = failure else { panic!() };
@@ -2331,7 +2343,7 @@ mod tests {
             }],
             &task("es"),
             "task123:1000",
-            ChatModel::Standard,
+            ChatModels::from_chat(ChatModel::Standard),
         );
         let Ok(reply) = reply else { panic!() };
 
@@ -2451,10 +2463,13 @@ mod tests {
         fn create(
             &mut self,
             _task: &ScheduledTask,
-            model: ChatModel,
+            models: ChatModels,
             _execution_id: &str,
         ) -> Result<Box<dyn crate::chat_tool_loop::NativeToolRuntime>, String> {
-            let _pushed = self.models.lock().map(|mut models| models.push(model));
+            let _pushed = self
+                .models
+                .lock()
+                .map(|mut recorded| recorded.push(models.chat));
             self.tools.clone()?;
             Ok(Box::new(SharedTools))
         }
@@ -2555,7 +2570,12 @@ mod tests {
             role: "user",
             content: "reportá polymarket hasta que haya resultado".to_owned(),
         }];
-        let reply = provider.complete(&prompt, &recurring, "task123:1000", ChatModel::Standard);
+        let reply = provider.complete(
+            &prompt,
+            &recurring,
+            "task123:1000",
+            ChatModels::from_chat(ChatModel::Standard),
+        );
         let Ok(reply) = reply else { panic!() };
         assert_eq!(reply.text, "lula 99%");
         assert!(reply.finish);
@@ -2608,7 +2628,12 @@ mod tests {
             role: "user",
             content: "do it".to_owned(),
         }];
-        let reply = provider.complete(&prompt, &task("en"), "task123:1000", ChatModel::Standard);
+        let reply = provider.complete(
+            &prompt,
+            &task("en"),
+            "task123:1000",
+            ChatModels::from_chat(ChatModel::Standard),
+        );
         let Ok(reply) = reply else { panic!() };
         assert!(!reply.finish);
         let requests = provider.transport.requests.borrow();
@@ -2662,7 +2687,12 @@ mod tests {
         let factory = Factory::new(Ok(()));
         let marks = Arc::clone(&factory.marks);
         let mut provider = acting_provider(factory);
-        let reply = provider.complete(&prompt(), &task("es"), "task123:1000", ChatModel::Standard);
+        let reply = provider.complete(
+            &prompt(),
+            &task("es"),
+            "task123:1000",
+            ChatModels::from_chat(ChatModel::Standard),
+        );
         let Ok(reply) = reply else { panic!() };
         assert!(reply.acted);
         assert_eq!(
@@ -2709,7 +2739,7 @@ mod tests {
                 &prompt(),
                 &task(locale),
                 "task123:1000",
-                ChatModel::Standard,
+                ChatModels::from_chat(ChatModel::Standard),
             );
             let Ok(reply) = reply else { panic!() };
             assert!(!reply.acted);
@@ -2734,7 +2764,12 @@ mod tests {
             ..Factory::new(Ok(()))
         };
         let mut provider = acting_provider(factory);
-        let reply = provider.complete(&prompt(), &task("en"), "task123:1000", ChatModel::Standard);
+        let reply = provider.complete(
+            &prompt(),
+            &task("en"),
+            "task123:1000",
+            ChatModels::from_chat(ChatModel::Standard),
+        );
         let Ok(reply) = reply else { panic!() };
         assert!(!reply.acted);
         let requests = provider.transport.requests.borrow();
@@ -3061,7 +3096,12 @@ mod tests {
                 "persona",
             );
             let reply = provider
-                .complete(&[], &task(locale), "task123:1000", ChatModel::Standard)
+                .complete(
+                    &[],
+                    &task(locale),
+                    "task123:1000",
+                    ChatModels::from_chat(ChatModel::Standard),
+                )
                 .expect("poll reply");
             assert_eq!(reply.text, "A fictional dilemma");
             assert_eq!(reply.billing_segments.len(), 1);
@@ -3104,7 +3144,12 @@ mod tests {
             "persona",
         );
         let reply = provider
-            .complete(&[], &task("en"), "task123:1000", ChatModel::Standard)
+            .complete(
+                &[],
+                &task("en"),
+                "task123:1000",
+                ChatModels::from_chat(ChatModel::Standard),
+            )
             .expect("repaired poll");
         assert!(reply.text.is_empty());
         assert!(reply.poll.is_some());
@@ -3154,7 +3199,12 @@ mod tests {
             "persona",
         );
         let reply = provider
-            .complete(&[], &task("en"), "task123:1000", ChatModel::Standard)
+            .complete(
+                &[],
+                &task("en"),
+                "task123:1000",
+                ChatModels::from_chat(ChatModel::Standard),
+            )
             .expect("the answer round replies in text");
         assert_eq!(reply.text, "Could not build a valid poll.");
         assert!(reply.poll.is_none());
@@ -3191,7 +3241,12 @@ mod tests {
             "persona",
         );
         let reply = provider
-            .complete(&[], &task("es"), "task123:1000", ChatModel::Standard)
+            .complete(
+                &[],
+                &task("es"),
+                "task123:1000",
+                ChatModels::from_chat(ChatModel::Standard),
+            )
             .expect("the answer round replies");
         assert_eq!(reply.text, "Partial report");
         assert_eq!(reply.billing_segments.len(), rounds + 1);
@@ -3233,7 +3288,12 @@ mod tests {
             "persona",
         );
         let reply = provider
-            .complete(&[], &task("en"), "task123:1000", ChatModel::Standard)
+            .complete(
+                &[],
+                &task("en"),
+                "task123:1000",
+                ChatModels::from_chat(ChatModel::Standard),
+            )
             .expect("the answer round ends the loop");
         assert!(reply.text.is_empty());
         assert!(reply.poll.is_none());
@@ -3261,7 +3321,12 @@ mod tests {
             "persona",
         );
         let failure = provider
-            .complete(&[], &task("en"), "task123:1000", ChatModel::Standard)
+            .complete(
+                &[],
+                &task("en"),
+                "task123:1000",
+                ChatModels::from_chat(ChatModel::Standard),
+            )
             .expect_err("the answer round has no response");
         assert_eq!(
             failure.source,

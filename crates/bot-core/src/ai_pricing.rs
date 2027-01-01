@@ -907,6 +907,27 @@ mod tests {
     }
 
     #[test]
+    fn a_venice_picture_costs_its_published_price_and_a_missing_one_nothing()
+    -> Result<(), AiPricingError> {
+        for (usage, exact, units) in [
+            (json!({"cost": "0.030000"}), "30000.000000", 600),
+            (json!({}), "0.000000", 0),
+        ] {
+            let output = calculate_billing_for_segments(&json!([{
+                "kind": "image_generation",
+                "model": "seedream-v5-5",
+                "usage": usage,
+                "source": "venice",
+                "metadata": {"provider": "venice"}
+            }]))?;
+            assert_eq!(output["raw_usd_micros_exact"], exact);
+            assert_eq!(output["charged_credit_units"], units);
+            assert_eq!(output["pricing_complete"], true);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn preserves_legacy_groq_transcription_pricing_for_historical_segments()
     -> Result<(), AiPricingError> {
         let output = calculate_billing_for_segments(&json!([

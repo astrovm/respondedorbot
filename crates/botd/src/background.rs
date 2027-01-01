@@ -154,9 +154,9 @@ fn compaction_worker(
     production_compaction_worker(
         options.redis_endpoint,
         options.database_url,
-        options.openrouter_api_key,
-        options.openrouter_base_url,
+        (options.openrouter_api_key, options.openrouter_base_url),
         Arc::clone(&options.openrouter_pricing),
+        options.venice.as_ref(),
         options.system_prompt,
         options.owner_token,
     )
