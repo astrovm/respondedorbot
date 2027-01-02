@@ -160,6 +160,18 @@ where
         } else {
             self.generate_model
         };
+        if ask.prompt.chars().count() > model.max_prompt_chars {
+            return ToolExecutionResult::output(match locale {
+                Locale::Es => format!(
+                    "la descripción para {} puede tener hasta {} caracteres",
+                    model.id, model.max_prompt_chars
+                ),
+                Locale::En => format!(
+                    "the prompt for {} can have at most {} characters",
+                    model.id, model.max_prompt_chars
+                ),
+            });
+        }
         let source = if ask.edit_photo {
             match self.source_photo() {
                 Ok(source) => Some(source),
@@ -1159,6 +1171,105 @@ mod tests {
                     .and_then(|s| s.get("usage")),
                 Some(&json!({}))
             );
+        }
+    }
+
+    #[test]
+    fn prompts_past_the_selected_models_limit_are_rejected_without_holding_credits() {
+        for (locale, expected) in [
+            (
+                Locale::En,
+                "the prompt for lustify-v8 can have at most 1500 characters",
+            ),
+            (
+                Locale::Es,
+                "la descripción para lustify-v8 puede tener hasta 1500 caracteres",
+            ),
+        ] {
+            let mut image_tool = new_picture(Ok(made(Some(("image/webp", WEBP)), "")), locale)
+                .with_models((
+                    VENICE_LUSTIFY_IMAGE_MODEL,
+                    VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                ));
+            let too_long = ExternalToolRequest::GenerateImage {
+                prompt: "á".repeat(1_501),
+                aspect_ratio: None,
+                edit_photo: false,
+                caption: String::new(),
+            };
+            let result = image_tool.execute(too_long, "call-long");
+            assert_eq!(result.output, expected);
+            assert_eq!(result.billing_segment, None);
+            assert!(image_tool.credits.held.is_empty());
+            assert!(image_tool.generator.asked.borrow().is_empty());
+
+            // 1,500 multi-byte characters (3,000 UTF-8 bytes) stays within the limit.
+            let at_limit = ExternalToolRequest::GenerateImage {
+                prompt: "á".repeat(1_500),
+                aspect_ratio: None,
+                edit_photo: false,
+                caption: String::new(),
+            };
+            let ok = image_tool.execute(at_limit, "call-exact");
+            assert!(ok.billing_segment.is_some());
+            assert_eq!(image_tool.credits.held.len(), 1);
+            assert_eq!(image_tool.generator.asked.borrow().len(), 1);
+        }
+
+        // Photo edits enforce the edit model's limit (1,500 for Qwen Edit)
+        // rather than the generate model's (4,000 for Chroma), without
+        // downloading the photo or holding credits.
+        let mut edit_tool = new_picture(Ok(made(Some(("image/webp", WEBP)), "")), Locale::En)
+            .with_models((
+                VENICE_CHROMA_IMAGE_MODEL,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+            ));
+        let edit_too_long = ExternalToolRequest::GenerateImage {
+            prompt: "b".repeat(1_501),
+            aspect_ratio: None,
+            edit_photo: true,
+            caption: String::new(),
+        };
+        let rejected = edit_tool.execute(edit_too_long, "call-edit-long");
+        assert_eq!(
+            rejected.output,
+            "the prompt for qwen-edit-uncensored can have at most 1500 characters"
+        );
+        assert_eq!(rejected.billing_segment, None);
+        assert!(edit_tool.credits.held.is_empty());
+        assert!(edit_tool.generator.asked.borrow().is_empty());
+
+        // Through `ValidatedNativeToolPorts`, prompts over 4,000 chars still
+        // reach `ImageTool` and report the selected model's actual limit.
+        for (models, expected) in [
+            (
+                (
+                    VENICE_LUSTIFY_IMAGE_MODEL,
+                    VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                ),
+                "the prompt for lustify-v8 can have at most 1500 characters",
+            ),
+            (
+                (SEEDREAM_IMAGE_MODEL, SEEDREAM_IMAGE_MODEL),
+                "the prompt for bytedance-seed/seedream-5-5 can have at most 4000 characters",
+            ),
+        ] {
+            let tool = new_picture(Ok(made(Some(("image/webp", WEBP)), "")), Locale::En)
+                .with_models(models);
+            let toolbox = crate::tool_requests::ExternalToolbox::new(Locale::En).with_executor(
+                crate::native_tools::NativeTool::GenerateImage,
+                Box::new(tool),
+            );
+            let mut ports =
+                crate::tool_requests::ValidatedNativeToolPorts::new(toolbox, Locale::En);
+            let result = crate::native_tools::NativeToolPorts::execute_external(
+                &mut ports,
+                crate::native_tools::NativeTool::GenerateImage,
+                &json!({"prompt": "a".repeat(4_001)}),
+                "call-dispatched-long",
+            );
+            assert_eq!(result.output, expected);
+            assert_eq!(result.billing_segment, None);
         }
     }
 }

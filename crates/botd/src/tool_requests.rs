@@ -411,17 +411,15 @@ pub(crate) fn validate_request(
     }
 }
 
-/// The longest picture description, in characters.
-const IMAGE_PROMPT_MAX_CHARS: usize = 4_000;
 const IMAGE_ASPECT_RATIOS: &[&str] = &["1:1", "4:3", "3:4", "16:9", "9:16"];
 
 fn image_request(arguments: &Value, locale: Locale) -> Result<ExternalToolRequest, String> {
     let prompt = text(arguments, "prompt");
-    if prompt.is_empty() || prompt.chars().count() > IMAGE_PROMPT_MAX_CHARS {
+    if prompt.is_empty() {
         return Err(localized(
             locale,
-            "necesito una descripción de la imagen de hasta 4000 caracteres",
-            "provide a picture description of at most 4000 characters",
+            "necesito una descripción de la imagen",
+            "provide a picture description",
         ));
     }
     let aspect_ratio = match arguments.get("aspect_ratio").and_then(Value::as_str) {
@@ -1035,17 +1033,24 @@ mod tests {
             request.map(|request| request.tool()),
             Ok(NativeTool::GenerateImage)
         );
+        // Long prompts pass request parsing so `ImageTool` can report the
+        // selected model's exact character limit (1,500 vs 4,000).
+        assert_eq!(
+            validate(json!({"prompt": "a".repeat(4001)}), Locale::En),
+            Ok(ExternalToolRequest::GenerateImage {
+                prompt: "a".repeat(4001),
+                aspect_ratio: None,
+                edit_photo: false,
+                caption: String::new(),
+            })
+        );
         for (arguments, locale, error) in [
             (
                 json!({}),
                 Locale::Es,
-                "necesito una descripción de la imagen de hasta 4000 caracteres",
+                "necesito una descripción de la imagen",
             ),
-            (
-                json!({"prompt": "a".repeat(4001)}),
-                Locale::En,
-                "provide a picture description of at most 4000 characters",
-            ),
+            (json!({}), Locale::En, "provide a picture description"),
             (
                 json!({"prompt": "x", "aspect_ratio": "21:9"}),
                 Locale::Es,
