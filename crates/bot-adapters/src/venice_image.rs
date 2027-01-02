@@ -143,10 +143,13 @@ fn edit_venice_image_with<T: OpenRouterTransport>(
 
 /// Maximum decoded PNG pixel buffer accepted from Venice (64 MiB).
 const MAX_PNG_DECODE_BYTES: usize = 64 * 1024 * 1024;
+/// Mandatory 12-byte PNG `IEND` trailer (0 length + `IEND` + CRC `0xAE426082`).
+const PNG_IEND_CHUNK: &[u8] = b"\x00\x00\x00\x00IEND\xAE\x42\x60\x82";
 
 /// Verifies the payload decodes as a valid JPEG (strict mode with EOI), PNG
-/// (decoded through `IEND`), or WebP image so truncated, corrupt, or non-image
-/// HTTP 200 responses are never billed or sent to Telegram.
+/// (decoded through `IEND` with no trailing bytes), or WebP image so
+/// truncated, corrupt, or non-image HTTP 200 responses are never billed or
+/// sent to Telegram.
 fn verified_picture(bytes: Vec<u8>) -> Option<Picture> {
     let media = classify_media("", &bytes, "").ok()?;
     let valid = match media.content_type.as_str() {
@@ -167,7 +170,14 @@ fn verified_picture(bytes: Vec<u8>) -> Option<Picture> {
     })
 }
 
+const fn within_png_decode_limit(size: usize) -> bool {
+    size <= MAX_PNG_DECODE_BYTES
+}
+
 fn valid_png(bytes: &[u8]) -> bool {
+    if !bytes.ends_with(PNG_IEND_CHUNK) {
+        return false;
+    }
     let limits = png::Limits {
         bytes: MAX_PNG_DECODE_BYTES,
     };
@@ -175,10 +185,13 @@ fn valid_png(bytes: &[u8]) -> bool {
     else {
         return false;
     };
-    reader.output_buffer_size().is_some_and(|size| {
-        let mut buffer = vec![0; size];
-        reader.next_frame(&mut buffer).is_ok() && reader.finish().is_ok()
-    })
+    reader
+        .output_buffer_size()
+        .filter(|&size| within_png_decode_limit(size))
+        .is_some_and(|size| {
+            let mut buffer = vec![0; size];
+            reader.next_frame(&mut buffer).is_ok() && reader.finish().is_ok()
+        })
 }
 
 fn is_content_violation(headers: &BTreeMap<String, String>) -> bool {
@@ -568,8 +581,34 @@ mod tests {
         corrupt_mid_jpeg[mid] = 0xFF;
         corrupt_mid_jpeg[mid + 1] = 0xAA;
 
+        let png_crc32 = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        };
+        let rewrite_ihdr_dims = |png: &[u8], width: u32, height: u32| -> Vec<u8> {
+            let mut out = png.to_vec();
+            out[16..20].copy_from_slice(&width.to_be_bytes());
+            out[20..24].copy_from_slice(&height.to_be_bytes());
+            let crc = png_crc32(&out[12..29]);
+            out[29..33].copy_from_slice(&crc.to_be_bytes());
+            out
+        };
+
+        assert!(within_png_decode_limit(MAX_PNG_DECODE_BYTES));
+        assert!(!within_png_decode_limit(MAX_PNG_DECODE_BYTES + 1));
+
         let full_png = tiny_image(ImageFormat::Png)?;
         let missing_iend_crc_png = full_png[..full_png.len() - 4].to_vec();
+        // Flip a byte in IHDR without updating its CRC while keeping IEND intact.
+        let mut corrupt_ihdr_png = full_png.clone();
+        corrupt_ihdr_png[16] ^= 0xFF;
         // Flip a byte inside the IDAT payload while keeping the IEND trailer intact.
         let mut corrupt_idat_png = full_png.clone();
         let idat_offset = full_png.len() - 18;
@@ -578,6 +617,17 @@ mod tests {
         let mut trailing_chunk_png = full_png[..full_png.len() - 12].to_vec();
         trailing_chunk_png.extend_from_slice(&[0x00, 0x00, 0x00, 0x20, b't', b'E', b'X', b't']);
         trailing_chunk_png.extend_from_slice(&full_png[full_png.len() - 12..]);
+        // Append trailing bytes after a valid PNG's IEND.
+        let mut after_iend_png = full_png.clone();
+        after_iend_png.extend_from_slice(&[0x00, 0x00, 0x00, 0x20, b't', b'E', b'X', b't']);
+        // Valid CRCs throughout, but IHDR declares height=2 while IDAT has 1 row
+        // (only rejected by `next_frame()`, not `finish()`).
+        let short_row_png = rewrite_ihdr_dims(&full_png, 1, 2);
+        // Valid IHDR CRC declaring 8192x8192 RGB (~192 MiB decoded) and
+        // 1_000_000x1_000_000 RGB (3 TB decoded); both must reject before
+        // allocating the output buffer.
+        let huge_png = rewrite_ihdr_dims(&full_png, 8_192, 8_192);
+        let bomb_png = rewrite_ihdr_dims(&full_png, 1_000_000, 1_000_000);
 
         let full_webp = tiny_image(ImageFormat::WebP)?;
         let truncated_webp = full_webp[..full_webp.len() - 4].to_vec();
@@ -594,8 +644,13 @@ mod tests {
             json!([BASE64_STANDARD.encode(&missing_eoi_jpeg)]).to_string(),
             json!([BASE64_STANDARD.encode(&corrupt_mid_jpeg)]).to_string(),
             json!([BASE64_STANDARD.encode(&missing_iend_crc_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&corrupt_ihdr_png)]).to_string(),
             json!([BASE64_STANDARD.encode(&corrupt_idat_png)]).to_string(),
             json!([BASE64_STANDARD.encode(&trailing_chunk_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&after_iend_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&short_row_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&huge_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&bomb_png)]).to_string(),
             json!([BASE64_STANDARD.encode(&truncated_webp)]).to_string(),
             "[7]".to_owned(),
         ] {
@@ -617,8 +672,13 @@ mod tests {
             (corrupt_mid_jpeg.as_slice(), "image/jpeg"),
             (b"\x89PNG\r\n\x1A\ntruncated".as_slice(), "image/png"),
             (missing_iend_crc_png.as_slice(), "image/png"),
+            (corrupt_ihdr_png.as_slice(), "image/png"),
             (corrupt_idat_png.as_slice(), "image/png"),
             (trailing_chunk_png.as_slice(), "image/png"),
+            (after_iend_png.as_slice(), "image/png"),
+            (short_row_png.as_slice(), "image/png"),
+            (huge_png.as_slice(), "image/png"),
+            (bomb_png.as_slice(), "image/png"),
             (b"RIFF\0\0\0\0WEBPVP8 ".as_slice(), "image/webp"),
             (truncated_webp.as_slice(), "image/webp"),
             (br#"{"error":"unavailable"}"#.as_slice(), "application/json"),
