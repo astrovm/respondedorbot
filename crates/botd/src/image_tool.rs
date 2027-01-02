@@ -12,6 +12,7 @@ use bot_adapters::openrouter_image::{
 };
 use bot_adapters::venice_image::generate_venice_image_with;
 use bot_core::ai_reserve::credit_units_from_usd_micros;
+use bot_core::image_model::{AutoImageModel, ResolvedImageModel};
 use bot_core::locale::Locale;
 use bot_core::media_reply::classify_media;
 use bot_core::provider_pricing::{
@@ -86,12 +87,43 @@ impl<Transport: bot_adapters::openrouter_chat::OpenRouterTransport> ImageGenerat
     }
 }
 
+/// Shared by the argument check before a task records an action and by
+/// the executor before it downloads a photo or holds credits.
+pub(crate) fn checked_image_model(
+    selection: ResolvedImageModel,
+    choice: Option<AutoImageModel>,
+    edit_photo: bool,
+    prompt: &str,
+    locale: Locale,
+) -> Result<ImageModel, String> {
+    let (generate_model, edit_model) = selection.models_for(choice);
+    let model = if edit_photo {
+        edit_model
+    } else {
+        generate_model
+    };
+    if prompt.chars().count() > model.max_prompt_chars {
+        return Err(match locale {
+            Locale::Es => format!(
+                "la descripción para {} puede tener hasta {} caracteres",
+                model.id, model.max_prompt_chars
+            ),
+            Locale::En => format!(
+                "the prompt for {} can have at most {} characters",
+                model.id, model.max_prompt_chars
+            ),
+        });
+    }
+    Ok(model)
+}
+
 /// What one `generate_image` call asks for.
 struct ImageAsk<'a> {
     prompt: &'a str,
     aspect_ratio: Option<&'a str>,
     edit_photo: bool,
     caption: &'a str,
+    model: Option<AutoImageModel>,
     tool_call_id: &'a str,
 }
 
@@ -104,8 +136,7 @@ pub struct ImageTool<Generator, Photos, Credits, Sender> {
     sender: Sender,
     context: MediaToolContext,
     budget: MediaBudget,
-    generate_model: ImageModel,
-    edit_model: ImageModel,
+    selection: ResolvedImageModel,
 }
 
 impl<Generator, Photos, Credits, Sender> ImageTool<Generator, Photos, Credits, Sender> {
@@ -128,16 +159,15 @@ impl<Generator, Photos, Credits, Sender> ImageTool<Generator, Photos, Credits, S
             sender,
             context,
             budget,
-            generate_model: SEEDREAM_IMAGE_MODEL,
-            edit_model: SEEDREAM_IMAGE_MODEL,
+            selection: ResolvedImageModel::Fixed(SEEDREAM_IMAGE_MODEL, SEEDREAM_IMAGE_MODEL),
         }
     }
 
-    /// Sets `(generate_model, edit_model)` for this chat's image calls.
+    /// Sets the image model selection (fixed pair or Auto) for this chat's
+    /// image calls.
     #[must_use]
-    pub const fn with_models(mut self, models: (ImageModel, ImageModel)) -> Self {
-        self.generate_model = models.0;
-        self.edit_model = models.1;
+    pub const fn with_selection(mut self, selection: ResolvedImageModel) -> Self {
+        self.selection = selection;
         self
     }
 }
@@ -155,23 +185,16 @@ where
         if self.budget.spent() {
             return ToolExecutionResult::output(budget_spent_message(locale));
         }
-        let model = if ask.edit_photo {
-            self.edit_model
-        } else {
-            self.generate_model
+        let model = match checked_image_model(
+            self.selection,
+            ask.model,
+            ask.edit_photo,
+            ask.prompt,
+            locale,
+        ) {
+            Ok(model) => model,
+            Err(error) => return ToolExecutionResult::output(error),
         };
-        if ask.prompt.chars().count() > model.max_prompt_chars {
-            return ToolExecutionResult::output(match locale {
-                Locale::Es => format!(
-                    "la descripción para {} puede tener hasta {} caracteres",
-                    model.id, model.max_prompt_chars
-                ),
-                Locale::En => format!(
-                    "the prompt for {} can have at most {} characters",
-                    model.id, model.max_prompt_chars
-                ),
-            });
-        }
         let source = if ask.edit_photo {
             match self.source_photo() {
                 Ok(source) => Some(source),
@@ -359,11 +382,13 @@ where
                 aspect_ratio,
                 edit_photo,
                 caption,
+                model,
             } => self.generate(&ImageAsk {
                 prompt: &prompt,
                 aspect_ratio: aspect_ratio.as_deref(),
                 edit_photo,
                 caption: &caption,
+                model,
                 tool_call_id,
             }),
             _ => ToolExecutionResult::output(tool_output::incompatible(self.context.locale, TOOL)),
@@ -387,8 +412,8 @@ mod tests {
     use bot_core::telegram_input::{ChatId, MessageId};
 
     use bot_core::provider_pricing::{
-        FLUX_IMAGE_MODEL, GPT_IMAGE_MODEL, VENICE_CHROMA_IMAGE_MODEL, VENICE_LUSTIFY_IMAGE_MODEL,
-        VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+        FLUX_IMAGE_MODEL, GPT_IMAGE_MODEL, VENICE_ANIME_IMAGE_MODEL, VENICE_CHROMA_IMAGE_MODEL,
+        VENICE_LUSTIFY_IMAGE_MODEL, VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
     };
 
     use super::*;
@@ -532,11 +557,16 @@ mod tests {
     }
 
     fn ask(edit_photo: bool) -> ExternalToolRequest {
+        ask_with_model(edit_photo, None)
+    }
+
+    fn ask_with_model(edit_photo: bool, model: Option<AutoImageModel>) -> ExternalToolRequest {
         ExternalToolRequest::GenerateImage {
             prompt: "a red cube".to_owned(),
             aspect_ratio: Some("16:9".to_owned()),
             edit_photo,
             caption: "Cube".to_owned(),
+            model,
         }
     }
 
@@ -609,7 +639,7 @@ mod tests {
             Ok(true),
             Locale::Es,
         )
-        .with_models((GPT_IMAGE_MODEL, GPT_IMAGE_MODEL));
+        .with_selection(ResolvedImageModel::Fixed(GPT_IMAGE_MODEL, GPT_IMAGE_MODEL));
         let result = tool.execute(ask(true), "call");
         assert!(result.output.starts_with("Mandé la imagen al chat"));
         assert_eq!(
@@ -643,45 +673,120 @@ mod tests {
 
     #[test]
     fn each_chat_uses_its_configured_generate_and_edit_models() {
-        for (models, edit_photo, expected_model, held) in [
+        for (selection, model_arg, edit_photo, expected_model, held) in [
             (
-                (
+                ResolvedImageModel::Fixed(
                     VENICE_CHROMA_IMAGE_MODEL,
                     VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
                 ),
+                None,
                 false,
                 VENICE_CHROMA_IMAGE_MODEL,
                 200,
             ),
             (
-                (
+                ResolvedImageModel::Fixed(
                     VENICE_LUSTIFY_IMAGE_MODEL,
                     VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
                 ),
+                Some(AutoImageModel::Seedream),
                 false,
                 VENICE_LUSTIFY_IMAGE_MODEL,
                 200,
             ),
             (
-                (
+                ResolvedImageModel::Fixed(
                     VENICE_CHROMA_IMAGE_MODEL,
                     VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
                 ),
+                Some(AutoImageModel::Seedream),
                 true,
                 VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
                 800,
             ),
             (
-                (FLUX_IMAGE_MODEL, FLUX_IMAGE_MODEL),
+                ResolvedImageModel::Fixed(FLUX_IMAGE_MODEL, FLUX_IMAGE_MODEL),
+                Some(AutoImageModel::Chroma),
                 false,
                 FLUX_IMAGE_MODEL,
                 2_000,
             ),
             (
-                (FLUX_IMAGE_MODEL, FLUX_IMAGE_MODEL),
+                ResolvedImageModel::Fixed(FLUX_IMAGE_MODEL, FLUX_IMAGE_MODEL),
+                None,
                 true,
                 FLUX_IMAGE_MODEL,
                 2_000,
+            ),
+            (
+                ResolvedImageModel::Auto,
+                None,
+                false,
+                SEEDREAM_IMAGE_MODEL,
+                1_000,
+            ),
+            (
+                ResolvedImageModel::Auto,
+                None,
+                true,
+                SEEDREAM_IMAGE_MODEL,
+                1_000,
+            ),
+            (
+                ResolvedImageModel::Auto,
+                Some(AutoImageModel::Seedream),
+                false,
+                SEEDREAM_IMAGE_MODEL,
+                1_000,
+            ),
+            (
+                ResolvedImageModel::Auto,
+                Some(AutoImageModel::Seedream),
+                true,
+                SEEDREAM_IMAGE_MODEL,
+                1_000,
+            ),
+            (
+                ResolvedImageModel::Auto,
+                Some(AutoImageModel::Chroma),
+                false,
+                VENICE_CHROMA_IMAGE_MODEL,
+                200,
+            ),
+            (
+                ResolvedImageModel::Auto,
+                Some(AutoImageModel::Chroma),
+                true,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                800,
+            ),
+            (
+                ResolvedImageModel::Auto,
+                Some(AutoImageModel::Lustify),
+                false,
+                VENICE_LUSTIFY_IMAGE_MODEL,
+                200,
+            ),
+            (
+                ResolvedImageModel::Auto,
+                Some(AutoImageModel::Lustify),
+                true,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                800,
+            ),
+            (
+                ResolvedImageModel::Auto,
+                Some(AutoImageModel::Anime),
+                false,
+                VENICE_ANIME_IMAGE_MODEL,
+                200,
+            ),
+            (
+                ResolvedImageModel::Auto,
+                Some(AutoImageModel::Anime),
+                true,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                800,
             ),
         ] {
             let mut tool = tool(
@@ -690,9 +795,9 @@ mod tests {
                 Ok(true),
                 Locale::En,
             )
-            .with_models(models);
+            .with_selection(selection);
             let segment = tool
-                .execute(ask(edit_photo), "call")
+                .execute(ask_with_model(edit_photo, model_arg), "call")
                 .billing_segment
                 .unwrap_or_default();
             assert_eq!(tool.generator.asked.borrow()[0].0, expected_model.id);
@@ -710,7 +815,7 @@ mod tests {
         generated.upstream_provider = None;
         generated.usage = Map::new();
         let result = new_picture(Ok(generated), Locale::En)
-            .with_models((
+            .with_selection(ResolvedImageModel::Fixed(
                 VENICE_CHROMA_IMAGE_MODEL,
                 VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
             ))
@@ -737,7 +842,7 @@ mod tests {
             Ok(true),
             Locale::En,
         )
-        .with_models((
+        .with_selection(ResolvedImageModel::Fixed(
             VENICE_CHROMA_IMAGE_MODEL,
             VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
         ));
@@ -746,6 +851,7 @@ mod tests {
             aspect_ratio: None,
             edit_photo: true,
             caption: String::new(),
+            model: None,
         };
         let first = edit_tool
             .execute(omit_ratio.clone(), "edit-1")
@@ -1121,7 +1227,7 @@ mod tests {
                 },
                 MediaBudget::default(),
             )
-            .with_models((
+            .with_selection(ResolvedImageModel::Fixed(
                 VENICE_CHROMA_IMAGE_MODEL,
                 VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
             ));
@@ -1175,6 +1281,60 @@ mod tests {
     }
 
     #[test]
+    fn chroma_prompts_allow_7500_characters_only_for_new_pictures() {
+        for (selection, model) in [
+            (
+                ResolvedImageModel::Fixed(
+                    VENICE_CHROMA_IMAGE_MODEL,
+                    VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                ),
+                None,
+            ),
+            (ResolvedImageModel::Auto, Some(AutoImageModel::Chroma)),
+        ] {
+            let mut image = tool(
+                Ok(made(Some(("image/jpeg", JPEG)), "")),
+                (Some("photo"), Ok(Some(JPEG.to_vec()))),
+                Ok(true),
+                Locale::En,
+            )
+            .with_selection(selection);
+            let request = |length, edit_photo| ExternalToolRequest::GenerateImage {
+                prompt: "á".repeat(length),
+                aspect_ratio: None,
+                edit_photo,
+                caption: String::new(),
+                model,
+            };
+            for (length, edit, expected) in [
+                (
+                    7_501,
+                    false,
+                    "the prompt for chroma can have at most 7500 characters",
+                ),
+                (
+                    1_501,
+                    true,
+                    "the prompt for qwen-edit-uncensored can have at most 1500 characters",
+                ),
+            ] {
+                let result = image.execute(request(length, edit), "over-limit");
+                assert_eq!(result.output, expected);
+                assert_eq!(result.billing_segment, None);
+                assert!(image.credits.held.is_empty());
+                assert!(image.photos.asked.is_empty());
+                assert!(image.generator.asked.borrow().is_empty());
+            }
+            let result = image.execute(request(7_500, false), "at-limit");
+            assert!(result.billing_segment.is_some());
+            assert_eq!(image.credits.held, [("image_generation".to_owned(), 200)]);
+            let calls = image.generator.asked.borrow();
+            assert_eq!(calls[0].0, "chroma");
+            assert_eq!(calls[0].1, "á".repeat(7_500));
+        }
+    }
+
+    #[test]
     fn prompts_past_the_selected_models_limit_are_rejected_without_holding_credits() {
         for (locale, expected) in [
             (
@@ -1187,7 +1347,7 @@ mod tests {
             ),
         ] {
             let mut image_tool = new_picture(Ok(made(Some(("image/webp", WEBP)), "")), locale)
-                .with_models((
+                .with_selection(ResolvedImageModel::Fixed(
                     VENICE_LUSTIFY_IMAGE_MODEL,
                     VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
                 ));
@@ -1196,6 +1356,7 @@ mod tests {
                 aspect_ratio: None,
                 edit_photo: false,
                 caption: String::new(),
+                model: None,
             };
             let result = image_tool.execute(too_long, "call-long");
             assert_eq!(result.output, expected);
@@ -1209,6 +1370,7 @@ mod tests {
                 aspect_ratio: None,
                 edit_photo: false,
                 caption: String::new(),
+                model: None,
             };
             let ok = image_tool.execute(at_limit, "call-exact");
             assert!(ok.billing_segment.is_some());
@@ -1217,10 +1379,10 @@ mod tests {
         }
 
         // Photo edits enforce the edit model's limit (1,500 for Qwen Edit)
-        // rather than the generate model's (4,000 for Chroma), without
+        // rather than the generate model's (7,500 for Chroma), without
         // downloading the photo or holding credits.
         let mut edit_tool = new_picture(Ok(made(Some(("image/webp", WEBP)), "")), Locale::En)
-            .with_models((
+            .with_selection(ResolvedImageModel::Fixed(
                 VENICE_CHROMA_IMAGE_MODEL,
                 VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
             ));
@@ -1229,6 +1391,7 @@ mod tests {
             aspect_ratio: None,
             edit_photo: true,
             caption: String::new(),
+            model: None,
         };
         let rejected = edit_tool.execute(edit_too_long, "call-edit-long");
         assert_eq!(
@@ -1240,22 +1403,30 @@ mod tests {
         assert!(edit_tool.generator.asked.borrow().is_empty());
 
         // Through `ValidatedNativeToolPorts`, prompts over 4,000 chars still
-        // reach `ImageTool` and report the selected model's actual limit.
-        for (models, expected) in [
+        // reach `ImageTool` and report the selected model's actual limit
+        // (including per-call Auto selections).
+        for (selection, arguments, expected) in [
             (
-                (
+                ResolvedImageModel::Fixed(
                     VENICE_LUSTIFY_IMAGE_MODEL,
                     VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
                 ),
+                json!({"prompt": "a".repeat(4_001)}),
                 "the prompt for lustify-v8 can have at most 1500 characters",
             ),
             (
-                (SEEDREAM_IMAGE_MODEL, SEEDREAM_IMAGE_MODEL),
+                ResolvedImageModel::Fixed(SEEDREAM_IMAGE_MODEL, SEEDREAM_IMAGE_MODEL),
+                json!({"prompt": "a".repeat(4_001)}),
                 "the prompt for bytedance-seed/seedream-5-5 can have at most 4000 characters",
+            ),
+            (
+                ResolvedImageModel::Auto,
+                json!({"prompt": "a".repeat(1_501), "model": "anime"}),
+                "the prompt for wai-Illustrious can have at most 1500 characters",
             ),
         ] {
             let tool = new_picture(Ok(made(Some(("image/webp", WEBP)), "")), Locale::En)
-                .with_models(models);
+                .with_selection(selection);
             let toolbox = crate::tool_requests::ExternalToolbox::new(Locale::En).with_executor(
                 crate::native_tools::NativeTool::GenerateImage,
                 Box::new(tool),
@@ -1265,7 +1436,7 @@ mod tests {
             let result = crate::native_tools::NativeToolPorts::execute_external(
                 &mut ports,
                 crate::native_tools::NativeTool::GenerateImage,
-                &json!({"prompt": "a".repeat(4_001)}),
+                &arguments,
                 "call-dispatched-long",
             );
             assert_eq!(result.output, expected);

@@ -30,8 +30,7 @@ pub struct ImageModel {
     /// The `modalities` the model accepts on OpenRouter. An image-only model
     /// refuses a request that also asks for text.
     pub modalities: &'static [&'static str],
-    /// Maximum prompt length the provider accepts for this model, in
-    /// characters (capped at the tool's 4,000-character limit).
+    /// Maximum prompt length the bot accepts for this model, in characters.
     pub max_prompt_chars: usize,
     pub max_usd_micros: i128,
 }
@@ -81,7 +80,7 @@ pub const VENICE_CHROMA_IMAGE_MODEL: ImageModel = ImageModel {
     id: "chroma",
     provider: VENICE_PROVIDER,
     modalities: &["image"],
-    max_prompt_chars: 4_000,
+    max_prompt_chars: 7_500,
     max_usd_micros: 10_000,
 };
 
@@ -158,7 +157,7 @@ mod tests {
                 4_000,
             ),
             (GPT_IMAGE_MODEL, "openai/gpt-image-2.6-sunburst", 4_000),
-            (VENICE_CHROMA_IMAGE_MODEL, "chroma", 4_000),
+            (VENICE_CHROMA_IMAGE_MODEL, "chroma", 7_500),
             (VENICE_LUSTIFY_IMAGE_MODEL, "lustify-v8", 1_500),
             (VENICE_ANIME_IMAGE_MODEL, "wai-Illustrious", 1_500),
             (

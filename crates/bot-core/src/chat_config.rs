@@ -80,7 +80,7 @@ impl Default for ChatConfig {
             group_pays_tasks: true,
             ai_model: ChatModel::Standard,
             image_model: StandardImageModel::Seedream,
-            uncensored_image_model: UncensoredImageModel::Seedream,
+            uncensored_image_model: UncensoredImageModel::Auto,
         }
     }
 }
@@ -225,6 +225,19 @@ mod tests {
             }));
             assert_eq!(config, Ok(ChatConfig::default()));
         }
+        // Standard mode does not offer "auto"; uncensored mode does.
+        let standard_auto = ChatConfig::from_json(&json!({
+            "image_model": "auto",
+            "uncensored_image_model": "auto",
+        }));
+        assert_eq!(standard_auto, Ok(ChatConfig::default()));
+        let explicit_seedream = ChatConfig::from_json(&json!({
+            "uncensored_image_model": "seedream",
+        }));
+        assert_eq!(
+            explicit_seedream.map(|config| config.uncensored_image_model),
+            Ok(UncensoredImageModel::Seedream)
+        );
         let stored = serde_json::to_value(ChatConfig {
             ai_model: ChatModel::Uncensored,
             image_model: StandardImageModel::Flux,
@@ -260,7 +273,7 @@ mod tests {
 
         let mut with_unknowns = legacy.clone();
         with_unknowns["ai_model"] = json!("retired_chat");
-        with_unknowns["image_model"] = json!("retired_image");
+        with_unknowns["image_model"] = json!("auto");
         with_unknowns["uncensored_image_model"] = json!("qwen");
         assert_eq!(
             serde_json::from_value::<ChatConfig>(with_unknowns).ok(),
@@ -275,12 +288,23 @@ mod tests {
         with_valid["image_model"] = json!("flux");
         with_valid["uncensored_image_model"] = json!("anime");
         assert_eq!(
-            serde_json::from_value::<ChatConfig>(with_valid).ok(),
+            serde_json::from_value::<ChatConfig>(with_valid.clone()).ok(),
             Some(ChatConfig {
                 language: "en".to_owned(),
                 ai_model: ChatModel::Uncensored,
                 image_model: StandardImageModel::Flux,
                 uncensored_image_model: UncensoredImageModel::Anime,
+                ..ChatConfig::default()
+            })
+        );
+        with_valid["uncensored_image_model"] = json!("auto");
+        assert_eq!(
+            serde_json::from_value::<ChatConfig>(with_valid).ok(),
+            Some(ChatConfig {
+                language: "en".to_owned(),
+                ai_model: ChatModel::Uncensored,
+                image_model: StandardImageModel::Flux,
+                uncensored_image_model: UncensoredImageModel::Auto,
                 ..ChatConfig::default()
             })
         );
@@ -368,7 +392,7 @@ mod tests {
                 group_pays_tasks: true,
                 ai_model: ChatModel::Standard,
                 image_model: StandardImageModel::Seedream,
-                uncensored_image_model: UncensoredImageModel::Seedream,
+                uncensored_image_model: UncensoredImageModel::Auto,
             })
         );
         let mixed = ChatConfig::from_json(&json!({

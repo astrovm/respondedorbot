@@ -63,13 +63,97 @@ impl StandardImageModel {
     }
 }
 
-/// Image model options for Uncensored mode: the OpenRouter models from
-/// Standard mode (defaulting to Seedream 5.5 for general quality) plus
-/// Venice's private uncensored models.
+/// The low-cost image models the chat model may pick per request in Auto mode.
+/// Pricier OpenRouter models (FLUX, Nano Banana, GPT Image) are never part of
+/// Auto selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoImageModel {
+    #[default]
+    Seedream,
+    Chroma,
+    Lustify,
+    Anime,
+}
+
+impl AutoImageModel {
+    pub const ALL: [Self; 4] = [Self::Seedream, Self::Chroma, Self::Lustify, Self::Anime];
+
+    /// The key accepted by the `generate_image` tool in Auto mode.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Seedream => "seedream",
+            Self::Chroma => "chroma",
+            Self::Lustify => "lustify",
+            Self::Anime => "anime",
+        }
+    }
+
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|model| model.key() == key)
+    }
+
+    /// Returns `(generate_model, edit_model)` for this Auto choice.
+    #[must_use]
+    pub const fn models(self) -> (ImageModel, ImageModel) {
+        match self {
+            Self::Seedream => (SEEDREAM_IMAGE_MODEL, SEEDREAM_IMAGE_MODEL),
+            Self::Chroma => (
+                VENICE_CHROMA_IMAGE_MODEL,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+            ),
+            Self::Lustify => (
+                VENICE_LUSTIFY_IMAGE_MODEL,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+            ),
+            Self::Anime => (
+                VENICE_ANIME_IMAGE_MODEL,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+            ),
+        }
+    }
+}
+
+/// What a chat's active mode uses for `generate_image`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedImageModel {
+    /// One fixed `(generate_model, edit_model)` pair for every call.
+    Fixed(ImageModel, ImageModel),
+    /// The chat model picks per call among [`AutoImageModel::ALL`].
+    Auto,
+}
+
+impl ResolvedImageModel {
+    #[must_use]
+    pub const fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    /// Resolves `(generate_model, edit_model)` for one `generate_image` call.
+    /// Fixed mode always uses its configured pair; Auto mode defaults to
+    /// Seedream when no model is passed.
+    #[must_use]
+    pub const fn models_for(self, choice: Option<AutoImageModel>) -> (ImageModel, ImageModel) {
+        match self {
+            Self::Fixed(generate, edit) => (generate, edit),
+            Self::Auto => match choice {
+                Some(model) => model.models(),
+                None => AutoImageModel::Seedream.models(),
+            },
+        }
+    }
+}
+
+/// Image model options for Uncensored mode: `Auto` (default, letting the chat
+/// model pick among low-cost models per request), the OpenRouter models from
+/// Standard mode, and Venice's private uncensored models.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UncensoredImageModel {
     #[default]
+    Auto,
     Seedream,
     Flux,
     NanoBanana,
@@ -80,7 +164,8 @@ pub enum UncensoredImageModel {
 }
 
 impl UncensoredImageModel {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
+        Self::Auto,
         Self::Seedream,
         Self::Flux,
         Self::NanoBanana,
@@ -94,6 +179,7 @@ impl UncensoredImageModel {
     #[must_use]
     pub const fn key(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Seedream => "seedream",
             Self::Flux => "flux",
             Self::NanoBanana => "nano_banana",
@@ -113,6 +199,7 @@ impl UncensoredImageModel {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Auto => "Auto",
             Self::Seedream => "Seedream 5.5",
             Self::Flux => "FLUX 3.1",
             Self::NanoBanana => "Nano Banana 3",
@@ -123,31 +210,31 @@ impl UncensoredImageModel {
         }
     }
 
-    /// The model used for new pictures from text. OpenRouter choices route to
-    /// OpenRouter; Venice choices route to Venice's private models.
+    /// Resolves this choice to either Auto selection or a fixed
+    /// `(generate_model, edit_model)` pair. OpenRouter choices edit with the
+    /// same model; Venice private models pair with `qwen-edit-uncensored`.
     #[must_use]
-    pub const fn generate_model(self) -> ImageModel {
+    pub const fn resolve(self) -> ResolvedImageModel {
         match self {
-            Self::Seedream => SEEDREAM_IMAGE_MODEL,
-            Self::Flux => FLUX_IMAGE_MODEL,
-            Self::NanoBanana => NANO_BANANA_IMAGE_MODEL,
-            Self::GptImage => GPT_IMAGE_MODEL,
-            Self::Chroma => VENICE_CHROMA_IMAGE_MODEL,
-            Self::Lustify => VENICE_LUSTIFY_IMAGE_MODEL,
-            Self::Anime => VENICE_ANIME_IMAGE_MODEL,
-        }
-    }
-
-    /// The model used for photo edits. OpenRouter choices edit with the same
-    /// model; Venice private models pair with `qwen-edit-uncensored`.
-    #[must_use]
-    pub const fn edit_model(self) -> ImageModel {
-        match self {
-            Self::Seedream => SEEDREAM_IMAGE_MODEL,
-            Self::Flux => FLUX_IMAGE_MODEL,
-            Self::NanoBanana => NANO_BANANA_IMAGE_MODEL,
-            Self::GptImage => GPT_IMAGE_MODEL,
-            Self::Chroma | Self::Lustify | Self::Anime => VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+            Self::Auto => ResolvedImageModel::Auto,
+            Self::Seedream => ResolvedImageModel::Fixed(SEEDREAM_IMAGE_MODEL, SEEDREAM_IMAGE_MODEL),
+            Self::Flux => ResolvedImageModel::Fixed(FLUX_IMAGE_MODEL, FLUX_IMAGE_MODEL),
+            Self::NanoBanana => {
+                ResolvedImageModel::Fixed(NANO_BANANA_IMAGE_MODEL, NANO_BANANA_IMAGE_MODEL)
+            }
+            Self::GptImage => ResolvedImageModel::Fixed(GPT_IMAGE_MODEL, GPT_IMAGE_MODEL),
+            Self::Chroma => ResolvedImageModel::Fixed(
+                VENICE_CHROMA_IMAGE_MODEL,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+            ),
+            Self::Lustify => ResolvedImageModel::Fixed(
+                VENICE_LUSTIFY_IMAGE_MODEL,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+            ),
+            Self::Anime => ResolvedImageModel::Fixed(
+                VENICE_ANIME_IMAGE_MODEL,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+            ),
         }
     }
 }
@@ -160,18 +247,15 @@ pub struct SelectedImageModels {
 }
 
 impl SelectedImageModels {
-    /// Returns `(generate_model, edit_model)` for `chat_model`.
+    /// Returns the resolved image selection for `chat_model`.
     #[must_use]
-    pub const fn resolve(self, chat_model: ChatModel) -> (ImageModel, ImageModel) {
+    pub const fn resolve(self, chat_model: ChatModel) -> ResolvedImageModel {
         match chat_model {
             ChatModel::Standard => {
                 let model = self.standard.model();
-                (model, model)
+                ResolvedImageModel::Fixed(model, model)
             }
-            ChatModel::Uncensored => (
-                self.uncensored.generate_model(),
-                self.uncensored.edit_model(),
-            ),
+            ChatModel::Uncensored => self.uncensored.resolve(),
         }
     }
 }
@@ -190,7 +274,7 @@ impl ChatModels {
             chat,
             images: SelectedImageModels {
                 standard: StandardImageModel::Seedream,
-                uncensored: UncensoredImageModel::Seedream,
+                uncensored: UncensoredImageModel::Auto,
             },
         }
     }
@@ -198,7 +282,10 @@ impl ChatModels {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatModels, SelectedImageModels, StandardImageModel, UncensoredImageModel};
+    use super::{
+        AutoImageModel, ChatModels, ResolvedImageModel, SelectedImageModels, StandardImageModel,
+        UncensoredImageModel,
+    };
     use crate::chat_model::ChatModel;
     use crate::provider_pricing::{
         FLUX_IMAGE_MODEL, GPT_IMAGE_MODEL, NANO_BANANA_IMAGE_MODEL, SEEDREAM_IMAGE_MODEL,
@@ -239,21 +326,105 @@ mod tests {
             assert_eq!(StandardImageModel::from_key(key), Some(choice));
             assert_eq!(serde_json::to_value(choice).ok(), Some(key.into()));
             assert_eq!(choice.model(), model);
+            let resolved = SelectedImageModels {
+                standard: choice,
+                uncensored: UncensoredImageModel::Auto,
+            }
+            .resolve(ChatModel::Standard);
+            assert_eq!(resolved, ResolvedImageModel::Fixed(model, model));
+            assert!(!resolved.is_auto());
+            assert_eq!(resolved.models_for(None), (model, model));
             assert_eq!(
-                SelectedImageModels {
-                    standard: choice,
-                    uncensored: UncensoredImageModel::Chroma,
-                }
-                .resolve(ChatModel::Standard),
+                resolved.models_for(Some(AutoImageModel::Chroma)),
                 (model, model)
             );
         }
-        assert_eq!(StandardImageModel::from_key("unknown"), None);
+        for unknown in ["auto", "unknown"] {
+            assert_eq!(StandardImageModel::from_key(unknown), None);
+        }
         assert_eq!(StandardImageModel::default(), StandardImageModel::Seedream);
     }
 
     #[test]
-    fn uncensored_image_models_round_trip_and_map_to_openrouter_or_venice() {
+    fn auto_image_models_only_allow_low_cost_choices() {
+        for (choice, key, gen_model, edit_model) in [
+            (
+                AutoImageModel::Seedream,
+                "seedream",
+                SEEDREAM_IMAGE_MODEL,
+                SEEDREAM_IMAGE_MODEL,
+            ),
+            (
+                AutoImageModel::Chroma,
+                "chroma",
+                VENICE_CHROMA_IMAGE_MODEL,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+            ),
+            (
+                AutoImageModel::Lustify,
+                "lustify",
+                VENICE_LUSTIFY_IMAGE_MODEL,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+            ),
+            (
+                AutoImageModel::Anime,
+                "anime",
+                VENICE_ANIME_IMAGE_MODEL,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+            ),
+        ] {
+            assert_eq!(choice.key(), key);
+            assert_eq!(AutoImageModel::from_key(key), Some(choice));
+            assert_eq!(serde_json::to_value(choice).ok(), Some(key.into()));
+            assert_eq!(choice.models(), (gen_model, edit_model));
+            assert_eq!(
+                ResolvedImageModel::Auto.models_for(Some(choice)),
+                (gen_model, edit_model)
+            );
+        }
+        assert_eq!(
+            ResolvedImageModel::Auto.models_for(None),
+            (SEEDREAM_IMAGE_MODEL, SEEDREAM_IMAGE_MODEL)
+        );
+        assert!(ResolvedImageModel::Auto.is_auto());
+        assert_eq!(AutoImageModel::default(), AutoImageModel::Seedream);
+        for disallowed in [
+            "auto",
+            "flux",
+            "nano_banana",
+            "gpt_image",
+            "qwen",
+            "unknown",
+        ] {
+            assert_eq!(AutoImageModel::from_key(disallowed), None, "{disallowed}");
+        }
+    }
+
+    #[test]
+    fn uncensored_image_models_round_trip_and_map_to_auto_openrouter_or_venice() {
+        assert_eq!(UncensoredImageModel::Auto.key(), "auto");
+        assert_eq!(UncensoredImageModel::Auto.label(), "Auto");
+        assert_eq!(
+            UncensoredImageModel::from_key("auto"),
+            Some(UncensoredImageModel::Auto)
+        );
+        assert_eq!(
+            serde_json::to_value(UncensoredImageModel::Auto).ok(),
+            Some("auto".into())
+        );
+        assert_eq!(
+            UncensoredImageModel::Auto.resolve(),
+            ResolvedImageModel::Auto
+        );
+        assert_eq!(
+            SelectedImageModels {
+                standard: StandardImageModel::Flux,
+                uncensored: UncensoredImageModel::Auto,
+            }
+            .resolve(ChatModel::Uncensored),
+            ResolvedImageModel::Auto
+        );
+
         for (choice, key, label, gen_model, edit_model) in [
             (
                 UncensoredImageModel::Seedream,
@@ -309,24 +480,22 @@ mod tests {
             assert_eq!(choice.label(), label);
             assert_eq!(UncensoredImageModel::from_key(key), Some(choice));
             assert_eq!(serde_json::to_value(choice).ok(), Some(key.into()));
-            assert_eq!(choice.generate_model(), gen_model);
-            assert_eq!(choice.edit_model(), edit_model);
+            let resolved = ResolvedImageModel::Fixed(gen_model, edit_model);
+            assert_eq!(choice.resolve(), resolved);
+            assert!(!resolved.is_auto());
             assert_eq!(
                 SelectedImageModels {
                     standard: StandardImageModel::Flux,
                     uncensored: choice,
                 }
                 .resolve(ChatModel::Uncensored),
-                (gen_model, edit_model)
+                resolved
             );
         }
         for retired in ["qwen", "unknown"] {
             assert_eq!(UncensoredImageModel::from_key(retired), None);
         }
-        assert_eq!(
-            UncensoredImageModel::default(),
-            UncensoredImageModel::Seedream
-        );
+        assert_eq!(UncensoredImageModel::default(), UncensoredImageModel::Auto);
         assert_eq!(
             ChatModels::from_chat(ChatModel::Uncensored),
             ChatModels {

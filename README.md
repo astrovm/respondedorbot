@@ -9,7 +9,7 @@ It streams replies, remembers conversations, understands media, tracks markets, 
 ## Features
 
 - **Chat.** AI chat with memory, web search, page reading (pages built by JavaScript load in headless Chromium), tools, and provider fallback.
-- **AI model.** Each chat picks its mode (`Normal` on OpenRouter or `Sin censura` on [Venice](https://venice.ai/venice-api) when a Venice key is set) and its image model in `/config`. In uncensored chats Venice handles chat replies, image descriptions and summaries of old messages; pictures default to OpenRouter (`Seedream 5.5`, with `FLUX 3.1`, `Nano Banana 3` and `GPT Image 2.6` also available) or use Venice's private uncensored models (`Chroma`, `Lustify v8`, `Anime (WAI)`, and `qwen-edit-uncensored` for edits without blurring adult content) when selected in `/config`.
+- **AI model.** Each chat picks its mode (`Normal` on OpenRouter or `Sin censura` on [Venice](https://venice.ai/venice-api) when a Venice key is set) and its image model in `/config`. In uncensored chats Venice handles chat replies, image descriptions and summaries of old messages; pictures default to `Auto` (the chat picks per request among the low-cost models: OpenRouter `Seedream 5.5`, or Venice's private uncensored `Chroma`, `Lustify v8`, `Anime (WAI)`, plus `Seedream 5.5` or `qwen-edit-uncensored` for edits, never auto-picking the pricier models) or use any fixed OpenRouter (`Seedream 5.5`, `FLUX 3.1`, `Nano Banana 3`, `GPT Image 2.6`) or Venice (`Chroma`, `Lustify v8`, `Anime (WAI)`) model selected in `/config`.
 - **Media.** Transcribes audio or YouTube captions and describes images or GIFs.
 - **YouTube summaries.** Summarizes YouTube videos from their existing captions.
 - **Conversation summaries.** Catches you up on what the chat said.

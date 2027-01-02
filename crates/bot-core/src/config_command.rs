@@ -307,10 +307,10 @@ fn image_description(locale: Locale, uncensored: bool) -> &'static str {
             "Which model creates and edits pictures in standard mode (OpenRouter, filtered; billed at actual cost and unused hold is refunded).\n\n• Seedream 5.5: fast and affordable (~7–9 credits, 10 credit hold).\n• FLUX 3.1: photorealistic and detailed (20 credit hold).\n• Nano Banana 3: strong edits and text (50 credit hold).\n• GPT Image 2.6: top quality (80 credit hold)."
         }
         (Locale::Es, true) => {
-            "Qué modelo genera y edita imágenes en modo sin censura.\n\nCon filtro (OpenRouter, cobra el costo real y devuelve lo que sobra de la reserva):\n• Seedream 5.5: rápido y económico (~7–9 créditos, reserva 10).\n• FLUX 3.1: realista y detallado (reserva 20 créditos).\n• Nano Banana 3: buenas ediciones y texto (reserva 50 créditos).\n• GPT Image 2.6: máxima calidad (reserva 80 créditos).\n\nSin censura (servidores privados de Venice, precio fijo):\n• Chroma: fotos realistas (2 créditos).\n• Lustify v8: adulto realista (2 créditos).\n• Anime (WAI): estilo anime (2 créditos).\n\nEditar fotos con modelos de Venice usa Qwen Edit Unrestricted (8 créditos, sin censura). Las imágenes bloqueadas por Venice no se cobran."
+            "Qué modelo genera y edita imágenes en modo sin censura.\n\n• Auto: el chat elige en cada pedido entre los modelos económicos — Seedream 5.5 (con filtro, hasta 10 créditos), Chroma (2 créditos, sin censura), Lustify v8 (2 créditos, sin censura) y Anime (WAI) (2 créditos, sin censura), además de Seedream o Qwen Edit (8 créditos) para editar fotos. Nunca elige automáticamente los más caros (FLUX, Nano Banana, GPT Image).\n\nCon filtro (OpenRouter, cobra el costo real y devuelve lo que sobra de la reserva):\n• Seedream 5.5: rápido y económico (~7–9 créditos, reserva 10).\n• FLUX 3.1: realista y detallado (reserva 20 créditos).\n• Nano Banana 3: buenas ediciones y texto (reserva 50 créditos).\n• GPT Image 2.6: máxima calidad (reserva 80 créditos).\n\nSin censura (servidores privados de Venice, precio fijo):\n• Chroma: fotos realistas (2 créditos).\n• Lustify v8: adulto realista (2 créditos).\n• Anime (WAI): estilo anime (2 créditos).\n\nEditar fotos con modelos de Venice usa Qwen Edit Unrestricted (8 créditos, sin censura). Las imágenes bloqueadas por Venice no se cobran."
         }
         (Locale::En, true) => {
-            "Which model creates and edits pictures in uncensored mode.\n\nFiltered (OpenRouter, billed at actual cost; unused hold is refunded):\n• Seedream 5.5: fast and affordable (~7–9 credits, 10 credit hold).\n• FLUX 3.1: photorealistic and detailed (20 credit hold).\n• Nano Banana 3: strong edits and text (50 credit hold).\n• GPT Image 2.6: top quality (80 credit hold).\n\nUncensored (Venice private servers, fixed price):\n• Chroma: realistic photos (2 credits).\n• Lustify v8: adult photorealistic (2 credits).\n• Anime (WAI): anime style (2 credits).\n\nPhoto edits with Venice models use Qwen Edit Unrestricted (8 credits, uncensored). Images blocked by Venice are not charged."
+            "Which model creates and edits pictures in uncensored mode.\n\n• Auto: the chat picks per request among the low-cost models — Seedream 5.5 (filtered, up to 10 credits), Chroma (2 credits, uncensored), Lustify v8 (2 credits, uncensored), and Anime (WAI) (2 credits, uncensored), plus Seedream or Qwen Edit (8 credits) for photo edits. Never auto-picks the pricier models (FLUX, Nano Banana, GPT Image).\n\nFiltered (OpenRouter, billed at actual cost; unused hold is refunded):\n• Seedream 5.5: fast and affordable (~7–9 credits, 10 credit hold).\n• FLUX 3.1: photorealistic and detailed (20 credit hold).\n• Nano Banana 3: strong edits and text (50 credit hold).\n• GPT Image 2.6: top quality (80 credit hold).\n\nUncensored (Venice private servers, fixed price):\n• Chroma: realistic photos (2 credits).\n• Lustify v8: adult photorealistic (2 credits).\n• Anime (WAI): anime style (2 credits).\n\nPhoto edits with Venice models use Qwen Edit Unrestricted (8 credits, uncensored). Images blocked by Venice are not charged."
         }
     }
 }
@@ -894,6 +894,45 @@ mod tests {
             assert_eq!(home.inline_keyboard[5][0].text, title);
         }
 
+        let default_uncensored = ChatConfig {
+            ai_model: ChatModel::Uncensored,
+            ..ChatConfig::default()
+        };
+        // Without Venice available, Auto falls back cleanly to Standard Seedream 5.5.
+        let (_, default_fallback_home) = render_config(&default_uncensored, Locale::En, PRIVATE);
+        assert_eq!(
+            default_fallback_home.inline_keyboard[5][0].text,
+            "Image model: Seedream 5.5"
+        );
+        for (locale, title, auto_hint, no_pricier_hint) in [
+            (
+                Locale::En,
+                "Image model: Auto",
+                "• Auto: the chat picks per request among the low-cost models",
+                "Never auto-picks the pricier models (FLUX, Nano Banana, GPT Image).",
+            ),
+            (
+                Locale::Es,
+                "Modelo de imagen: Auto",
+                "• Auto: el chat elige en cada pedido entre los modelos económicos",
+                "Nunca elige automáticamente los más caros (FLUX, Nano Banana, GPT Image).",
+            ),
+        ] {
+            let (text, page) =
+                render_config_page(&default_uncensored, locale, with_models(PRIVATE), "image");
+            assert!(text.contains(auto_hint), "{text}");
+            assert!(text.contains(no_pricier_hint), "{text}");
+            assert_eq!(
+                (
+                    page.inline_keyboard[0][0].text.as_str(),
+                    page.inline_keyboard[0][0].callback_data.as_deref()
+                ),
+                ("✓ Auto", Some("cfg:image:uncensored:auto"))
+            );
+            let (_, home) = render_config(&default_uncensored, locale, with_models(PRIVATE));
+            assert_eq!(home.inline_keyboard[6][0].text, title);
+        }
+
         let uncensored_config = ChatConfig {
             ai_model: ChatModel::Uncensored,
             ..standard_config
@@ -927,13 +966,14 @@ mod tests {
             assert!(text.starts_with(heading), "{text}");
             assert!(text.contains(filtered_hint), "{text}");
             assert!(text.contains(uncensored_hint), "{text}");
-            let buttons = page.inline_keyboard[..7]
+            let buttons = page.inline_keyboard[..8]
                 .iter()
                 .map(|row| (row[0].text.as_str(), row[0].callback_data.as_deref()))
                 .collect::<Vec<_>>();
             assert_eq!(
                 buttons,
                 [
+                    ("Auto", Some("cfg:image:uncensored:auto")),
                     ("Seedream 5.5", Some("cfg:image:uncensored:seedream")),
                     ("FLUX 3.1", Some("cfg:image:uncensored:flux")),
                     ("Nano Banana 3", Some("cfg:image:uncensored:nano_banana")),

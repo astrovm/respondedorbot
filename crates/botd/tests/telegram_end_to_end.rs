@@ -46,6 +46,10 @@ const UNCENSORED_MODEL: &str = "deepseek-v4-1-flash-1214-unrestricted";
 const PICTURE_PROMPT: &str = "e2e picture check";
 const PICTURE_ARGUMENTS: &str =
     r#"{"prompt":"a red cube on a white table","aspect_ratio":"16:9","caption":"Cubo"}"#;
+/// A message with this text makes the fake Venice pick `anime` in Auto mode.
+const AUTO_ANIME_PROMPT: &str = "e2e auto anime check";
+const AUTO_ANIME_ARGUMENTS: &str =
+    r#"{"prompt":"an anime red cube","aspect_ratio":"16:9","caption":"Cubo","model":"anime"}"#;
 /// A message with this text makes the fake Venice edit a photo first, without
 /// an explicit aspect ratio so Venice keeps the photo's shape.
 const EDIT_PICTURE_PROMPT: &str = "e2e edit picture check";
@@ -569,7 +573,10 @@ fn venice_completion(body: &Value) -> (&'static str, String) {
         } else if drawn {
             (json!(UNCENSORED_TASK_REPLY), Value::Null, "stop")
         } else {
-            let calls = calls("generate_image", PICTURE_ARGUMENTS);
+            // Exercise the full Chroma prompt limit through a scheduled task.
+            let arguments =
+                json!({"prompt": "á".repeat(7_500), "aspect_ratio": "16:9", "caption": "Cubo"});
+            let calls = calls("generate_image", &arguments.to_string());
             (Value::Null, calls, "tool_calls")
         };
         let message = json!({"role": "assistant", "content": content,
@@ -593,6 +600,9 @@ fn venice_completion(body: &Value) -> (&'static str, String) {
         (json!({"content": null, "tool_calls": calls}), "tool_calls")
     } else if asks(EDIT_PICTURE_PROMPT) {
         let calls = calls("generate_image", EDIT_PICTURE_ARGUMENTS);
+        (json!({"content": null, "tool_calls": calls}), "tool_calls")
+    } else if asks(AUTO_ANIME_PROMPT) {
+        let calls = calls("generate_image", AUTO_ANIME_ARGUMENTS);
         (json!({"content": null, "tool_calls": calls}), "tool_calls")
     } else if asks(PICTURE_PROMPT) {
         let calls = calls("generate_image", PICTURE_ARGUMENTS);
@@ -1158,6 +1168,28 @@ fn exercise_uncensored_model(
     assert!(sent[0].body["provider"].is_null());
     let prompt = sent[0].body["messages"].to_string();
     assert!(prompt.contains("synthetic personality"), "{prompt}");
+    let image_tool_schema = |request: &Recorded| {
+        request.body["tools"]
+            .as_array()
+            .and_then(|tools| {
+                tools
+                    .iter()
+                    .find(|tool| tool["function"]["name"] == "generate_image")
+            })
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        image_tool_schema(&sent[0])["function"]["parameters"]["properties"]["model"]["enum"],
+        json!(["seedream", "chroma", "lustify", "anime"])
+    );
+    let auto_properties = &image_tool_schema(&sent[0])["function"]["parameters"]["properties"];
+    assert_eq!(auto_properties["prompt"]["maxLength"], 7_500);
+    assert!(
+        auto_properties["model"]["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("Danbooru tags") && text.contains("Qwen Edit"))
+    );
     // The user pays exactly what Venice and OpenRouter reported.
     let starting = i64::from(STARTING_CREDITS);
     let paid = |calls: i64, openrouter_pics: i64, pictures: i64, edits: i64| {
@@ -1188,13 +1220,14 @@ fn exercise_uncensored_model(
             .collect::<Vec<_>>();
         (drawn, sent)
     };
-    // Uncensored mode defaults to Seedream 5.5 on OpenRouter while chat stays
-    // on Venice.
+    // Uncensored mode defaults to Auto: omitting `model` uses Seedream 5.5 on
+    // OpenRouter while chat stays on Venice.
     let ask = format!("/ask {PICTURE_PROMPT}");
     server.queue_update(private_message(first_update + 43, user_id, &ask));
-    server.wait_for("the default OpenRouter picture in uncensored mode", |_| {
-        billing.get_balance("user", user_id).ok() == Some(paid(3, 1, 0, 0))
-    })?;
+    server.wait_for(
+        "the default Auto OpenRouter picture in uncensored mode",
+        |_| billing.get_balance("user", user_id).ok() == Some(paid(3, 1, 0, 0)),
+    )?;
     assert_eq!(pictures().0.len(), 0);
     assert_eq!(pictures().1.len(), 1);
     let openrouter_drawn = requests(openrouter, "a red cube on a white table")
@@ -1207,28 +1240,54 @@ fn exercise_uncensored_model(
         "bytedance-seed/seedream-5-5"
     );
 
-    // Picking Chroma switches uncensored pictures to Venice's private model.
-    choose(first_update + 44, "cfg:image:uncensored:chroma", "✓ Chroma")?;
-    server.queue_update(private_message(first_update + 45, user_id, &ask));
-    server.wait_for("the Chroma picture to settle", |_| {
+    // Still in Auto mode, picking `anime` routes directly to Venice's private
+    // model and charges US$0.01 (200 units).
+    server.queue_update(private_message(
+        first_update + 44,
+        user_id,
+        &format!("/ask {AUTO_ANIME_PROMPT}"),
+    ));
+    server.wait_for("the Auto anime picture to settle", |_| {
         billing.get_balance("user", user_id).ok() == Some(paid(5, 1, 1, 0))
     })?;
     let (drawn, sent) = pictures();
-    assert_eq!(drawn.len(), 1, "{drawn:#?}");
+    assert_eq!((drawn.len(), sent.len()), (1, 2));
     assert_eq!(drawn[0].authorization, "Bearer synthetic-venice-key");
     assert_eq!(
         drawn[0].body,
+        json!({"model": "wai-Illustrious", "prompt": "an anime red cube",
+            "width": 1280, "height": 720, "format": "jpeg",
+            "safe_mode": false, "hide_watermark": true})
+    );
+
+    // Picking Chroma switches to a fixed Venice model and drops the `model`
+    // field from the `generate_image` tool schema.
+    choose(first_update + 45, "cfg:image:uncensored:chroma", "✓ Chroma")?;
+    server.queue_update(private_message(first_update + 46, user_id, &ask));
+    server.wait_for("the Chroma picture to settle", |_| {
+        billing.get_balance("user", user_id).ok() == Some(paid(7, 1, 2, 0))
+    })?;
+    let chroma_turn = requests(venice, PICTURE_PROMPT);
+    assert!(chroma_turn.last().is_some_and(|request| {
+        let properties = &image_tool_schema(request)["function"]["parameters"]["properties"];
+        properties["model"].is_null() && properties["prompt"]["maxLength"] == 7_500
+    }));
+    let (drawn, sent) = pictures();
+    assert_eq!(drawn.len(), 2, "{drawn:#?}");
+    assert_eq!(drawn[1].authorization, "Bearer synthetic-venice-key");
+    assert_eq!(
+        drawn[1].body,
         json!({"model": "chroma", "prompt": "a red cube on a white table",
             "width": 1280, "height": 720, "format": "jpeg",
             "safe_mode": false, "hide_watermark": true})
     );
-    assert_eq!(sent.len(), 2, "{sent:#?}");
-    assert!(sent[1].contains("image.jpg"), "{sent:#?}");
+    assert_eq!(sent.len(), 3, "{sent:#?}");
+    assert!(sent[2].contains("image.jpg"), "{sent:#?}");
 
     // One call schedules the task, one confirms it and two run it, with its
     // picture.
     let ask = format!("/ask {TASK_PROMPT}");
-    server.queue_update(private_message(first_update + 46, user_id, &ask));
+    server.queue_update(private_message(first_update + 47, user_id, &ask));
     server.wait_for("the uncensored task", |state| {
         state
             .sent_texts(user_id)
@@ -1236,13 +1295,15 @@ fn exercise_uncensored_model(
             .any(|text| text.contains(UNCENSORED_TASK_REPLY))
     })?;
     server.wait_for("the uncensored task to settle", |_| {
-        billing.get_balance("user", user_id).ok() == Some(paid(9, 1, 2, 0))
+        billing.get_balance("user", user_id).ok() == Some(paid(11, 1, 3, 0))
     })?;
     let (drawn, sent) = pictures();
-    assert_eq!((drawn.len(), sent.len()), (2, 3));
+    assert_eq!((drawn.len(), sent.len()), (3, 4));
+    assert_eq!(drawn[2].body["model"], "chroma");
+    assert_eq!(drawn[2].body["prompt"], "á".repeat(7_500));
 
     // One more call describes a photo.
-    let mut describe = private_message(first_update + 47, user_id, "/describe");
+    let mut describe = private_message(first_update + 48, user_id, "/describe");
     describe["message"]["reply_to_message"] = json!({
         "message_id": 1, "date": now(), "chat": {"id": user_id, "type": "private"},
         "from": {"id": user_id, "is_bot": false, "first_name": "Synthetic"},
@@ -1256,12 +1317,12 @@ fn exercise_uncensored_model(
             .any(|text| text == UNCENSORED_DESCRIPTION)
     })?;
     server.wait_for("the uncensored description to settle", |_| {
-        billing.get_balance("user", user_id).ok() == Some(paid(10, 1, 2, 0))
+        billing.get_balance("user", user_id).ok() == Some(paid(12, 1, 3, 0))
     })?;
 
     // Two calls edit a photo through Venice without the blur or a forced ratio.
     let mut edit = private_message(
-        first_update + 48,
+        first_update + 49,
         user_id,
         &format!("/ask {EDIT_PICTURE_PROMPT}"),
     );
@@ -1272,7 +1333,7 @@ fn exercise_uncensored_model(
     });
     server.queue_update(edit);
     server.wait_for("the uncensored photo edit to settle", |_| {
-        billing.get_balance("user", user_id).ok() == Some(paid(12, 1, 2, 1))
+        billing.get_balance("user", user_id).ok() == Some(paid(14, 1, 3, 1))
     })?;
     let all = server.state.requests();
     let edited = all
@@ -1300,19 +1361,19 @@ fn exercise_uncensored_model(
     // Switching the uncensored image model to Lustify v8 sends pixel
     // dimensions and charges US$0.01 (200 units).
     choose(
-        first_update + 49,
+        first_update + 50,
         "cfg:image:uncensored:lustify",
         "✓ Lustify v8",
     )?;
     let ask = format!("/ask {PICTURE_PROMPT}");
-    server.queue_update(private_message(first_update + 50, user_id, &ask));
+    server.queue_update(private_message(first_update + 51, user_id, &ask));
     server.wait_for("the Lustify picture to settle", |_| {
-        billing.get_balance("user", user_id).ok() == Some(paid(14, 1, 3, 1))
+        billing.get_balance("user", user_id).ok() == Some(paid(16, 1, 4, 1))
     })?;
     let (drawn, sent) = pictures();
-    assert_eq!((drawn.len(), sent.len()), (3, 4));
+    assert_eq!((drawn.len(), sent.len()), (4, 5));
     assert_eq!(
-        drawn[2].body,
+        drawn[3].body,
         json!({"model": "lustify-v8", "prompt": "a red cube on a white table",
             "width": 1280, "height": 720, "format": "jpeg",
             "safe_mode": false, "hide_watermark": true})
@@ -1335,10 +1396,10 @@ fn exercise_uncensored_model(
     assert_eq!(requests(openrouter, TASK_PROMPT).len(), 0);
     assert_eq!(requests(openrouter, "synthetic uncensored task").len(), 0);
 
-    choose(first_update + 51, "cfg:model:standard", "✓ Normal")?;
-    choose(first_update + 52, "cfg:image:standard:flux", "✓ FLUX 3.1")?;
+    choose(first_update + 52, "cfg:model:standard", "✓ Normal")?;
+    choose(first_update + 53, "cfg:image:standard:flux", "✓ FLUX 3.1")?;
     server.queue_update(private_message(
-        first_update + 53,
+        first_update + 54,
         user_id,
         "/ask con filtros",
     ));
@@ -1353,12 +1414,13 @@ fn exercise_uncensored_model(
     assert_eq!(sent.len(), 1, "{sent:#?}");
     assert_eq!(sent[0].authorization, "Bearer synthetic-ai-key");
     assert!(sent[0].body["venice_parameters"].is_null());
+    assert!(image_tool_schema(&sent[0])["function"]["parameters"]["properties"]["model"].is_null());
 
     // The standard chat draws with its chosen OpenRouter image model.
     let ask = format!("/ask {PICTURE_PROMPT}");
-    server.queue_update(private_message(first_update + 54, user_id, &ask));
-    server.wait_for("the standard picture", |_| pictures().1.len() == 5)?;
-    assert_eq!(pictures().0.len(), 3);
+    server.queue_update(private_message(first_update + 55, user_id, &ask));
+    server.wait_for("the standard picture", |_| pictures().1.len() == 6)?;
+    assert_eq!(pictures().0.len(), 4);
     let drawn = requests(openrouter, "a red cube on a white table")
         .into_iter()
         .filter(|request| request.body["modalities"] == json!(["image"]))
