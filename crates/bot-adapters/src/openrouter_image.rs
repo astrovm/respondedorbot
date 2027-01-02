@@ -22,7 +22,7 @@ pub struct SourceImage<'a> {
 pub struct ImageRequest<'a> {
     pub model: ImageModel,
     pub prompt: &'a str,
-    pub aspect_ratio: &'a str,
+    pub aspect_ratio: Option<&'a str>,
     pub source: Option<SourceImage<'a>>,
 }
 
@@ -32,6 +32,10 @@ pub struct ImageRequest<'a> {
 pub struct GeneratedImage {
     pub picture: Option<Picture>,
     pub text: String,
+    /// True when the provider flagged the response as a content violation
+    /// (for example Venice's `x-venice-is-content-violation: true`, which is
+    /// not charged).
+    pub content_violation: bool,
     pub generation_id: Option<String>,
     pub model: String,
     pub upstream_provider: Option<String>,
@@ -65,14 +69,25 @@ pub fn generate_image_with<T: OpenRouterTransport>(
             )},
         }));
     }
-    let body = serde_json::to_string(&json!({
-        "model": request.model.id,
-        "messages": [{"role": "user", "content": content}],
-        "modalities": request.model.modalities,
-        "image_config": {"aspect_ratio": request.aspect_ratio},
-        "usage": {"include": true},
-    }))
-    .map_err(request_json_error)?;
+    let mut payload = Map::from_iter([
+        ("model".to_owned(), json!(request.model.id)),
+        (
+            "messages".to_owned(),
+            json!([{"role": "user", "content": content}]),
+        ),
+        ("modalities".to_owned(), json!(request.model.modalities)),
+        ("usage".to_owned(), json!({"include": true})),
+    ]);
+    let aspect_ratio = request
+        .aspect_ratio
+        .or_else(|| request.source.is_none().then_some("1:1"));
+    if let Some(aspect_ratio) = aspect_ratio {
+        payload.insert(
+            "image_config".to_owned(),
+            json!({"aspect_ratio": aspect_ratio}),
+        );
+    }
+    let body = serde_json::to_string(&payload).map_err(request_json_error)?;
     let response = transport.post(&HttpRequest {
         url: completion_url(base_url)?,
         bearer_token: api_key.to_owned(),
@@ -107,6 +122,7 @@ pub fn generate_image_with<T: OpenRouterTransport>(
         text: text(message.get("content"))
             .or_else(|| text(message.get("refusal")))
             .unwrap_or_default(),
+        content_violation: false,
         generation_id: text(envelope.get("id")),
         model: text(envelope.get("model")).unwrap_or_else(|| request.model.id.to_owned()),
         upstream_provider: text(envelope.get("provider")),
@@ -166,7 +182,7 @@ mod tests {
         ImageRequest {
             model: SEEDREAM_IMAGE_MODEL,
             prompt: "a red cube on a white table",
-            aspect_ratio: "16:9",
+            aspect_ratio: Some("16:9"),
             source,
         }
     }
@@ -263,6 +279,36 @@ mod tests {
             body["messages"][0]["content"][1],
             json!({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/"}})
         );
+        assert_eq!(body["image_config"], json!({"aspect_ratio": "16:9"}));
+
+        // Omitting aspect_ratio defaults to 1:1 for new pictures, and omits
+        // image_config on photo edits so the model keeps the source shape.
+        let new_default = replying(200, &real_reply("data:image/png;base64,iVBORw=="));
+        generate_image_with(
+            &new_default,
+            "key",
+            "https://openrouter.test/api/v1",
+            &ImageRequest {
+                aspect_ratio: None,
+                ..request(None)
+            },
+        )?;
+        let body = serde_json::from_str::<Value>(&new_default.sent.borrow()[0].body)?;
+        assert_eq!(body["image_config"], json!({"aspect_ratio": "1:1"}));
+
+        let edit_default = replying(200, &real_reply("data:image/png;base64,iVBORw=="));
+        generate_image_with(
+            &edit_default,
+            "key",
+            "https://openrouter.test/api/v1",
+            &ImageRequest {
+                model: GPT_IMAGE_MODEL,
+                aspect_ratio: None,
+                ..request(Some(source))
+            },
+        )?;
+        let body = serde_json::from_str::<Value>(&edit_default.sent.borrow()[0].body)?;
+        assert!(body.get("image_config").is_none());
         Ok(())
     }
 

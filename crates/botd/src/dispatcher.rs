@@ -12410,7 +12410,7 @@ mod tests {
         let mut standard_only = model_dispatcher(ChatModel::Standard, false);
         assert_eq!(
             standard_only.dispatch(callback_update(
-                "cfg:image:uncensored:chroma",
+                "cfg:image:uncensored:lustify",
                 "private",
                 Some("es")
             )),

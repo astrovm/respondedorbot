@@ -312,6 +312,11 @@ where
         self
     }
 
+    #[cfg(test)]
+    pub(crate) const fn executor(&self) -> &Executor {
+        &self.executor
+    }
+
     #[must_use]
     pub fn with_claim_token(mut self, claim_token: impl Into<String>) -> Self {
         self.claim_token = claim_token.into();

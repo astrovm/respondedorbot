@@ -217,7 +217,7 @@ pub fn build_task_scheduler(
         },
     )));
     let journal = RedisTaskStore::new(options.redis_endpoint)?;
-    let mut executor =
+    let executor =
         NativeTaskExecutor::new(provider, billing, messenger, journal, StderrTaskDiagnostics)
             .with_member_filter(Box::new(ChatIgnoredMembers::new(
                 Box::new(ChatBanRepository::new(options.database_url)),
@@ -226,11 +226,14 @@ pub fn build_task_scheduler(
                     options.telegram_token,
                     options.redis_endpoint,
                 )),
-            )));
-    // Without Venice a stored choice waits and tasks use the standard model.
-    if options.venice.is_some() {
-        executor = executor.with_chat_models(stored_chat_models(options.database_url));
-    }
+            )))
+            // Read stored image and chat models even without Venice; without a
+            // Venice key, chat mode normalizes to standard while preserving the
+            // chat's selected standard image model.
+            .with_chat_models(stored_chat_models(
+                options.database_url,
+                options.venice.is_some(),
+            ));
     Ok(TaskScheduler::new(
         RedisTaskStore::new(options.redis_endpoint)?,
         executor,
@@ -276,7 +279,7 @@ mod tests {
             (Some(""), None),
             (Some("synthetic-search-key"), Some(&venice)),
         ] {
-            let result = build_task_scheduler(TaskServiceOptions {
+            let scheduler = build_task_scheduler(TaskServiceOptions {
                 redis_endpoint: &RedisEndpoint {
                     host: "synthetic.invalid".to_owned(),
                     port: 6379,
@@ -294,9 +297,81 @@ mod tests {
                 owner_token: "synthetic-owner",
                 mode: SchedulerMode::Authoritative,
                 telegram_delivery: TelegramDeliveryCoordinator::default(),
-            });
-            assert!(result.is_ok());
+            })?;
+            // Both with and without Venice, the scheduler reads stored chat
+            // settings (and propagates read failures instead of falling back).
+            assert!(scheduler.executor().read_chat_models("1").is_err());
         }
+        crate::test_env::database_url().map_or(Ok(()), |url| {
+            assert_scheduler_reads_stored_image_models(&url, &pricing, &venice)
+        })
+    }
+
+    fn assert_scheduler_reads_stored_image_models(
+        database_url: &str,
+        pricing: &Arc<OpenRouterPricingCache>,
+        venice: &VeniceOptions,
+    ) -> crate::test_env::TestResult {
+        use bot_adapters::chat_config::ChatConfigRepository;
+        use bot_core::chat_config::ChatConfig;
+        use bot_core::chat_model::ChatModel;
+        use bot_core::image_model::{
+            ChatModels, SelectedImageModels, StandardImageModel, UncensoredImageModel,
+        };
+
+        let chat = crate::test_env::unique("task-service-models");
+        ChatConfigRepository::new(database_url).set(
+            &chat,
+            &ChatConfig {
+                ai_model: ChatModel::Uncensored,
+                image_model: StandardImageModel::Flux,
+                uncensored_image_model: UncensoredImageModel::Lustify,
+                ..ChatConfig::default()
+            },
+        )?;
+        let make = |venice| {
+            build_task_scheduler(TaskServiceOptions {
+                redis_endpoint: &RedisEndpoint {
+                    host: "synthetic.invalid".to_owned(),
+                    port: 6379,
+                    password: None,
+                },
+                database_url,
+                telegram_token: "synthetic-token",
+                openrouter_api_key: "synthetic-key",
+                openrouter_base_url: "https://synthetic.invalid/api/v1",
+                openrouter_pricing: Arc::clone(pricing),
+                venice,
+                firecrawl_api_key: None,
+                coinmarketcap_key: None,
+                system_prompt: "synthetic persona",
+                owner_token: "synthetic-owner",
+                mode: SchedulerMode::Authoritative,
+                telegram_delivery: TelegramDeliveryCoordinator::default(),
+            })
+        };
+        let without_venice = make(None)?;
+        assert_eq!(
+            without_venice.executor().read_chat_models(&chat),
+            Ok(ChatModels {
+                chat: ChatModel::Standard,
+                images: SelectedImageModels {
+                    standard: StandardImageModel::Flux,
+                    uncensored: UncensoredImageModel::Lustify,
+                },
+            })
+        );
+        let with_venice = make(Some(venice))?;
+        assert_eq!(
+            with_venice.executor().read_chat_models(&chat),
+            Ok(ChatModels {
+                chat: ChatModel::Uncensored,
+                images: SelectedImageModels {
+                    standard: StandardImageModel::Flux,
+                    uncensored: UncensoredImageModel::Lustify,
+                },
+            })
+        );
         Ok(())
     }
 

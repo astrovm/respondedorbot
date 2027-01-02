@@ -1,14 +1,20 @@
-//! Picture generation and photo editing through Venice's image API.
+//! Picture generation and photo editing through Venice's private image models.
 //! `/image/generate` returns base64 in `images`; `/image/edit` returns the
-//! edited image bytes directly. Neither reply says what it cost, so a picture
-//! costs the model's published price.
+//! edited image bytes directly. Neither reply says what it cost, so a verified,
+//! decodable picture costs the model's published price. Replies flagged by
+//! Venice as a content violation (`x-venice-is-content-violation: true`) or
+//! without decodable image bytes are dropped and not charged.
 
 use std::collections::BTreeMap;
+use std::io::Cursor;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use bot_core::provider_pricing::ImageModel;
+use bot_core::media_reply::classify_media;
+use image::ImageFormat;
 use serde_json::{Map, Value, json};
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::openrouter_chat::{
     HttpRequest, OpenRouterChatError, OpenRouterTransport, endpoint_url, http_error, invalid_json,
@@ -31,24 +37,16 @@ pub fn generate_venice_image_with<T: OpenRouterTransport>(
     if let Some(source) = request.source {
         return edit_venice_image_with(transport, api_key, base_url, request, source);
     }
-    let mut payload = Map::from_iter([
+    let (width, height) = canvas_dimensions(request.aspect_ratio.unwrap_or("1:1"));
+    let payload = Map::from_iter([
         ("model".to_owned(), json!(request.model.id)),
         ("prompt".to_owned(), json!(request.prompt)),
+        ("width".to_owned(), json!(width)),
+        ("height".to_owned(), json!(height)),
         ("format".to_owned(), json!("jpeg")),
         ("safe_mode".to_owned(), json!(false)),
         ("hide_watermark".to_owned(), json!(true)),
     ]);
-    if let Some(resolution) = request.model.resolution {
-        payload.insert(
-            "aspect_ratio".to_owned(),
-            json!(venice_aspect_ratio(request.model, request.aspect_ratio)),
-        );
-        payload.insert("resolution".to_owned(), json!(resolution));
-    } else {
-        let (width, height) = canvas_dimensions(request.aspect_ratio);
-        payload.insert("width".to_owned(), json!(width));
-        payload.insert("height".to_owned(), json!(height));
-    }
     let body = serde_json::to_string(&payload).map_err(request_json_error)?;
     let response = transport.post(&HttpRequest {
         url: endpoint_url(base_url, "image/generate")?,
@@ -63,21 +61,24 @@ pub fn generate_venice_image_with<T: OpenRouterTransport>(
         ));
     }
     let envelope = serde_json::from_str::<Value>(&response.body).map_err(invalid_json)?;
-    let picture = envelope
-        .get("images")
-        .and_then(Value::as_array)
-        .ok_or(OpenRouterChatError::MalformedResponse)?
-        .iter()
-        .filter_map(Value::as_str)
-        .filter_map(|data| BASE64_STANDARD.decode(data.trim()).ok())
-        .find(|bytes| !bytes.is_empty());
+    let content_violation = is_content_violation(&response.headers);
+    let picture = if content_violation {
+        None
+    } else {
+        envelope
+            .get("images")
+            .and_then(Value::as_array)
+            .ok_or(OpenRouterChatError::MalformedResponse)?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|data| BASE64_STANDARD.decode(data.trim()).ok())
+            .find_map(verified_picture)
+    };
     let usage = published_usage(picture.is_some(), request.model.max_usd_micros);
     Ok(GeneratedImage {
-        picture: picture.map(|bytes| Picture {
-            content_type: "image/jpeg".to_owned(),
-            bytes,
-        }),
+        picture,
         text: String::new(),
+        content_violation,
         generation_id: envelope
             .get("id")
             .and_then(Value::as_str)
@@ -102,15 +103,11 @@ fn edit_venice_image_with<T: OpenRouterTransport>(
             "image".to_owned(),
             json!(BASE64_STANDARD.encode(source.bytes)),
         ),
-        (
-            "aspect_ratio".to_owned(),
-            json!(venice_aspect_ratio(request.model, request.aspect_ratio)),
-        ),
         ("output_format".to_owned(), json!("jpeg")),
         ("safe_mode".to_owned(), json!(false)),
     ]);
-    if let Some(resolution) = request.model.resolution {
-        payload.insert("resolution".to_owned(), json!(resolution));
+    if let Some(aspect_ratio) = request.aspect_ratio {
+        payload.insert("aspect_ratio".to_owned(), json!(aspect_ratio));
     }
     let body = serde_json::to_string(&payload).map_err(request_json_error)?;
     let response = transport.post_bytes(&HttpRequest {
@@ -122,19 +119,21 @@ fn edit_venice_image_with<T: OpenRouterTransport>(
         let body = String::from_utf8_lossy(&response.body);
         return Err(http_error(response.status_code, &body, &response.headers));
     }
-    let content_type = response_content_type(&response.headers);
     let generation_id = header_value(&response.headers, "x-inference-request-id")
         .or_else(|| header_value(&response.headers, "x-request-id"));
     let model = header_value(&response.headers, "x-venice-model-id")
         .unwrap_or_else(|| request.model.id.to_owned());
-    let picture = (!response.body.is_empty()).then_some(Picture {
-        content_type,
-        bytes: response.body,
-    });
+    let content_violation = is_content_violation(&response.headers);
+    let picture = if content_violation {
+        None
+    } else {
+        verified_picture(response.body)
+    };
     let usage = published_usage(picture.is_some(), request.model.max_usd_micros);
     Ok(GeneratedImage {
         picture,
         text: String::new(),
+        content_violation,
         generation_id,
         model,
         upstream_provider: None,
@@ -142,12 +141,62 @@ fn edit_venice_image_with<T: OpenRouterTransport>(
     })
 }
 
-fn venice_aspect_ratio(model: ImageModel, requested: &str) -> &str {
-    if requested == "4:3" {
-        model.fallback_4_3.unwrap_or(requested)
-    } else {
-        requested
+/// Maximum decoded PNG pixel buffer accepted from Venice (64 MiB).
+const MAX_PNG_DECODE_BYTES: usize = 64 * 1024 * 1024;
+/// Mandatory 12-byte PNG `IEND` trailer (0 length + `IEND` + CRC `0xAE426082`).
+const PNG_IEND_CHUNK: &[u8] = b"\x00\x00\x00\x00IEND\xAE\x42\x60\x82";
+
+/// Verifies the payload decodes as a valid JPEG (strict mode with EOI), PNG
+/// (decoded through `IEND` with no trailing bytes), or WebP image so
+/// truncated, corrupt, or non-image HTTP 200 responses are never billed or
+/// sent to Telegram.
+fn verified_picture(bytes: Vec<u8>) -> Option<Picture> {
+    let media = classify_media("", &bytes, "").ok()?;
+    let valid = match media.content_type.as_str() {
+        "image/jpeg" => {
+            let options = DecoderOptions::default().set_strict_mode(true);
+            bytes.ends_with(b"\xFF\xD9")
+                && JpegDecoder::new_with_options(Cursor::new(&bytes), options)
+                    .decode()
+                    .is_ok()
+        }
+        "image/png" => valid_png(&bytes),
+        "image/webp" => image::load_from_memory_with_format(&bytes, ImageFormat::WebP).is_ok(),
+        _ => false,
+    };
+    valid.then_some(Picture {
+        content_type: media.content_type,
+        bytes,
+    })
+}
+
+const fn within_png_decode_limit(size: usize) -> bool {
+    size <= MAX_PNG_DECODE_BYTES
+}
+
+fn valid_png(bytes: &[u8]) -> bool {
+    if !bytes.ends_with(PNG_IEND_CHUNK) {
+        return false;
     }
+    let limits = png::Limits {
+        bytes: MAX_PNG_DECODE_BYTES,
+    };
+    let Ok(mut reader) = png::Decoder::new_with_limits(Cursor::new(bytes), limits).read_info()
+    else {
+        return false;
+    };
+    reader
+        .output_buffer_size()
+        .filter(|&size| within_png_decode_limit(size))
+        .is_some_and(|size| {
+            let mut buffer = vec![0; size];
+            reader.next_frame(&mut buffer).is_ok() && reader.finish().is_ok()
+        })
+}
+
+fn is_content_violation(headers: &BTreeMap<String, String>) -> bool {
+    header_value(headers, "x-venice-is-content-violation")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
 /// Exact-canvas pixel sizes divisible by 16 with max side 1280, matching
@@ -178,16 +227,6 @@ fn header_value(headers: &BTreeMap<String, String>, name: &str) -> Option<String
         .map(str::to_owned)
 }
 
-fn response_content_type(headers: &BTreeMap<String, String>) -> String {
-    headers
-        .get("content-type")
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_else(|| "image/jpeg".to_owned())
-}
-
 /// Micro-dollars as an exact decimal number of dollars.
 fn dollars(usd_micros: i128) -> String {
     format!("{}.{:06}", usd_micros / 1_000_000, usd_micros % 1_000_000)
@@ -197,17 +236,41 @@ fn dollars(usd_micros: i128) -> String {
 mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::io::Cursor;
 
     use bot_core::provider_pricing::{
-        ImageModel, VENICE_CHROMA_IMAGE_MODEL, VENICE_QWEN_EDIT_MODEL, VENICE_QWEN_IMAGE_MODEL,
-        VENICE_QWEN_UNRESTRICTED_EDIT_MODEL, VENICE_SEEDREAM_EDIT_MODEL,
-        VENICE_SEEDREAM_IMAGE_MODEL,
+        ImageModel, VENICE_ANIME_IMAGE_MODEL, VENICE_CHROMA_IMAGE_MODEL,
+        VENICE_LUSTIFY_IMAGE_MODEL, VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
     };
+    use image::{ImageFormat, Rgb, RgbImage};
 
     use super::*;
     use crate::openrouter_chat::{BinaryHttpResponse, HttpResponse};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn tiny_image(format: ImageFormat) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut out = Cursor::new(Vec::new());
+        RgbImage::from_pixel(1, 1, Rgb([255, 0, 0])).write_to(&mut out, format)?;
+        Ok(out.into_inner())
+    }
+
+    fn valid_reply() -> Result<(Vec<u8>, String), Box<dyn std::error::Error>> {
+        let jpeg = tiny_image(ImageFormat::Jpeg)?;
+        let body = json!({
+            "id": "generate-image-1",
+            "images": [BASE64_STANDARD.encode(&jpeg)],
+            "request": null,
+            "timing": {
+                "inferenceDuration": 1,
+                "inferencePreprocessingTime": 1,
+                "inferenceQueueTime": 1,
+                "total": 3,
+            },
+        })
+        .to_string();
+        Ok((jpeg, body))
+    }
 
     struct Transport {
         reply: Result<HttpResponse, OpenRouterChatError>,
@@ -231,16 +294,24 @@ mod tests {
     }
 
     fn replying(status_code: u16, body: &str) -> Transport {
+        replying_with_headers(status_code, body, &[])
+    }
+
+    fn replying_with_headers(status_code: u16, body: &str, headers: &[(&str, &str)]) -> Transport {
+        let header_map: BTreeMap<String, String> = headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
         Transport {
             reply: Ok(HttpResponse {
                 status_code,
                 body: body.to_owned(),
-                headers: BTreeMap::new(),
+                headers: header_map.clone(),
             }),
             binary_reply: Ok(BinaryHttpResponse {
                 status_code,
                 body: body.as_bytes().to_vec(),
-                headers: BTreeMap::new(),
+                headers: header_map,
             }),
             sent: RefCell::new(Vec::new()),
         }
@@ -282,8 +353,8 @@ mod tests {
             transport,
             api_key,
             base_url,
-            VENICE_SEEDREAM_IMAGE_MODEL,
-            "16:9",
+            VENICE_CHROMA_IMAGE_MODEL,
+            Some("16:9"),
         )
     }
 
@@ -292,7 +363,7 @@ mod tests {
         api_key: &str,
         base_url: &str,
         model: ImageModel,
-        aspect_ratio: &str,
+        aspect_ratio: Option<&str>,
     ) -> Result<GeneratedImage, OpenRouterChatError> {
         generate_venice_image_with(
             transport,
@@ -312,7 +383,7 @@ mod tests {
         api_key: &str,
         base_url: &str,
         model: ImageModel,
-        aspect_ratio: &str,
+        aspect_ratio: Option<&str>,
     ) -> Result<GeneratedImage, OpenRouterChatError> {
         generate_venice_image_with(
             transport,
@@ -331,26 +402,24 @@ mod tests {
     }
 
     const BASE: &str = "https://venice.test/api/v1/";
-    /// Venice's documented reply, with a tiny picture.
-    const REPLY: &str = r#"{"id": "generate-image-1", "images": ["/9j/4A=="], "request": null,
-        "timing": {"inferenceDuration": 1, "inferencePreprocessingTime": 1,
-            "inferenceQueueTime": 1, "total": 3}}"#;
 
     #[test]
     fn a_picture_comes_back_decoded_at_the_published_price() -> TestResult {
-        let transport = replying(200, REPLY);
+        let (jpeg, reply) = valid_reply()?;
+        let transport = replying(200, &reply);
         assert_eq!(
             generate(&transport, " key ", BASE)?,
             GeneratedImage {
                 picture: Some(Picture {
                     content_type: "image/jpeg".to_owned(),
-                    bytes: b"\xFF\xD8\xFF\xE0".to_vec(),
+                    bytes: jpeg,
                 }),
                 text: String::new(),
+                content_violation: false,
                 generation_id: Some("generate-image-1".to_owned()),
-                model: "seedream-v5-5".to_owned(),
+                model: "chroma".to_owned(),
                 upstream_provider: None,
-                usage: Map::from_iter([("cost".to_owned(), json!("0.030000"))]),
+                usage: Map::from_iter([("cost".to_owned(), json!("0.010000"))]),
             }
         );
         let sent = transport.sent.borrow();
@@ -359,10 +428,10 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&sent[0].body)?,
             json!({
-                "model": "seedream-v5-5",
+                "model": "chroma",
                 "prompt": "a red cube on a white table",
-                "aspect_ratio": "16:9",
-                "resolution": "1K",
+                "width": 1280,
+                "height": 720,
                 "format": "jpeg",
                 "safe_mode": false,
                 "hide_watermark": true,
@@ -372,45 +441,25 @@ mod tests {
     }
 
     #[test]
-    fn exact_canvas_and_fallback_aspect_ratio_models_send_valid_venice_payloads() -> TestResult {
-        // Models without 4:3 support map 4:3 to their configured fallback.
-        let qwen_transport = replying(200, REPLY);
-        let qwen = generate_with(&qwen_transport, "key", BASE, VENICE_QWEN_IMAGE_MODEL, "4:3")?;
-        assert_eq!(qwen.model, "qwen-image-3-5");
-        assert_eq!(qwen.usage.get("cost"), Some(&json!("0.020000")));
-        let body = serde_json::from_str::<Value>(&qwen_transport.sent.borrow()[0].body)?;
-        assert_eq!(body["aspect_ratio"], "3:2");
-        assert_eq!(body["resolution"], "1K");
-
-        // Models with 4:3 support keep 4:3 unchanged.
-        let seedream_4_3 = replying(200, REPLY);
-        generate_with(
-            &seedream_4_3,
-            "key",
-            BASE,
-            VENICE_SEEDREAM_IMAGE_MODEL,
-            "4:3",
-        )?;
-        let body = serde_json::from_str::<Value>(&seedream_4_3.sent.borrow()[0].body)?;
-        assert_eq!(body["aspect_ratio"], "4:3");
-
-        // Exact-canvas private models send pixel width and height, never resolution.
-        for (ratio, width, height) in [
-            ("1:1", 1024, 1024),
-            ("4:3", 1152, 864),
-            ("3:4", 864, 1152),
-            ("16:9", 1280, 720),
-            ("9:16", 720, 1280),
+    fn private_models_send_exact_canvas_dimensions_and_default_square() -> TestResult {
+        let (_, reply) = valid_reply()?;
+        for (model, ratio, width, height) in [
+            (VENICE_CHROMA_IMAGE_MODEL, None, 1024, 1024),
+            (VENICE_CHROMA_IMAGE_MODEL, Some("1:1"), 1024, 1024),
+            (VENICE_LUSTIFY_IMAGE_MODEL, Some("4:3"), 1152, 864),
+            (VENICE_ANIME_IMAGE_MODEL, Some("3:4"), 864, 1152),
+            (VENICE_CHROMA_IMAGE_MODEL, Some("16:9"), 1280, 720),
+            (VENICE_LUSTIFY_IMAGE_MODEL, Some("9:16"), 720, 1280),
         ] {
-            let transport = replying(200, REPLY);
-            let image = generate_with(&transport, "key", BASE, VENICE_CHROMA_IMAGE_MODEL, ratio)?;
-            assert_eq!(image.model, "chroma");
+            let transport = replying(200, &reply);
+            let image = generate_with(&transport, "key", BASE, model, ratio)?;
+            assert_eq!(image.model, model.id);
             assert_eq!(image.usage.get("cost"), Some(&json!("0.010000")));
             let body = serde_json::from_str::<Value>(&transport.sent.borrow()[0].body)?;
             assert_eq!(
                 body,
                 json!({
-                    "model": "chroma",
+                    "model": model.id,
                     "prompt": "a red cube on a white table",
                     "width": width,
                     "height": height,
@@ -425,29 +474,36 @@ mod tests {
 
     #[test]
     fn an_edit_posts_base64_and_returns_raw_image_bytes_at_its_published_price() -> TestResult {
-        let raw_png = b"\x89PNG\r\n\x1A\n\xFF\xFEedited";
+        let raw_png = tiny_image(ImageFormat::Png)?;
         let transport = replying_bytes(
             200,
-            raw_png,
+            &raw_png,
             &[
-                ("content-type", "IMAGE/PNG; charset=binary"),
+                ("content-type", "IMAGE/JPEG"),
                 ("x-inference-request-id", " inf-1 "),
                 ("x-request-id", "req-fallback"),
-                ("x-venice-model-id", " seedream-v5-5-edit "),
+                ("x-venice-model-id", " qwen-edit-uncensored "),
             ],
         );
         assert_eq!(
-            edit_with(&transport, " key ", BASE, VENICE_SEEDREAM_EDIT_MODEL, "4:3",)?,
+            edit_with(
+                &transport,
+                " key ",
+                BASE,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                Some("4:3"),
+            )?,
             GeneratedImage {
                 picture: Some(Picture {
                     content_type: "image/png".to_owned(),
-                    bytes: raw_png.to_vec(),
+                    bytes: raw_png,
                 }),
                 text: String::new(),
+                content_violation: false,
                 generation_id: Some("inf-1".to_owned()),
-                model: "seedream-v5-5-edit".to_owned(),
+                model: "qwen-edit-uncensored".to_owned(),
                 upstream_provider: None,
-                usage: Map::from_iter([("cost".to_owned(), json!("0.042000"))]),
+                usage: Map::from_iter([("cost".to_owned(), json!("0.040000"))]),
             }
         );
         let sent = transport.sent.borrow();
@@ -456,11 +512,10 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&sent[0].body)?,
             json!({
-                "model": "seedream-v5-5-edit",
+                "model": "qwen-edit-uncensored",
                 "prompt": "make the cube blue",
                 "image": BASE64_STANDARD.encode(b"\xFF\xD8\xFF\xE0src"),
                 "aspect_ratio": "4:3",
-                "resolution": "1K",
                 "output_format": "jpeg",
                 "safe_mode": false,
             })
@@ -469,13 +524,12 @@ mod tests {
     }
 
     #[test]
-    fn resolutionless_and_fallback_edits_and_empty_edit_replies_work() -> TestResult {
-        let raw_jpeg = b"\xFF\xD8\xFF\xE0edited";
+    fn edits_without_aspect_ratio_omit_it_and_fall_back_on_request_headers() -> TestResult {
+        let raw_webp = tiny_image(ImageFormat::WebP)?;
         let transport = replying_bytes(
             200,
-            raw_jpeg,
+            &raw_webp,
             &[
-                ("content-type", " ; charset=binary"),
                 ("x-inference-request-id", "   "),
                 ("x-request-id", " req-2 "),
                 ("x-venice-model-id", ""),
@@ -486,49 +540,161 @@ mod tests {
             "key",
             BASE,
             VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
-            "4:3",
+            None,
         )?;
         assert_eq!(
             image.picture,
             Some(Picture {
-                content_type: "image/jpeg".to_owned(),
-                bytes: raw_jpeg.to_vec(),
+                content_type: "image/webp".to_owned(),
+                bytes: raw_webp,
             })
         );
         assert_eq!(image.generation_id.as_deref(), Some("req-2"));
         assert_eq!(image.model, "qwen-edit-uncensored");
         assert_eq!(image.usage.get("cost"), Some(&json!("0.040000")));
         let body = serde_json::from_str::<Value>(&transport.sent.borrow()[0].body)?;
+        assert!(body.get("aspect_ratio").is_none());
         assert!(body.get("resolution").is_none());
-        assert_eq!(body["aspect_ratio"], "4:3");
-
-        let qwen_edit = replying_bytes(200, raw_jpeg, &[]);
-        let qwen_image = edit_with(&qwen_edit, "key", BASE, VENICE_QWEN_EDIT_MODEL, "4:3")?;
-        assert_eq!(qwen_image.usage.get("cost"), Some(&json!("0.030000")));
-        let body = serde_json::from_str::<Value>(&qwen_edit.sent.borrow()[0].body)?;
-        assert_eq!(body["aspect_ratio"], "3:2");
-        assert_eq!(body["resolution"], "1K");
-
-        let empty = edit_with(
-            &replying_bytes(200, b"", &[]),
-            "key",
-            BASE,
-            VENICE_SEEDREAM_EDIT_MODEL,
-            "1:1",
-        )?;
-        assert_eq!(empty.picture, None);
-        assert_eq!(empty.generation_id, None);
-        assert!(empty.usage.is_empty());
         Ok(())
     }
 
     #[test]
-    fn a_reply_without_a_picture_is_free() -> TestResult {
-        for images in ["[]", r#"[""]"#, r#"["not base64"]"#, "[7]"] {
+    fn non_image_truncated_and_empty_replies_are_free() -> TestResult {
+        // Build a real multi-block 64x64 JPEG so mid-scan truncation, middle
+        // corruption, and missing EOI markers are all exercised.
+        let mut big_jpeg_out = Cursor::new(Vec::new());
+        let big_img = RgbImage::from_fn(64, 64, |x, y| {
+            Rgb([
+                u8::try_from((x * 7 + y * 3) % 256).unwrap_or(0),
+                u8::try_from((x * 11 + y * 5) % 256).unwrap_or(0),
+                u8::try_from((x * 13 + y * 17) % 256).unwrap_or(0),
+            ])
+        });
+        big_img.write_to(&mut big_jpeg_out, ImageFormat::Jpeg)?;
+        let full_jpeg = big_jpeg_out.into_inner();
+        let tiny_cut_jpeg = full_jpeg[..full_jpeg.len() / 20].to_vec();
+        let half_jpeg = full_jpeg[..full_jpeg.len() / 2].to_vec();
+        let missing_eoi_jpeg = full_jpeg[..full_jpeg.len() - 2].to_vec();
+        let mut corrupt_mid_jpeg = full_jpeg.clone();
+        let mid = corrupt_mid_jpeg.len() * 3 / 5;
+        // Invalid unstuffed marker inside entropy-coded scan data.
+        corrupt_mid_jpeg[mid] = 0xFF;
+        corrupt_mid_jpeg[mid + 1] = 0xAA;
+
+        let png_crc32 = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        };
+        let rewrite_ihdr_dims = |png: &[u8], width: u32, height: u32| -> Vec<u8> {
+            let mut out = png.to_vec();
+            out[16..20].copy_from_slice(&width.to_be_bytes());
+            out[20..24].copy_from_slice(&height.to_be_bytes());
+            let crc = png_crc32(&out[12..29]);
+            out[29..33].copy_from_slice(&crc.to_be_bytes());
+            out
+        };
+
+        assert!(within_png_decode_limit(MAX_PNG_DECODE_BYTES));
+        assert!(!within_png_decode_limit(MAX_PNG_DECODE_BYTES + 1));
+
+        let full_png = tiny_image(ImageFormat::Png)?;
+        let missing_iend_crc_png = full_png[..full_png.len() - 4].to_vec();
+        // Flip a byte in IHDR without updating its CRC while keeping IEND intact.
+        let mut corrupt_ihdr_png = full_png.clone();
+        corrupt_ihdr_png[16] ^= 0xFF;
+        // Flip a byte inside the IDAT payload while keeping the IEND trailer intact.
+        let mut corrupt_idat_png = full_png.clone();
+        let idat_offset = full_png.len() - 18;
+        corrupt_idat_png[idat_offset] ^= 0xFF;
+        // Insert a truncated 32-byte tEXt chunk header immediately before IEND.
+        let mut trailing_chunk_png = full_png[..full_png.len() - 12].to_vec();
+        trailing_chunk_png.extend_from_slice(&[0x00, 0x00, 0x00, 0x20, b't', b'E', b'X', b't']);
+        trailing_chunk_png.extend_from_slice(&full_png[full_png.len() - 12..]);
+        // Append trailing bytes after a valid PNG's IEND.
+        let mut after_iend_png = full_png.clone();
+        after_iend_png.extend_from_slice(&[0x00, 0x00, 0x00, 0x20, b't', b'E', b'X', b't']);
+        // Valid CRCs throughout, but IHDR declares height=2 while IDAT has 1 row
+        // (only rejected by `next_frame()`, not `finish()`).
+        let short_row_png = rewrite_ihdr_dims(&full_png, 1, 2);
+        // Valid IHDR CRC declaring 8192x8192 RGB (~192 MiB decoded) and
+        // 1_000_000x1_000_000 RGB (3 TB decoded); both must reject before
+        // allocating the output buffer.
+        let huge_png = rewrite_ihdr_dims(&full_png, 8_192, 8_192);
+        let bomb_png = rewrite_ihdr_dims(&full_png, 1_000_000, 1_000_000);
+
+        let full_webp = tiny_image(ImageFormat::WebP)?;
+        let truncated_webp = full_webp[..full_webp.len() - 4].to_vec();
+
+        for images in [
+            "[]".to_owned(),
+            r#"[""]"#.to_owned(),
+            r#"["not base64"]"#.to_owned(),
+            r#"["SGVsbG8="]"#.to_owned(),
+            // Only JPEG magic bytes, not a decodable JPEG.
+            r#"["/9j/4A=="]"#.to_owned(),
+            json!([BASE64_STANDARD.encode(&tiny_cut_jpeg)]).to_string(),
+            json!([BASE64_STANDARD.encode(&half_jpeg)]).to_string(),
+            json!([BASE64_STANDARD.encode(&missing_eoi_jpeg)]).to_string(),
+            json!([BASE64_STANDARD.encode(&corrupt_mid_jpeg)]).to_string(),
+            json!([BASE64_STANDARD.encode(&missing_iend_crc_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&corrupt_ihdr_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&corrupt_idat_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&trailing_chunk_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&after_iend_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&short_row_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&huge_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&bomb_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&truncated_webp)]).to_string(),
+            "[7]".to_owned(),
+        ] {
             let body = format!(r#"{{"images": {images}}}"#);
             let image = generate(&replying(200, &body), "key", BASE)?;
             assert_eq!(image.picture, None);
             assert_eq!(image.text, "");
+            assert!(!image.content_violation);
+            assert_eq!(image.generation_id, None);
+            assert!(image.usage.is_empty());
+        }
+        for (body, content_type) in [
+            (b"".as_slice(), "image/jpeg"),
+            (b"\xFF\xD8\xFF".as_slice(), "image/jpeg"),
+            (b"\xFF\xD8\xFF\xE0truncated".as_slice(), "image/jpeg"),
+            (tiny_cut_jpeg.as_slice(), "image/jpeg"),
+            (half_jpeg.as_slice(), "image/jpeg"),
+            (missing_eoi_jpeg.as_slice(), "image/jpeg"),
+            (corrupt_mid_jpeg.as_slice(), "image/jpeg"),
+            (b"\x89PNG\r\n\x1A\ntruncated".as_slice(), "image/png"),
+            (missing_iend_crc_png.as_slice(), "image/png"),
+            (corrupt_ihdr_png.as_slice(), "image/png"),
+            (corrupt_idat_png.as_slice(), "image/png"),
+            (trailing_chunk_png.as_slice(), "image/png"),
+            (after_iend_png.as_slice(), "image/png"),
+            (short_row_png.as_slice(), "image/png"),
+            (huge_png.as_slice(), "image/png"),
+            (bomb_png.as_slice(), "image/png"),
+            (b"RIFF\0\0\0\0WEBPVP8 ".as_slice(), "image/webp"),
+            (truncated_webp.as_slice(), "image/webp"),
+            (br#"{"error":"unavailable"}"#.as_slice(), "application/json"),
+            (b"<html>error</html>".as_slice(), "text/html"),
+            (b"GIF89a....".as_slice(), "image/gif"),
+        ] {
+            let image = edit_with(
+                &replying_bytes(200, body, &[("content-type", content_type)]),
+                "key",
+                BASE,
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                None,
+            )?;
+            assert_eq!(image.picture, None);
+            assert_eq!(image.text, "");
+            assert!(!image.content_violation);
             assert_eq!(image.generation_id, None);
             assert!(image.usage.is_empty());
         }
@@ -536,7 +702,56 @@ mod tests {
     }
 
     #[test]
-    fn failures_keep_their_reason() {
+    fn content_violation_blackouts_are_dropped_and_free() -> TestResult {
+        let (jpeg, reply) = valid_reply()?;
+        let gen_blocked = generate(
+            &replying_with_headers(200, &reply, &[("x-venice-is-content-violation", "True")]),
+            "key",
+            BASE,
+        )?;
+        assert_eq!(gen_blocked.picture, None);
+        assert_eq!(gen_blocked.text, "");
+        assert!(gen_blocked.content_violation);
+        assert_eq!(
+            gen_blocked.generation_id.as_deref(),
+            Some("generate-image-1")
+        );
+        assert!(gen_blocked.usage.is_empty());
+
+        let gen_allowed = generate(
+            &replying_with_headers(200, &reply, &[("x-venice-is-content-violation", "false")]),
+            "key",
+            BASE,
+        )?;
+        assert!(gen_allowed.picture.is_some());
+        assert!(!gen_allowed.content_violation);
+        assert_eq!(gen_allowed.usage.get("cost"), Some(&json!("0.010000")));
+
+        let edit_blocked = edit_with(
+            &replying_bytes(
+                200,
+                &jpeg,
+                &[
+                    ("x-venice-is-content-violation", " true "),
+                    ("x-request-id", "req-blocked"),
+                ],
+            ),
+            "key",
+            BASE,
+            VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+            None,
+        )?;
+        assert_eq!(edit_blocked.picture, None);
+        assert_eq!(edit_blocked.text, "");
+        assert!(edit_blocked.content_violation);
+        assert_eq!(edit_blocked.generation_id.as_deref(), Some("req-blocked"));
+        assert!(edit_blocked.usage.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn failures_keep_their_reason() -> TestResult {
+        let (jpeg, reply) = valid_reply()?;
         for (status, body, expected) in [
             (200, "{}", OpenRouterChatError::MalformedResponse),
             (
@@ -558,8 +773,8 @@ mod tests {
                 &replying_bytes(422, br#"{"error": "edit rejected"}"#, &[]),
                 "key",
                 BASE,
-                VENICE_SEEDREAM_EDIT_MODEL,
-                "1:1",
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                Some("1:1"),
             ),
             Err(OpenRouterChatError::Http {
                 status_code: 422,
@@ -576,8 +791,8 @@ mod tests {
                 &failing(transport_err.clone()),
                 "key",
                 BASE,
-                VENICE_SEEDREAM_EDIT_MODEL,
-                "1:1",
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                Some("1:1"),
             ),
             Err(transport_err)
         );
@@ -587,22 +802,23 @@ mod tests {
             (" ", BASE, OpenRouterChatError::MissingApiKey),
             ("key", "not a url", OpenRouterChatError::InvalidBaseUrl),
         ] {
-            let transport = replying(200, REPLY);
+            let transport = replying(200, &reply);
             assert_eq!(generate(&transport, key, base), Err(expected.clone()));
             assert!(transport.sent.borrow().is_empty());
-            let edit_transport = replying_bytes(200, b"\xFF\xD8", &[]);
+            let edit_transport = replying_bytes(200, &jpeg, &[]);
             assert_eq!(
                 edit_with(
                     &edit_transport,
                     key,
                     base,
-                    VENICE_SEEDREAM_EDIT_MODEL,
-                    "1:1",
+                    VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                    Some("1:1"),
                 ),
                 Err(expected)
             );
             assert!(edit_transport.sent.borrow().is_empty());
         }
+        Ok(())
     }
 
     #[test]
@@ -610,8 +826,7 @@ mod tests {
         for (usd_micros, expected) in [
             (1, "0.000001"),
             (10_000, "0.010000"),
-            (30_000, "0.030000"),
-            (42_000, "0.042000"),
+            (40_000, "0.040000"),
             (2_500_000, "2.500000"),
         ] {
             assert_eq!(dollars(usd_micros), expected);

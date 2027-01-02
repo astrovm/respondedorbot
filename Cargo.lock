@@ -202,6 +202,7 @@ dependencies = [
  "image",
  "imageproc",
  "native-tls",
+ "png",
  "postgres",
  "postgres-native-tls",
  "proptest",
@@ -216,6 +217,7 @@ dependencies = [
  "thiserror 2.0.27",
  "unicode-normalization",
  "url",
+ "zune-jpeg",
 ]
 
 [[package]]

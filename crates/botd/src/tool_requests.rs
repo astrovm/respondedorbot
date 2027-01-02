@@ -66,7 +66,7 @@ pub enum ExternalToolRequest {
     },
     GenerateImage {
         prompt: String,
-        aspect_ratio: String,
+        aspect_ratio: Option<String>,
         /// Start from the photo in the message or the one it replies to.
         edit_photo: bool,
         caption: String,
@@ -425,8 +425,8 @@ fn image_request(arguments: &Value, locale: Locale) -> Result<ExternalToolReques
         ));
     }
     let aspect_ratio = match arguments.get("aspect_ratio").and_then(Value::as_str) {
-        None => "1:1",
-        Some(ratio) if IMAGE_ASPECT_RATIOS.contains(&ratio) => ratio,
+        None => None,
+        Some(ratio) if IMAGE_ASPECT_RATIOS.contains(&ratio) => Some(ratio.to_owned()),
         Some(_) => {
             return Err(localized(
                 locale,
@@ -437,7 +437,7 @@ fn image_request(arguments: &Value, locale: Locale) -> Result<ExternalToolReques
     };
     Ok(ExternalToolRequest::GenerateImage {
         prompt,
-        aspect_ratio: aspect_ratio.to_owned(),
+        aspect_ratio,
         edit_photo: arguments
             .get("edit_photo")
             .and_then(Value::as_bool)
@@ -1013,7 +1013,7 @@ mod tests {
             validate(json!({"prompt": " a red cube "}), Locale::En),
             Ok(ExternalToolRequest::GenerateImage {
                 prompt: "a red cube".to_owned(),
-                aspect_ratio: "1:1".to_owned(),
+                aspect_ratio: None,
                 edit_photo: false,
                 caption: String::new(),
             })
@@ -1026,7 +1026,7 @@ mod tests {
             request,
             Ok(ExternalToolRequest::GenerateImage {
                 prompt: "make it blue".to_owned(),
-                aspect_ratio: "9:16".to_owned(),
+                aspect_ratio: Some("9:16".to_owned()),
                 edit_photo: true,
                 caption: "Blue".to_owned(),
             })

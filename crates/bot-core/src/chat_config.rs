@@ -27,9 +27,42 @@ pub struct ChatConfig {
     /// Pay scheduled task runs in a group like an AI message from the member
     /// who created them (hourly allowance, who pays first, then the group).
     pub group_pays_tasks: bool,
+    #[serde(default, deserialize_with = "deserialize_chat_model")]
     pub ai_model: ChatModel,
+    #[serde(default, deserialize_with = "deserialize_standard_image_model")]
     pub image_model: StandardImageModel,
+    #[serde(default, deserialize_with = "deserialize_uncensored_image_model")]
     pub uncensored_image_model: UncensoredImageModel,
+}
+
+fn deserialize_or_default<'de, D, T>(
+    deserializer: D,
+    from_key: fn(&str) -> Option<T>,
+) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_str().and_then(from_key).unwrap_or_default())
+}
+
+fn deserialize_chat_model<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ChatModel, D::Error> {
+    deserialize_or_default(deserializer, ChatModel::from_key)
+}
+
+fn deserialize_standard_image_model<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<StandardImageModel, D::Error> {
+    deserialize_or_default(deserializer, StandardImageModel::from_key)
+}
+
+fn deserialize_uncensored_image_model<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<UncensoredImageModel, D::Error> {
+    deserialize_or_default(deserializer, UncensoredImageModel::from_key)
 }
 
 impl Default for ChatConfig {
@@ -178,25 +211,79 @@ mod tests {
 
     #[test]
     fn a_model_this_build_does_not_know_reads_as_the_standard_one() {
-        for value in [json!("other"), json!(null), json!(1), json!("Uncensored")] {
-            assert_eq!(
-                ChatConfig::from_json(&json!({
-                    "ai_model": value,
-                    "image_model": value,
-                    "uncensored_image_model": value,
-                })),
-                Ok(ChatConfig::default())
-            );
+        for value in [
+            json!("other"),
+            json!("qwen"),
+            json!(null),
+            json!(1),
+            json!("Uncensored"),
+        ] {
+            let config = ChatConfig::from_json(&json!({
+                "ai_model": value,
+                "image_model": value,
+                "uncensored_image_model": value,
+            }));
+            assert_eq!(config, Ok(ChatConfig::default()));
         }
         let stored = serde_json::to_value(ChatConfig {
             ai_model: ChatModel::Uncensored,
             image_model: StandardImageModel::Flux,
-            uncensored_image_model: UncensoredImageModel::Chroma,
+            uncensored_image_model: UncensoredImageModel::Lustify,
             ..ChatConfig::default()
         });
         assert!(stored.is_ok_and(|stored| stored["ai_model"] == "uncensored"
             && stored["image_model"] == "flux"
-            && stored["uncensored_image_model"] == "chroma"));
+            && stored["uncensored_image_model"] == "lustify"));
+    }
+
+    #[test]
+    fn direct_serde_deserialization_accepts_legacy_and_unknown_model_fields() {
+        let legacy = json!({
+            "language": "en",
+            "link_mode": "reply",
+            "ai_command_followups": true,
+            "ignore_link_fix_followups": true,
+            "timezone_offset": -3,
+            "ai_random_replies": true,
+            "creditless_user_hourly_limit": 5,
+            "group_pays_first": false,
+            "ignore_media_replies": false,
+            "group_pays_tasks": true
+        });
+        assert_eq!(
+            serde_json::from_value::<ChatConfig>(legacy.clone()).ok(),
+            Some(ChatConfig {
+                language: "en".to_owned(),
+                ..ChatConfig::default()
+            })
+        );
+
+        let mut with_unknowns = legacy.clone();
+        with_unknowns["ai_model"] = json!("retired_chat");
+        with_unknowns["image_model"] = json!("retired_image");
+        with_unknowns["uncensored_image_model"] = json!("qwen");
+        assert_eq!(
+            serde_json::from_value::<ChatConfig>(with_unknowns).ok(),
+            Some(ChatConfig {
+                language: "en".to_owned(),
+                ..ChatConfig::default()
+            })
+        );
+
+        let mut with_valid = legacy;
+        with_valid["ai_model"] = json!("uncensored");
+        with_valid["image_model"] = json!("flux");
+        with_valid["uncensored_image_model"] = json!("anime");
+        assert_eq!(
+            serde_json::from_value::<ChatConfig>(with_valid).ok(),
+            Some(ChatConfig {
+                language: "en".to_owned(),
+                ai_model: ChatModel::Uncensored,
+                image_model: StandardImageModel::Flux,
+                uncensored_image_model: UncensoredImageModel::Anime,
+                ..ChatConfig::default()
+            })
+        );
     }
 
     #[test]
@@ -220,7 +307,7 @@ mod tests {
                 "group_pays_tasks": "off",
                 "ai_model": "uncensored",
                 "image_model": "nano_banana",
-                "uncensored_image_model": "qwen"
+                "uncensored_image_model": "lustify"
             })),
             Ok(ChatConfig {
                 language: "en".to_owned(),
@@ -235,7 +322,7 @@ mod tests {
                 group_pays_tasks: false,
                 ai_model: ChatModel::Uncensored,
                 image_model: StandardImageModel::NanoBanana,
-                uncensored_image_model: UncensoredImageModel::Qwen,
+                uncensored_image_model: UncensoredImageModel::Lustify,
             })
         );
     }
