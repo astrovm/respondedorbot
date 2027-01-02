@@ -436,15 +436,20 @@ fn image_request(arguments: &Value, locale: Locale) -> Result<ExternalToolReques
             ));
         }
     };
-    let model = match arguments.get("model").and_then(Value::as_str) {
-        None => None,
-        Some(key) => Some(AutoImageModel::from_key(key).ok_or_else(|| {
-            localized(
-                locale,
-                "el modelo tiene que ser seedream, chroma, lustify o anime",
-                "model must be seedream, chroma, lustify or anime",
-            )
-        })?),
+    let model = match arguments.get("model") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .and_then(AutoImageModel::from_key)
+                .ok_or_else(|| {
+                    localized(
+                        locale,
+                        "el modelo tiene que ser seedream, chroma, lustify o anime",
+                        "model must be seedream, chroma, lustify or anime",
+                    )
+                })?,
+        ),
     };
     Ok(ExternalToolRequest::GenerateImage {
         prompt,
@@ -1050,7 +1055,7 @@ mod tests {
             Ok(NativeTool::GenerateImage)
         );
         // Long prompts pass request parsing so `ImageTool` can report the
-        // selected model's exact character limit (1,500 vs 4,000).
+        // selected model's exact character limit.
         assert_eq!(
             validate(json!({"prompt": "a".repeat(4001)}), Locale::En),
             Ok(ExternalToolRequest::GenerateImage {
@@ -1079,6 +1084,16 @@ mod tests {
                 "{key}"
             );
         }
+        assert_eq!(
+            validate(json!({"prompt": "x", "model": null}), Locale::En),
+            Ok(ExternalToolRequest::GenerateImage {
+                prompt: "x".to_owned(),
+                aspect_ratio: None,
+                edit_photo: false,
+                caption: String::new(),
+                model: None,
+            })
+        );
         for (arguments, locale, error) in [
             (
                 json!({}),
@@ -1108,6 +1123,16 @@ mod tests {
             ),
             (
                 json!({"prompt": "x", "model": ""}),
+                Locale::En,
+                "model must be seedream, chroma, lustify or anime",
+            ),
+            (
+                json!({"prompt": "x", "model": ["anime"]}),
+                Locale::Es,
+                "el modelo tiene que ser seedream, chroma, lustify o anime",
+            ),
+            (
+                json!({"prompt": "x", "model": 123}),
                 Locale::En,
                 "model must be seedream, chroma, lustify or anime",
             ),

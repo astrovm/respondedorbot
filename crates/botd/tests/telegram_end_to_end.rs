@@ -573,7 +573,9 @@ fn venice_completion(body: &Value) -> (&'static str, String) {
         } else if drawn {
             (json!(UNCENSORED_TASK_REPLY), Value::Null, "stop")
         } else {
-            let calls = calls("generate_image", PICTURE_ARGUMENTS);
+            // Exercise the full Chroma prompt limit through a scheduled task.
+            let arguments = json!({"prompt": "á".repeat(7_500)});
+            let calls = calls("generate_image", &arguments.to_string());
             (Value::Null, calls, "tool_calls")
         };
         let message = json!({"role": "assistant", "content": content,
@@ -1180,6 +1182,13 @@ fn exercise_uncensored_model(
         image_tool_schema(&sent[0])["function"]["parameters"]["properties"]["model"]["enum"],
         json!(["seedream", "chroma", "lustify", "anime"])
     );
+    let auto_properties = &image_tool_schema(&sent[0])["function"]["parameters"]["properties"];
+    assert_eq!(auto_properties["prompt"]["maxLength"], 7_500);
+    assert!(
+        auto_properties["model"]["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("Danbooru tags") && text.contains("Qwen Edit"))
+    );
     // The user pays exactly what Venice and OpenRouter reported.
     let starting = i64::from(STARTING_CREDITS);
     let paid = |calls: i64, openrouter_pics: i64, pictures: i64, edits: i64| {
@@ -1259,7 +1268,8 @@ fn exercise_uncensored_model(
     })?;
     let chroma_turn = requests(venice, PICTURE_PROMPT);
     assert!(chroma_turn.last().is_some_and(|request| {
-        image_tool_schema(request)["function"]["parameters"]["properties"]["model"].is_null()
+        let properties = &image_tool_schema(request)["function"]["parameters"]["properties"];
+        properties["model"].is_null() && properties["prompt"]["maxLength"] == 7_500
     }));
     let (drawn, sent) = pictures();
     assert_eq!(drawn.len(), 2, "{drawn:#?}");
@@ -1288,6 +1298,8 @@ fn exercise_uncensored_model(
     })?;
     let (drawn, sent) = pictures();
     assert_eq!((drawn.len(), sent.len()), (3, 4));
+    assert_eq!(drawn[2].body["model"], "chroma");
+    assert_eq!(drawn[2].body["prompt"], "á".repeat(7_500));
 
     // One more call describes a photo.
     let mut describe = private_message(first_update + 48, user_id, "/describe");

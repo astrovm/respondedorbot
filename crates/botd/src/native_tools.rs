@@ -4,8 +4,12 @@ use serde_json::{Value, json};
 
 use bot_core::ai_calculator::calculate_expression;
 use bot_core::ai_capabilities::render_ai_capabilities;
-use bot_core::image_model::AutoImageModel;
+use bot_core::image_model::{AutoImageModel, ResolvedImageModel};
 use bot_core::locale::Locale;
+use bot_core::provider_pricing::{
+    SEEDREAM_IMAGE_MODEL, VENICE_ANIME_IMAGE_MODEL, VENICE_CHROMA_IMAGE_MODEL,
+    VENICE_LUSTIFY_IMAGE_MODEL, VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+};
 
 use crate::chat_tool_loop::{ConcurrentToolCall, NativeToolRuntime, ToolExecutionResult};
 use crate::tool_arguments::check_arguments;
@@ -185,7 +189,7 @@ impl<Ports: NativeToolPorts> NativeToolBackend for StandardNativeToolBackend<Por
 pub struct NativeToolRegistry<Backend> {
     backend: Backend,
     locale: Locale,
-    auto_image_model: bool,
+    image_model: Option<ResolvedImageModel>,
 }
 
 impl<Backend> NativeToolRegistry<Backend> {
@@ -194,15 +198,14 @@ impl<Backend> NativeToolRegistry<Backend> {
         Self {
             backend,
             locale,
-            auto_image_model: false,
+            image_model: None,
         }
     }
 
-    /// Offers the optional `model` parameter on `generate_image` when the chat
-    /// uses Auto image selection.
+    /// Keep the advertised prompt limit and model options in sync with ImageTool.
     #[must_use]
-    pub const fn with_auto_image_model(mut self, enabled: bool) -> Self {
-        self.auto_image_model = enabled;
+    pub const fn with_image_model(mut self, selection: Option<ResolvedImageModel>) -> Self {
+        self.image_model = selection;
         self
     }
 
@@ -212,11 +215,24 @@ impl<Backend> NativeToolRegistry<Backend> {
     }
 
     fn schema_for(&self, tool: NativeTool) -> Value {
-        if self.auto_image_model && tool == NativeTool::GenerateImage {
-            auto_generate_image_schema()
-        } else {
-            tool_schema(tool)
+        let mut schema = tool_schema(tool);
+        if let (NativeTool::GenerateImage, Some(selection)) = (tool, self.image_model) {
+            let properties = &mut schema["function"]["parameters"]["properties"];
+            let (generate, edit) = selection.models_for(None);
+            if selection.is_auto() {
+                properties["prompt"]["maxLength"] =
+                    json!(VENICE_CHROMA_IMAGE_MODEL.max_prompt_chars);
+                properties["model"] = auto_image_model_parameter();
+                schema["function"]["description"] = json!(AUTO_IMAGE_DESCRIPTION);
+            } else if generate == VENICE_CHROMA_IMAGE_MODEL {
+                properties["prompt"]["maxLength"] = json!(generate.max_prompt_chars);
+                properties["prompt"]["description"] = json!(format!(
+                    "What the picture shows. For photo edits, describe what to change and preserve (max {} characters).",
+                    edit.max_prompt_chars
+                ));
+            }
         }
+        schema
     }
 }
 
@@ -279,15 +295,22 @@ pub fn catalog_schemas() -> Vec<Value> {
     ALL_TOOLS.iter().copied().map(tool_schema).collect()
 }
 
-fn auto_generate_image_schema() -> Value {
-    let mut schema = tool_schema(NativeTool::GenerateImage);
-    schema["function"]["parameters"]["properties"]["model"] = json!({
+const AUTO_IMAGE_DESCRIPTION: &str = "Make a new picture from a text description and send it to the current chat, or change the photo in the user's message or the message they replied to. Use it only when someone asks you to draw, create, generate or edit an image; to show something that exists, find it with web_search and send it with send_media. Pick the optional model per call (defaults to seedream); each picture costs credits. Write the prompt in English with the subject, style, setting and any text to show. It takes from a few seconds to a minute. After sending, reply briefly.";
+
+fn auto_image_model_parameter() -> Value {
+    json!({
         "type": "string",
         "enum": AutoImageModel::ALL.map(AutoImageModel::key),
         "default": AutoImageModel::default().key(),
-        "description": "Optional model choice (defaults to seedream): seedream = default general/high-res/text/edits (filtered, prose); chroma = versatile/scenes/artistic (uncensored, prose, no buzzword tags); lustify = photorealistic people (uncensored, prose or tags, <=1500 chars); anime = anime/manga/illustration (uncensored, comma-separated Danbooru tags, <=1500 chars). With edit_photo=true, non-seedream choices use qwen-edit-uncensored (direct edit instructions, <=1500 chars)."
-    });
-    schema
+        "description": format!(
+            "Choose the image model that best fits the request. seedream (default, filtered) for general images, typography, posters and precise edits. Use natural language (max {} characters). chroma (unrestricted) for varied scenes, photography and artistic styles. Describe the visual style explicitly (max {} characters). lustify (unrestricted) for photorealistic people and portraits. Use natural language or descriptive tags (max {} characters). anime (unrestricted) for anime and manga illustrations. Use comma-separated Danbooru tags (max {} characters). With edit_photo=true, all non-seedream choices use Qwen Edit. Describe what to change and what to preserve (max {} characters).",
+            SEEDREAM_IMAGE_MODEL.max_prompt_chars,
+            VENICE_CHROMA_IMAGE_MODEL.max_prompt_chars,
+            VENICE_LUSTIFY_IMAGE_MODEL.max_prompt_chars,
+            VENICE_ANIME_IMAGE_MODEL.max_prompt_chars,
+            VENICE_QWEN_UNRESTRICTED_EDIT_MODEL.max_prompt_chars,
+        )
+    })
 }
 
 pub(crate) fn tool_schema(tool: NativeTool) -> Value {
@@ -449,7 +472,7 @@ pub(crate) fn tool_schema(tool: NativeTool) -> Value {
             json!({
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "maxLength": 4000, "description": "What the picture shows, or what to change in the photo. Keep it concise (at most 1500 characters for some models)."},
+                    "prompt": {"type": "string", "maxLength": SEEDREAM_IMAGE_MODEL.max_prompt_chars, "description": "What the picture shows, or what to change in the photo. Keep it concise (at most 1500 characters for some models)."},
                     "aspect_ratio": {"type": "string", "enum": ["1:1", "4:3", "3:4", "16:9", "9:16"], "description": "Output aspect ratio. Defaults to 1:1 for new pictures; omit on edits to keep the photo's shape."},
                     "edit_photo": {"type": "boolean", "default": false, "description": "Start from the photo in the user's message or the message they replied to."},
                     "caption": {"type": "string", "maxLength": 1024, "description": "Optional short text shown under the picture."}
@@ -757,7 +780,7 @@ mod tests {
     #[test]
     fn auto_image_model_adds_optional_model_enum_only_when_enabled() {
         let fixed = registry(None);
-        let auto = registry(None).with_auto_image_model(true);
+        let auto = registry(None).with_image_model(Some(ResolvedImageModel::Auto));
 
         let find_image = |schemas: &[Value]| {
             schemas
@@ -773,6 +796,14 @@ mod tests {
 
         assert_eq!(fixed_image, tool_schema(NativeTool::GenerateImage));
         assert!(fixed_image["function"]["parameters"]["properties"]["model"].is_null());
+        assert!(
+            auto_image["function"]["description"]
+                .as_str()
+                .is_some_and(|text| {
+                    text.contains("Pick the optional model per call (defaults to seedream)")
+                        && !text.contains("configured in /config")
+                })
+        );
         assert_eq!(
             auto_image["function"]["parameters"]["properties"]["model"]["type"],
             "string"
@@ -787,7 +818,7 @@ mod tests {
         );
         assert_eq!(
             auto_image["function"]["parameters"]["properties"]["model"]["description"],
-            "Optional model choice (defaults to seedream): seedream = default general/high-res/text/edits (filtered, prose); chroma = versatile/scenes/artistic (uncensored, prose, no buzzword tags); lustify = photorealistic people (uncensored, prose or tags, <=1500 chars); anime = anime/manga/illustration (uncensored, comma-separated Danbooru tags, <=1500 chars). With edit_photo=true, non-seedream choices use qwen-edit-uncensored (direct edit instructions, <=1500 chars)."
+            "Choose the image model that best fits the request. seedream (default, filtered) for general images, typography, posters and precise edits. Use natural language (max 4000 characters). chroma (unrestricted) for varied scenes, photography and artistic styles. Describe the visual style explicitly (max 7500 characters). lustify (unrestricted) for photorealistic people and portraits. Use natural language or descriptive tags (max 1500 characters). anime (unrestricted) for anime and manga illustrations. Use comma-separated Danbooru tags (max 1500 characters). With edit_photo=true, all non-seedream choices use Qwen Edit. Describe what to change and what to preserve (max 1500 characters)."
         );
         assert_eq!(
             auto_image["function"]["parameters"]["required"],

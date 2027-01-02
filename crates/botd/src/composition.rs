@@ -92,7 +92,7 @@ use bot_core::command_state::{
     BOT_MESSAGE_METADATA_TTL_SECONDS, CHAT_HISTORY_WRITE_LIMIT, CHAT_STATE_TTL_SECONDS,
     IncomingCommandWritePlan, OutgoingCommandWritePlan,
 };
-use bot_core::image_model::{ChatModels, SelectedImageModels};
+use bot_core::image_model::{ChatModels, ResolvedImageModel, SelectedImageModels};
 use bot_core::links::replace_social_links;
 use bot_core::market_prices::{
     CryptoAsset, CryptoMarketProvider, MarketCandidate, MarketConversion, MarketPriceCommand,
@@ -3620,7 +3620,7 @@ impl ProductionToolFactory {
         caller: &ToolCaller,
         images: Option<(&ImageGeneration<Billing>, Credits)>,
         polls: &[NativeTool],
-    ) -> Result<(ExternalToolbox, bool), String> {
+    ) -> Result<(ExternalToolbox, Option<ResolvedImageModel>), String> {
         let locale = caller.locale;
         let chat_id = caller.chat_id.as_str();
         let mut toolbox = self
@@ -3677,7 +3677,7 @@ impl ProductionToolFactory {
         let (Some(token), Some(telegram_chat)) =
             (self.telegram_token.as_deref(), caller.telegram_chat)
         else {
-            return Ok((toolbox, false));
+            return Ok((toolbox, None));
         };
         let context = PollToolContext {
             chat_id: telegram_chat,
@@ -3707,7 +3707,7 @@ impl ProductionToolFactory {
             (context, &budget),
             bot_adapters::browser::shared_renderer(),
         )?;
-        let mut auto_image_model = false;
+        let mut image_model = None;
         if let Some((images, credits)) = images {
             // Without a Venice key, these chats use the standard models.
             let venice = images
@@ -3720,7 +3720,7 @@ impl ProductionToolFactory {
                 ChatModel::Standard
             };
             let image_selection = caller.image_models.resolve(effective_chat);
-            auto_image_model = image_selection.is_auto();
+            image_model = Some(image_selection);
             toolbox = toolbox.with_executor(
                 NativeTool::GenerateImage,
                 Box::new(
@@ -3747,20 +3747,20 @@ impl ProductionToolFactory {
                 ),
             );
         }
-        Ok((toolbox, auto_image_model))
+        Ok((toolbox, image_model))
     }
 }
 
 fn tool_registry(
     toolbox: ExternalToolbox,
     locale: bot_core::locale::Locale,
-    auto_image_model: bool,
+    image_model: Option<ResolvedImageModel>,
 ) -> ProductionConversationTools {
     NativeToolRegistry::new(
         StandardNativeToolBackend::new(ValidatedNativeToolPorts::new(toolbox, locale), locale),
         locale,
     )
-    .with_auto_image_model(auto_image_model)
+    .with_image_model(image_model)
 }
 
 impl ConversationToolFactory for ProductionToolFactory {
@@ -3793,7 +3793,7 @@ impl ConversationToolFactory for ProductionToolFactory {
                 ReplyCredits::new(Arc::clone(&images.billing), input),
             )
         });
-        let (mut toolbox, auto_image_model) = self.acting_toolbox(
+        let (mut toolbox, image_model) = self.acting_toolbox(
             &caller,
             images,
             &[NativeTool::CreatePoll, NativeTool::GetPolls],
@@ -3813,7 +3813,7 @@ impl ConversationToolFactory for ProductionToolFactory {
             );
         }
 
-        Ok(tool_registry(toolbox, locale, auto_image_model))
+        Ok(tool_registry(toolbox, locale, image_model))
     }
 }
 
@@ -3849,8 +3849,8 @@ impl crate::native_ai::TaskToolFactory for ProductionToolFactory {
         });
         // The run creates its own poll, so it is delivered after billing.
         self.acting_toolbox(&caller, images, &[NativeTool::GetPolls])
-            .map(|(toolbox, auto_image_model)| {
-                Box::new(tool_registry(toolbox, locale, auto_image_model))
+            .map(|(toolbox, image_model)| {
+                Box::new(tool_registry(toolbox, locale, image_model))
                     as Box<dyn crate::chat_tool_loop::NativeToolRuntime>
             })
     }
@@ -8404,13 +8404,12 @@ mod tests {
                     )),
                 })
         };
-        let has_model_param = |schemas: &[serde_json::Value]| {
-            schemas
+        let image_properties = |schemas: &[serde_json::Value]| {
+            let schema = schemas
                 .iter()
                 .find(|schema| schema["function"]["name"] == "generate_image")
-                .is_some_and(|schema| {
-                    !schema["function"]["parameters"]["properties"]["model"].is_null()
-                })
+                .must();
+            schema["function"]["parameters"]["properties"].clone()
         };
         let task = bot_core::scheduled_tasks::ScheduledTask {
             id: bot_core::scheduled_tasks::TaskId::new("synthetic-auto-task").must(),
@@ -8426,31 +8425,48 @@ mod tests {
             last_execution_id: None,
             resume_at: None,
         };
-        for (with_venice, chat_model, uncensored, expected_auto) in [
-            (true, ChatModel::Standard, UncensoredImageModel::Auto, false),
+        for (with_venice, chat_model, uncensored, expected_auto, max_chars) in [
+            (
+                true,
+                ChatModel::Standard,
+                UncensoredImageModel::Auto,
+                false,
+                4_000,
+            ),
+            (
+                false,
+                ChatModel::Uncensored,
+                UncensoredImageModel::Chroma,
+                false,
+                4_000,
+            ),
             (
                 false,
                 ChatModel::Uncensored,
                 UncensoredImageModel::Auto,
                 false,
+                4_000,
             ),
             (
                 true,
                 ChatModel::Uncensored,
                 UncensoredImageModel::Chroma,
                 false,
+                7_500,
             ),
             (
                 true,
                 ChatModel::Uncensored,
                 UncensoredImageModel::Seedream,
                 false,
+                4_000,
             ),
             (
                 true,
                 ChatModel::Uncensored,
                 UncensoredImageModel::Auto,
                 true,
+                7_500,
             ),
         ] {
             let images = SelectedImageModels {
@@ -8489,11 +8505,6 @@ mod tests {
                 link_image: LinkImage::None,
             };
             let reply_tools = factory.create(&input).must();
-            assert_eq!(
-                has_model_param(&reply_tools.schemas()),
-                expected_auto,
-                "reply with_venice={with_venice} chat={chat_model:?} uncensored={uncensored:?}"
-            );
             let task_tools = crate::native_ai::TaskToolFactory::create(
                 &mut factory,
                 &task,
@@ -8504,11 +8515,14 @@ mod tests {
                 "synthetic-auto-run",
             )
             .must();
-            assert_eq!(
-                has_model_param(&task_tools.schemas()),
-                expected_auto,
-                "task with_venice={with_venice} chat={chat_model:?} uncensored={uncensored:?}"
-            );
+            for schemas in [reply_tools.schemas(), task_tools.schemas()] {
+                let properties = image_properties(&schemas);
+                assert_eq!(!properties["model"].is_null(), expected_auto);
+                assert_eq!(
+                    properties["prompt"]["maxLength"], max_chars,
+                    "with_venice={with_venice} chat={chat_model:?} uncensored={uncensored:?}"
+                );
+            }
         }
     }
 

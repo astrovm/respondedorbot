@@ -1259,6 +1259,60 @@ mod tests {
     }
 
     #[test]
+    fn chroma_prompts_allow_7500_characters_only_for_new_pictures() {
+        for (selection, model) in [
+            (
+                ResolvedImageModel::Fixed(
+                    VENICE_CHROMA_IMAGE_MODEL,
+                    VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                ),
+                None,
+            ),
+            (ResolvedImageModel::Auto, Some(AutoImageModel::Chroma)),
+        ] {
+            let mut image = tool(
+                Ok(made(Some(("image/jpeg", JPEG)), "")),
+                (Some("photo"), Ok(Some(JPEG.to_vec()))),
+                Ok(true),
+                Locale::En,
+            )
+            .with_selection(selection);
+            let request = |length, edit_photo| ExternalToolRequest::GenerateImage {
+                prompt: "á".repeat(length),
+                aspect_ratio: None,
+                edit_photo,
+                caption: String::new(),
+                model,
+            };
+            for (length, edit, expected) in [
+                (
+                    7_501,
+                    false,
+                    "the prompt for chroma can have at most 7500 characters",
+                ),
+                (
+                    1_501,
+                    true,
+                    "the prompt for qwen-edit-uncensored can have at most 1500 characters",
+                ),
+            ] {
+                let result = image.execute(request(length, edit), "over-limit");
+                assert_eq!(result.output, expected);
+                assert_eq!(result.billing_segment, None);
+                assert!(image.credits.held.is_empty());
+                assert!(image.photos.asked.is_empty());
+                assert!(image.generator.asked.borrow().is_empty());
+            }
+            let result = image.execute(request(7_500, false), "at-limit");
+            assert!(result.billing_segment.is_some());
+            assert_eq!(image.credits.held, [("image_generation".to_owned(), 200)]);
+            let calls = image.generator.asked.borrow();
+            assert_eq!(calls[0].0, "chroma");
+            assert_eq!(calls[0].1, "á".repeat(7_500));
+        }
+    }
+
+    #[test]
     fn prompts_past_the_selected_models_limit_are_rejected_without_holding_credits() {
         for (locale, expected) in [
             (
@@ -1303,7 +1357,7 @@ mod tests {
         }
 
         // Photo edits enforce the edit model's limit (1,500 for Qwen Edit)
-        // rather than the generate model's (4,000 for Chroma), without
+        // rather than the generate model's (7,500 for Chroma), without
         // downloading the photo or holding credits.
         let mut edit_tool = new_picture(Ok(made(Some(("image/webp", WEBP)), "")), Locale::En)
             .with_selection(ResolvedImageModel::Fixed(
