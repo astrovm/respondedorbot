@@ -1238,5 +1238,38 @@ mod tests {
         assert_eq!(rejected.billing_segment, None);
         assert!(edit_tool.credits.held.is_empty());
         assert!(edit_tool.generator.asked.borrow().is_empty());
+
+        // Through `ValidatedNativeToolPorts`, prompts over 4,000 chars still
+        // reach `ImageTool` and report the selected model's actual limit.
+        for (models, expected) in [
+            (
+                (
+                    VENICE_LUSTIFY_IMAGE_MODEL,
+                    VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                ),
+                "the prompt for lustify-v8 can have at most 1500 characters",
+            ),
+            (
+                (SEEDREAM_IMAGE_MODEL, SEEDREAM_IMAGE_MODEL),
+                "the prompt for bytedance-seed/seedream-5-5 can have at most 4000 characters",
+            ),
+        ] {
+            let tool = new_picture(Ok(made(Some(("image/webp", WEBP)), "")), Locale::En)
+                .with_models(models);
+            let toolbox = crate::tool_requests::ExternalToolbox::new(Locale::En).with_executor(
+                crate::native_tools::NativeTool::GenerateImage,
+                Box::new(tool),
+            );
+            let mut ports =
+                crate::tool_requests::ValidatedNativeToolPorts::new(toolbox, Locale::En);
+            let result = crate::native_tools::NativeToolPorts::execute_external(
+                &mut ports,
+                crate::native_tools::NativeTool::GenerateImage,
+                &json!({"prompt": "a".repeat(4_001)}),
+                "call-dispatched-long",
+            );
+            assert_eq!(result.output, expected);
+            assert_eq!(result.billing_segment, None);
+        }
     }
 }

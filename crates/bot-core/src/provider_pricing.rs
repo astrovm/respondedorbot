@@ -142,3 +142,33 @@ pub const VENICE_UNCENSORED_PRICING: TokenPricing = TokenPricing {
     audio_input_per_million: None,
     output_per_million: 300_000,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_image_model_declares_its_prompt_character_limit() {
+        for (model, expected_id, expected_limit) in [
+            (SEEDREAM_IMAGE_MODEL, "bytedance-seed/seedream-5-5", 4_000),
+            (FLUX_IMAGE_MODEL, "black-forest-labs/flux-3-1-image", 4_000),
+            (
+                NANO_BANANA_IMAGE_MODEL,
+                "google/gemini-nano-banana-3",
+                4_000,
+            ),
+            (GPT_IMAGE_MODEL, "openai/gpt-image-2.6-sunburst", 4_000),
+            (VENICE_CHROMA_IMAGE_MODEL, "chroma", 4_000),
+            (VENICE_LUSTIFY_IMAGE_MODEL, "lustify-v8", 1_500),
+            (VENICE_ANIME_IMAGE_MODEL, "wai-Illustrious", 1_500),
+            (
+                VENICE_QWEN_UNRESTRICTED_EDIT_MODEL,
+                "qwen-edit-uncensored",
+                1_500,
+            ),
+        ] {
+            assert_eq!(model.id, expected_id);
+            assert_eq!(model.max_prompt_chars, expected_limit);
+        }
+    }
+}
