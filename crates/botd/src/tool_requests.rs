@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use bot_adapters::web_fetch::normalize_http_url;
+use bot_core::image_model::AutoImageModel;
 use bot_core::locale::Locale;
 use bot_core::media_reply::CAPTION_MAX_CHARS;
 use bot_core::polls::{MAX_POLL_OPTIONS, PollRequest};
@@ -70,6 +71,8 @@ pub enum ExternalToolRequest {
         /// Start from the photo in the message or the one it replies to.
         edit_photo: bool,
         caption: String,
+        /// Optional low-cost model picked by the chat in Auto mode.
+        model: Option<AutoImageModel>,
     },
     BotCapabilities,
 }
@@ -433,6 +436,16 @@ fn image_request(arguments: &Value, locale: Locale) -> Result<ExternalToolReques
             ));
         }
     };
+    let model = match arguments.get("model").and_then(Value::as_str) {
+        None => None,
+        Some(key) => Some(AutoImageModel::from_key(key).ok_or_else(|| {
+            localized(
+                locale,
+                "el modelo tiene que ser seedream, chroma, lustify o anime",
+                "model must be seedream, chroma, lustify or anime",
+            )
+        })?),
+    };
     Ok(ExternalToolRequest::GenerateImage {
         prompt,
         aspect_ratio,
@@ -441,6 +454,7 @@ fn image_request(arguments: &Value, locale: Locale) -> Result<ExternalToolReques
             .and_then(Value::as_bool)
             .unwrap_or(false),
         caption: caption(arguments, locale)?,
+        model,
     })
 }
 
@@ -1014,10 +1028,11 @@ mod tests {
                 aspect_ratio: None,
                 edit_photo: false,
                 caption: String::new(),
+                model: None,
             })
         );
         let request = validate(
-            json!({"prompt": "make it blue", "aspect_ratio": "9:16", "edit_photo": true, "caption": "Blue"}),
+            json!({"prompt": "make it blue", "aspect_ratio": "9:16", "edit_photo": true, "caption": "Blue", "model": "chroma"}),
             Locale::Es,
         );
         assert_eq!(
@@ -1027,6 +1042,7 @@ mod tests {
                 aspect_ratio: Some("9:16".to_owned()),
                 edit_photo: true,
                 caption: "Blue".to_owned(),
+                model: Some(AutoImageModel::Chroma),
             })
         );
         assert_eq!(
@@ -1042,8 +1058,27 @@ mod tests {
                 aspect_ratio: None,
                 edit_photo: false,
                 caption: String::new(),
+                model: None,
             })
         );
+        for (key, expected) in [
+            ("seedream", AutoImageModel::Seedream),
+            ("chroma", AutoImageModel::Chroma),
+            ("lustify", AutoImageModel::Lustify),
+            ("anime", AutoImageModel::Anime),
+        ] {
+            assert_eq!(
+                validate(json!({"prompt": "x", "model": key}), Locale::En),
+                Ok(ExternalToolRequest::GenerateImage {
+                    prompt: "x".to_owned(),
+                    aspect_ratio: None,
+                    edit_photo: false,
+                    caption: String::new(),
+                    model: Some(expected),
+                }),
+                "{key}"
+            );
+        }
         for (arguments, locale, error) in [
             (
                 json!({}),
@@ -1060,6 +1095,21 @@ mod tests {
                 json!({"prompt": "x", "aspect_ratio": "21:9"}),
                 Locale::En,
                 "aspect_ratio must be 1:1, 4:3, 3:4, 16:9 or 9:16",
+            ),
+            (
+                json!({"prompt": "x", "model": "flux"}),
+                Locale::Es,
+                "el modelo tiene que ser seedream, chroma, lustify o anime",
+            ),
+            (
+                json!({"prompt": "x", "model": "gpt_image"}),
+                Locale::En,
+                "model must be seedream, chroma, lustify or anime",
+            ),
+            (
+                json!({"prompt": "x", "model": ""}),
+                Locale::En,
+                "model must be seedream, chroma, lustify or anime",
             ),
             (
                 json!({"prompt": "x", "caption": "a".repeat(1025)}),

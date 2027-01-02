@@ -12405,25 +12405,36 @@ mod tests {
         let image_page = format!("{:?}", dispatcher.actions.0.get(2));
         assert!(image_page.contains("✓ Chroma"), "{image_page}");
 
-        // Without Venice available, stale uncensored image buttons cannot
-        // overwrite the stored uncensored image model.
+        // Without Venice available, stale uncensored image buttons (including
+        // Auto) cannot overwrite the stored uncensored image model.
         let mut standard_only = model_dispatcher(ChatModel::Standard, false);
-        assert_eq!(
-            standard_only.dispatch(callback_update(
+        for (stored, data) in [
+            (
+                bot_core::image_model::UncensoredImageModel::Auto,
                 "cfg:image:uncensored:lustify",
-                "private",
-                Some("es")
-            )),
-            Ok(DispatchOutcome::Handled)
-        );
-        assert_eq!(
-            standard_only
-                .config
-                .value
-                .as_ref()
-                .map(|config| config.uncensored_image_model),
-            Ok(bot_core::image_model::UncensoredImageModel::Seedream)
-        );
+            ),
+            (
+                bot_core::image_model::UncensoredImageModel::Chroma,
+                "cfg:image:uncensored:auto",
+            ),
+        ] {
+            standard_only.config.value = Ok(ChatConfig {
+                uncensored_image_model: stored,
+                ..ChatConfig::default()
+            });
+            assert_eq!(
+                standard_only.dispatch(callback_update(data, "private", Some("es"))),
+                Ok(DispatchOutcome::Handled)
+            );
+            assert_eq!(
+                standard_only
+                    .config
+                    .value
+                    .as_ref()
+                    .map(|config| config.uncensored_image_model),
+                Ok(stored)
+            );
+        }
     }
 
     #[test]

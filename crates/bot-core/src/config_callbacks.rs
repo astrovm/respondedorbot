@@ -653,6 +653,10 @@ mod tests {
             image_model: crate::image_model::StandardImageModel::Flux,
             ..standard.clone()
         };
+        let uncensored_seedream = ChatConfig {
+            uncensored_image_model: crate::image_model::UncensoredImageModel::Seedream,
+            ..standard.clone()
+        };
         let lustify = ChatConfig {
             uncensored_image_model: crate::image_model::UncensoredImageModel::Lustify,
             ..standard.clone()
@@ -664,6 +668,7 @@ mod tests {
         for (data, current, expected, changed) in [
             ("cfg:image:standard:flux", &standard, &flux, true),
             ("cfg:image:standard:seedream", &flux, &standard, true),
+            ("cfg:image:standard:auto", &flux, &flux, false),
             ("cfg:image:standard:other", &flux, &flux, false),
             ("cfg:image:uncensored:lustify", &standard, &lustify, true),
             (
@@ -675,6 +680,12 @@ mod tests {
             (
                 "cfg:image:uncensored:seedream",
                 &uncensored_flux,
+                &uncensored_seedream,
+                true,
+            ),
+            (
+                "cfg:image:uncensored:auto",
+                &uncensored_seedream,
                 &standard,
                 true,
             ),

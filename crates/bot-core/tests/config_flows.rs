@@ -119,6 +119,7 @@ fn public_config_callback_planner_covers_every_transition_family() {
         "cfg:creditless:-2",
         "cfg:model:uncensored",
         "cfg:image:standard:flux",
+        "cfg:image:uncensored:auto",
         "cfg:image:uncensored:chroma",
         "cfg:unknown:value",
     ] {

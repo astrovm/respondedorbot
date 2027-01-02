@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use bot_core::ai_calculator::calculate_expression;
 use bot_core::ai_capabilities::render_ai_capabilities;
+use bot_core::image_model::AutoImageModel;
 use bot_core::locale::Locale;
 
 use crate::chat_tool_loop::{ConcurrentToolCall, NativeToolRuntime, ToolExecutionResult};
@@ -184,17 +185,38 @@ impl<Ports: NativeToolPorts> NativeToolBackend for StandardNativeToolBackend<Por
 pub struct NativeToolRegistry<Backend> {
     backend: Backend,
     locale: Locale,
+    auto_image_model: bool,
 }
 
 impl<Backend> NativeToolRegistry<Backend> {
     #[must_use]
     pub const fn new(backend: Backend, locale: Locale) -> Self {
-        Self { backend, locale }
+        Self {
+            backend,
+            locale,
+            auto_image_model: false,
+        }
+    }
+
+    /// Offers the optional `model` parameter on `generate_image` when the chat
+    /// uses Auto image selection.
+    #[must_use]
+    pub const fn with_auto_image_model(mut self, enabled: bool) -> Self {
+        self.auto_image_model = enabled;
+        self
     }
 
     #[must_use]
     pub const fn backend(&self) -> &Backend {
         &self.backend
+    }
+
+    fn schema_for(&self, tool: NativeTool) -> Value {
+        if self.auto_image_model && tool == NativeTool::GenerateImage {
+            auto_generate_image_schema()
+        } else {
+            tool_schema(tool)
+        }
     }
 }
 
@@ -204,7 +226,7 @@ impl<Backend: NativeToolBackend> NativeToolRuntime for NativeToolRegistry<Backen
             .iter()
             .copied()
             .filter(|tool| self.backend.is_available(*tool))
-            .map(tool_schema)
+            .map(|tool| self.schema_for(tool))
             .collect()
     }
 
@@ -232,7 +254,7 @@ impl<Backend: NativeToolBackend> NativeToolRuntime for NativeToolRegistry<Backen
         match NativeTool::from_name(name) {
             Some(tool) => check_arguments(
                 name,
-                &tool_schema(tool)["function"]["parameters"],
+                &self.schema_for(tool)["function"]["parameters"],
                 arguments,
             ),
             None => Ok(arguments),
@@ -255,6 +277,17 @@ impl<Backend: NativeToolBackend> NativeToolRuntime for NativeToolRegistry<Backen
 #[must_use]
 pub fn catalog_schemas() -> Vec<Value> {
     ALL_TOOLS.iter().copied().map(tool_schema).collect()
+}
+
+fn auto_generate_image_schema() -> Value {
+    let mut schema = tool_schema(NativeTool::GenerateImage);
+    schema["function"]["parameters"]["properties"]["model"] = json!({
+        "type": "string",
+        "enum": AutoImageModel::ALL.map(AutoImageModel::key),
+        "default": AutoImageModel::default().key(),
+        "description": "Optional model choice (defaults to seedream): seedream = default general/high-res/text/edits (filtered, prose); chroma = versatile/scenes/artistic (uncensored, prose, no buzzword tags); lustify = photorealistic people (uncensored, prose or tags, <=1500 chars); anime = anime/manga/illustration (uncensored, comma-separated Danbooru tags, <=1500 chars). With edit_photo=true, non-seedream choices use qwen-edit-uncensored (direct edit instructions, <=1500 chars)."
+    });
+    schema
 }
 
 pub(crate) fn tool_schema(tool: NativeTool) -> Value {
@@ -718,6 +751,80 @@ mod tests {
             registry
                 .concurrent_call("unknown", &json!({}), "call")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn auto_image_model_adds_optional_model_enum_only_when_enabled() {
+        let fixed = registry(None);
+        let auto = registry(None).with_auto_image_model(true);
+
+        let find_image = |schemas: &[Value]| {
+            schemas
+                .iter()
+                .find(|schema| schema["function"]["name"] == "generate_image")
+                .cloned()
+                .unwrap_or_default()
+        };
+        let fixed_schemas = fixed.schemas();
+        let auto_schemas = auto.schemas();
+        let fixed_image = find_image(&fixed_schemas);
+        let auto_image = find_image(&auto_schemas);
+
+        assert_eq!(fixed_image, tool_schema(NativeTool::GenerateImage));
+        assert!(fixed_image["function"]["parameters"]["properties"]["model"].is_null());
+        assert_eq!(
+            auto_image["function"]["parameters"]["properties"]["model"]["type"],
+            "string"
+        );
+        assert_eq!(
+            auto_image["function"]["parameters"]["properties"]["model"]["enum"],
+            json!(["seedream", "chroma", "lustify", "anime"])
+        );
+        assert_eq!(
+            auto_image["function"]["parameters"]["properties"]["model"]["default"],
+            "seedream"
+        );
+        assert_eq!(
+            auto_image["function"]["parameters"]["properties"]["model"]["description"],
+            "Optional model choice (defaults to seedream): seedream = default general/high-res/text/edits (filtered, prose); chroma = versatile/scenes/artistic (uncensored, prose, no buzzword tags); lustify = photorealistic people (uncensored, prose or tags, <=1500 chars); anime = anime/manga/illustration (uncensored, comma-separated Danbooru tags, <=1500 chars). With edit_photo=true, non-seedream choices use qwen-edit-uncensored (direct edit instructions, <=1500 chars)."
+        );
+        assert_eq!(
+            auto_image["function"]["parameters"]["required"],
+            json!(["prompt"])
+        );
+        // Every non-image tool schema stays identical between fixed and auto.
+        for (a, b) in fixed_schemas.iter().zip(auto_schemas.iter()) {
+            if a["function"]["name"] != "generate_image" {
+                assert_eq!(a, b);
+            }
+        }
+
+        // Fixed mode rejects a model field; Auto mode accepts and normalizes it
+        // while rejecting pricier or unknown models.
+        assert!(
+            fixed
+                .check_arguments(
+                    "generate_image",
+                    json!({"prompt": "cube", "model": "chroma"})
+                )
+                .is_err_and(|error| error.contains("'model' is not a parameter"))
+        );
+        assert_eq!(
+            auto.check_arguments(
+                "generate_image",
+                json!({"prompt": "cube", "model": "Chroma"})
+            ),
+            Ok(json!({"prompt": "cube", "model": "chroma"}))
+        );
+        assert_eq!(
+            auto.check_arguments("generate_image", json!({"prompt": "cube"})),
+            Ok(json!({"prompt": "cube"}))
+        );
+        assert!(
+            auto.check_arguments("generate_image", json!({"prompt": "cube", "model": "flux"}))
+                .is_err_and(|error| error
+                    .contains("'model' must be one of seedream, chroma, lustify, anime"))
         );
     }
 
