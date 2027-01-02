@@ -87,6 +87,36 @@ impl<Transport: bot_adapters::openrouter_chat::OpenRouterTransport> ImageGenerat
     }
 }
 
+/// Shared by the argument check before a task records an action and by
+/// the executor before it downloads a photo or holds credits.
+pub(crate) fn checked_image_model(
+    selection: ResolvedImageModel,
+    choice: Option<AutoImageModel>,
+    edit_photo: bool,
+    prompt: &str,
+    locale: Locale,
+) -> Result<ImageModel, String> {
+    let (generate_model, edit_model) = selection.models_for(choice);
+    let model = if edit_photo {
+        edit_model
+    } else {
+        generate_model
+    };
+    if prompt.chars().count() > model.max_prompt_chars {
+        return Err(match locale {
+            Locale::Es => format!(
+                "la descripción para {} puede tener hasta {} caracteres",
+                model.id, model.max_prompt_chars
+            ),
+            Locale::En => format!(
+                "the prompt for {} can have at most {} characters",
+                model.id, model.max_prompt_chars
+            ),
+        });
+    }
+    Ok(model)
+}
+
 /// What one `generate_image` call asks for.
 struct ImageAsk<'a> {
     prompt: &'a str,
@@ -155,24 +185,16 @@ where
         if self.budget.spent() {
             return ToolExecutionResult::output(budget_spent_message(locale));
         }
-        let (generate_model, edit_model) = self.selection.models_for(ask.model);
-        let model = if ask.edit_photo {
-            edit_model
-        } else {
-            generate_model
+        let model = match checked_image_model(
+            self.selection,
+            ask.model,
+            ask.edit_photo,
+            ask.prompt,
+            locale,
+        ) {
+            Ok(model) => model,
+            Err(error) => return ToolExecutionResult::output(error),
         };
-        if ask.prompt.chars().count() > model.max_prompt_chars {
-            return ToolExecutionResult::output(match locale {
-                Locale::Es => format!(
-                    "la descripción para {} puede tener hasta {} caracteres",
-                    model.id, model.max_prompt_chars
-                ),
-                Locale::En => format!(
-                    "the prompt for {} can have at most {} characters",
-                    model.id, model.max_prompt_chars
-                ),
-            });
-        }
         let source = if ask.edit_photo {
             match self.source_photo() {
                 Ok(source) => Some(source),

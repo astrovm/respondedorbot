@@ -267,14 +267,18 @@ impl<Backend: NativeToolBackend> NativeToolRuntime for NativeToolRegistry<Backen
     }
 
     fn check_arguments(&self, name: &str, arguments: Value) -> Result<Value, String> {
-        match NativeTool::from_name(name) {
-            Some(tool) => check_arguments(
-                name,
-                &self.schema_for(tool)["function"]["parameters"],
-                arguments,
-            ),
-            None => Ok(arguments),
+        let Some(tool) = NativeTool::from_name(name) else {
+            return Ok(arguments);
+        };
+        let checked = check_arguments(
+            name,
+            &self.schema_for(tool)["function"]["parameters"],
+            arguments,
+        )?;
+        if tool == NativeTool::GenerateImage {
+            crate::tool_requests::image_request(&checked, self.locale, self.image_model)?;
         }
+        Ok(checked)
     }
 
     fn concurrent_call(

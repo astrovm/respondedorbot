@@ -2705,15 +2705,41 @@ mod tests {
 
     #[test]
     fn scheduled_image_arguments_are_checked_before_recording_an_action() {
-        for (model, valid) in [
-            (json!(["anime"]), false),
-            (json!("flux"), false),
-            (json!("Chroma"), true),
+        for (arguments, error) in [
+            (
+                json!({"prompt":"cube","model":["anime"]}),
+                Some("'model' must be"),
+            ),
+            (
+                json!({"prompt":"cube","model":"flux"}),
+                Some("'model' must be"),
+            ),
+            (
+                json!({"prompt":" ","model":"chroma"}),
+                Some("provide a picture description"),
+            ),
+            (
+                json!({"prompt":"cube","caption":"x".repeat(1025)}),
+                Some("the caption can have at most 1024 characters"),
+            ),
+            (
+                json!({"prompt":"x".repeat(1501),"model":"anime"}),
+                Some("wai-Illustrious can have at most 1500"),
+            ),
+            (
+                json!({"prompt":"x".repeat(1501),"model":"chroma","edit_photo":true}),
+                Some("qwen-edit-uncensored can have at most 1500"),
+            ),
+            (
+                json!({"prompt":"x".repeat(7501),"model":"chroma"}),
+                Some("chroma can have at most 7500"),
+            ),
+            (json!({"prompt":"x".repeat(7500),"model":"Chroma"}), None),
         ] {
+            let valid = error.is_none();
             let factory = Factory::new(Ok(()));
             let marks = Arc::clone(&factory.marks);
             let mut provider = acting_provider(factory).with_uncensored_model(&venice_options());
-            let arguments = json!({"prompt": "cube", "model": model});
             provider.transport.responses.replace(VecDeque::from([
                 completion(json!({"content": null, "tool_calls": [{
                     "id": "call-image", "type": "function",
@@ -2730,17 +2756,17 @@ mod tests {
                 )
                 .expect("scheduled image");
             assert!(reply.text.trim().is_empty());
-            assert_eq!(reply.acted, valid, "{model}");
+            assert_eq!(reply.acted, valid, "{error:?}");
             assert_eq!(marks.lock().expect("marks").len(), usize::from(valid));
             assert_eq!(reply.billing_segments.len(), 2 + usize::from(valid));
             let requests = provider.transport.requests.borrow();
             let second = serde_json::from_str::<Value>(&requests[1].body).expect("second request");
             let results = tool_results(&second);
             assert_eq!(results[0].0, "call-image");
-            if valid {
-                assert!(results[0].1.contains(r#""model":"chroma""#));
+            if let Some(message) = error {
+                assert!(results[0].1.contains(message), "{}", results[0].1);
             } else {
-                assert!(results[0].1.contains("'model' must be"));
+                assert!(results[0].1.contains(r#""model":"chroma""#));
             }
         }
     }

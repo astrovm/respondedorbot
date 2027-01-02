@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use bot_adapters::web_fetch::normalize_http_url;
-use bot_core::image_model::AutoImageModel;
+use bot_core::image_model::{AutoImageModel, ResolvedImageModel};
 use bot_core::locale::Locale;
 use bot_core::media_reply::CAPTION_MAX_CHARS;
 use bot_core::polls::{MAX_POLL_OPTIONS, PollRequest};
@@ -409,14 +409,18 @@ pub(crate) fn validate_request(
                 caption,
             })
         }
-        NativeTool::GenerateImage => image_request(arguments, locale),
+        NativeTool::GenerateImage => image_request(arguments, locale, None),
         NativeTool::BotCapabilities => Ok(ExternalToolRequest::BotCapabilities),
     }
 }
 
 const IMAGE_ASPECT_RATIOS: &[&str] = &["1:1", "4:3", "3:4", "16:9", "9:16"];
 
-fn image_request(arguments: &Value, locale: Locale) -> Result<ExternalToolRequest, String> {
+pub(crate) fn image_request(
+    arguments: &Value,
+    locale: Locale,
+    selection: Option<ResolvedImageModel>,
+) -> Result<ExternalToolRequest, String> {
     let prompt = text(arguments, "prompt");
     if prompt.is_empty() {
         return Err(localized(
@@ -451,13 +455,17 @@ fn image_request(arguments: &Value, locale: Locale) -> Result<ExternalToolReques
                 })?,
         ),
     };
+    let edit_photo = arguments
+        .get("edit_photo")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(selection) = selection {
+        crate::image_tool::checked_image_model(selection, model, edit_photo, &prompt, locale)?;
+    }
     Ok(ExternalToolRequest::GenerateImage {
         prompt,
         aspect_ratio,
-        edit_photo: arguments
-            .get("edit_photo")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        edit_photo,
         caption: caption(arguments, locale)?,
         model,
     })
