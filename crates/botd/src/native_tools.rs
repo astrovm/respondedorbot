@@ -202,7 +202,7 @@ impl<Backend> NativeToolRegistry<Backend> {
         }
     }
 
-    /// Keep the advertised prompt limit and model options in sync with ImageTool.
+    /// Expose Auto choices and the longer Chroma prompt limit when available.
     #[must_use]
     pub const fn with_image_model(mut self, selection: Option<ResolvedImageModel>) -> Self {
         self.image_model = selection;

@@ -574,7 +574,8 @@ fn venice_completion(body: &Value) -> (&'static str, String) {
             (json!(UNCENSORED_TASK_REPLY), Value::Null, "stop")
         } else {
             // Exercise the full Chroma prompt limit through a scheduled task.
-            let arguments = json!({"prompt": "á".repeat(7_500)});
+            let arguments =
+                json!({"prompt": "á".repeat(7_500), "aspect_ratio": "16:9", "caption": "Cubo"});
             let calls = calls("generate_image", &arguments.to_string());
             (Value::Null, calls, "tool_calls")
         };

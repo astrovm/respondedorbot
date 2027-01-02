@@ -431,6 +431,21 @@ impl<Transport: OpenRouterTransport> TaskAiProvider for OpenRouterTaskProvider<T
                         }
                     };
                 if let Some(tools) = tools.as_mut().filter(|_| !own) {
+                    // Reject invalid image choices before the replay guard can
+                    // suppress a retry for a picture that was never requested.
+                    let arguments = if name == NativeTool::GenerateImage.name() {
+                        match tools.check_arguments(name, arguments) {
+                            Ok(checked) => checked,
+                            Err(output) => {
+                                request
+                                    .messages
+                                    .push(ChatMessage::tool_result(call.id, output));
+                                continue;
+                            }
+                        }
+                    } else {
+                        arguments
+                    };
                     if acts(name) && !acted {
                         if let Err(error) = self
                             .tools
@@ -2408,27 +2423,21 @@ mod tests {
         assert!(followup["messages"].get(9).is_none());
     }
 
-    /// The chat tools a task gets, reduced to one tool that reads and one
-    /// that posts.
+    /// Use the real registry and argument schemas with a recording backend.
     struct SharedTools;
 
-    impl crate::chat_tool_loop::NativeToolRuntime for SharedTools {
-        fn schemas(&self) -> Vec<Value> {
-            ["polymarket", "send_media"]
-                .map(|name| json!({"type": "function", "function": {"name": name}}))
-                .to_vec()
-        }
-
-        fn contains(&self, name: &str) -> bool {
-            matches!(name, "polymarket" | "send_media")
+    impl crate::native_tools::NativeToolBackend for SharedTools {
+        fn is_available(&self, tool: super::NativeTool) -> bool {
+            matches!(tool.name(), "polymarket" | "send_media" | "generate_image")
         }
 
         fn execute(
             &mut self,
-            name: &str,
+            tool: super::NativeTool,
             arguments: &Value,
             tool_call_id: &str,
         ) -> ToolExecutionResult {
+            let name = tool.name();
             ToolExecutionResult {
                 output: format!("{name} {arguments} {tool_call_id}"),
                 failure_fallback: None,
@@ -2471,7 +2480,10 @@ mod tests {
                 .lock()
                 .map(|mut recorded| recorded.push(models.chat));
             self.tools.clone()?;
-            Ok(Box::new(SharedTools))
+            Ok(Box::new(
+                crate::native_tools::NativeToolRegistry::new(SharedTools, Locale::En)
+                    .with_image_model(Some(models.images.resolve(models.chat))),
+            ))
         }
 
         fn acted(&mut self, _execution_id: &str) -> Result<bool, String> {
@@ -2587,7 +2599,13 @@ mod tests {
         let first = serde_json::from_str::<Value>(&requests[0].body).unwrap_or_default();
         assert_eq!(
             tool_names(&first),
-            ["create_poll", "polymarket", "send_media", "finish_task"]
+            [
+                "create_poll",
+                "polymarket",
+                "send_media",
+                "generate_image",
+                "finish_task"
+            ]
         );
         assert!(!reply.acted);
         let second = serde_json::from_str::<Value>(&requests[1].body).unwrap_or_default();
@@ -2657,7 +2675,10 @@ mod tests {
             super::finish_task_output(Locale::En),
             "Done: this is the task's last run. Write the final message now"
         );
-        assert!(!SharedTools.contains("task_set"));
+        assert!(
+            !crate::native_tools::NativeToolRegistry::new(SharedTools, Locale::En)
+                .contains("task_set")
+        );
     }
 
     fn acting_provider(factory: Factory) -> OpenRouterTaskProvider<Transport> {
@@ -2680,6 +2701,48 @@ mod tests {
             role: "user",
             content: "mandá una foto".to_owned(),
         }]
+    }
+
+    #[test]
+    fn scheduled_image_arguments_are_checked_before_recording_an_action() {
+        for (model, valid) in [
+            (json!(["anime"]), false),
+            (json!("flux"), false),
+            (json!("Chroma"), true),
+        ] {
+            let factory = Factory::new(Ok(()));
+            let marks = Arc::clone(&factory.marks);
+            let mut provider = acting_provider(factory).with_uncensored_model(&venice_options());
+            let arguments = json!({"prompt": "cube", "model": model});
+            provider.transport.responses.replace(VecDeque::from([
+                completion(json!({"content": null, "tool_calls": [{
+                    "id": "call-image", "type": "function",
+                    "function": {"name": "generate_image", "arguments": arguments.to_string()}
+                }]})),
+                completion(json!({"content": " "})),
+            ]));
+            let reply = provider
+                .complete(
+                    &prompt(),
+                    &task("en"),
+                    "task123:1000",
+                    ChatModels::from_chat(ChatModel::Uncensored),
+                )
+                .expect("scheduled image");
+            assert!(reply.text.trim().is_empty());
+            assert_eq!(reply.acted, valid, "{model}");
+            assert_eq!(marks.lock().expect("marks").len(), usize::from(valid));
+            assert_eq!(reply.billing_segments.len(), 2 + usize::from(valid));
+            let requests = provider.transport.requests.borrow();
+            let second = serde_json::from_str::<Value>(&requests[1].body).expect("second request");
+            let results = tool_results(&second);
+            assert_eq!(results[0].0, "call-image");
+            if valid {
+                assert!(results[0].1.contains(r#""model":"chroma""#));
+            } else {
+                assert!(results[0].1.contains("'model' must be"));
+            }
+        }
     }
 
     #[test]

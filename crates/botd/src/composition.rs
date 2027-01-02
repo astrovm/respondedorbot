@@ -8518,6 +8518,12 @@ mod tests {
             for schemas in [reply_tools.schemas(), task_tools.schemas()] {
                 let properties = image_properties(&schemas);
                 assert_eq!(!properties["model"].is_null(), expected_auto);
+                if with_venice && uncensored == UncensoredImageModel::Chroma {
+                    assert_eq!(
+                        properties["prompt"]["description"],
+                        "What the picture shows. For photo edits, describe what to change and preserve (max 1500 characters)."
+                    );
+                }
                 assert_eq!(
                     properties["prompt"]["maxLength"], max_chars,
                     "with_venice={with_venice} chat={chat_model:?} uncensored={uncensored:?}"
