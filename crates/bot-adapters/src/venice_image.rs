@@ -143,11 +143,9 @@ fn edit_venice_image_with<T: OpenRouterTransport>(
 
 /// Maximum decoded PNG pixel buffer accepted from Venice (64 MiB).
 const MAX_PNG_DECODE_BYTES: usize = 64 * 1024 * 1024;
-/// Mandatory 12-byte PNG `IEND` trailer (0 length + `IEND` + CRC `0xAE426082`).
-const PNG_IEND_CHUNK: &[u8] = b"\x00\x00\x00\x00IEND\xAE\x42\x60\x82";
 
 /// Verifies the payload decodes as a valid JPEG (strict mode with EOI), PNG
-/// (decoded through `IEND` with no trailing bytes), or WebP image so
+/// (decoded through the first `IEND` with no trailing bytes), or WebP image so
 /// truncated, corrupt, or non-image HTTP 200 responses are never billed or
 /// sent to Telegram.
 fn verified_picture(bytes: Vec<u8>) -> Option<Picture> {
@@ -174,10 +172,26 @@ const fn within_png_decode_limit(size: usize) -> bool {
     size <= MAX_PNG_DECODE_BYTES
 }
 
-fn valid_png(bytes: &[u8]) -> bool {
-    if !bytes.ends_with(PNG_IEND_CHUNK) {
-        return false;
+/// Walks PNG chunk headers to ensure the first `IEND` chunk reaches the exact
+/// end of `bytes`, rejecting duplicate `IEND` chunks or appended data.
+fn png_ends_at_first_iend(bytes: &[u8]) -> bool {
+    let mut offset = 8_usize;
+    while let Some(header) = bytes.get(offset..offset.saturating_add(8)) {
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let kind = &header[4..8];
+        let next = offset.saturating_add(12).saturating_add(len);
+        if next > bytes.len() {
+            return false;
+        }
+        offset = next;
+        if kind == b"IEND" {
+            return offset == bytes.len();
+        }
     }
+    false
+}
+
+fn valid_png(bytes: &[u8]) -> bool {
     let limits = png::Limits {
         bytes: MAX_PNG_DECODE_BYTES,
     };
@@ -190,7 +204,9 @@ fn valid_png(bytes: &[u8]) -> bool {
         .filter(|&size| within_png_decode_limit(size))
         .is_some_and(|size| {
             let mut buffer = vec![0; size];
-            reader.next_frame(&mut buffer).is_ok() && reader.finish().is_ok()
+            reader.next_frame(&mut buffer).is_ok()
+                && reader.finish().is_ok()
+                && png_ends_at_first_iend(bytes)
         })
 }
 
@@ -601,8 +617,8 @@ mod tests {
             out
         };
 
-        assert!(within_png_decode_limit(MAX_PNG_DECODE_BYTES));
-        assert!(!within_png_decode_limit(MAX_PNG_DECODE_BYTES + 1));
+        assert!(within_png_decode_limit(67_108_864));
+        assert!(!within_png_decode_limit(67_108_865));
 
         let full_png = tiny_image(ImageFormat::Png)?;
         let missing_iend_crc_png = full_png[..full_png.len() - 4].to_vec();
@@ -620,6 +636,20 @@ mod tests {
         // Append trailing bytes after a valid PNG's IEND.
         let mut after_iend_png = full_png.clone();
         after_iend_png.extend_from_slice(&[0x00, 0x00, 0x00, 0x20, b't', b'E', b'X', b't']);
+        // Append a duplicate 12-byte IEND chunk after the first IEND.
+        let mut duplicate_iend_png = full_png.clone();
+        duplicate_iend_png.extend_from_slice(&full_png[full_png.len() - 12..]);
+        // Append garbage plus a second IEND chunk after the first IEND.
+        let mut garbage_then_iend_png = full_png.clone();
+        garbage_then_iend_png.extend_from_slice(b"garbage");
+        garbage_then_iend_png.extend_from_slice(&full_png[full_png.len() - 12..]);
+
+        // Exercise all png_ends_at_first_iend boundary paths directly too.
+        assert!(png_ends_at_first_iend(&full_png));
+        assert!(!png_ends_at_first_iend(&full_png[..full_png.len() - 12]));
+        assert!(!png_ends_at_first_iend(&missing_iend_crc_png));
+        assert!(!png_ends_at_first_iend(&duplicate_iend_png));
+        assert!(!png_ends_at_first_iend(&garbage_then_iend_png));
         // Valid CRCs throughout, but IHDR declares height=2 while IDAT has 1 row
         // (only rejected by `next_frame()`, not `finish()`).
         let short_row_png = rewrite_ihdr_dims(&full_png, 1, 2);
@@ -648,6 +678,8 @@ mod tests {
             json!([BASE64_STANDARD.encode(&corrupt_idat_png)]).to_string(),
             json!([BASE64_STANDARD.encode(&trailing_chunk_png)]).to_string(),
             json!([BASE64_STANDARD.encode(&after_iend_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&duplicate_iend_png)]).to_string(),
+            json!([BASE64_STANDARD.encode(&garbage_then_iend_png)]).to_string(),
             json!([BASE64_STANDARD.encode(&short_row_png)]).to_string(),
             json!([BASE64_STANDARD.encode(&huge_png)]).to_string(),
             json!([BASE64_STANDARD.encode(&bomb_png)]).to_string(),
@@ -676,6 +708,8 @@ mod tests {
             (corrupt_idat_png.as_slice(), "image/png"),
             (trailing_chunk_png.as_slice(), "image/png"),
             (after_iend_png.as_slice(), "image/png"),
+            (duplicate_iend_png.as_slice(), "image/png"),
+            (garbage_then_iend_png.as_slice(), "image/png"),
             (short_row_png.as_slice(), "image/png"),
             (huge_png.as_slice(), "image/png"),
             (bomb_png.as_slice(), "image/png"),

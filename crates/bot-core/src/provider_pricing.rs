@@ -30,6 +30,9 @@ pub struct ImageModel {
     /// The `modalities` the model accepts on OpenRouter. An image-only model
     /// refuses a request that also asks for text.
     pub modalities: &'static [&'static str],
+    /// Maximum prompt length the provider accepts for this model, in
+    /// characters (capped at the tool's 4,000-character limit).
+    pub max_prompt_chars: usize,
     pub max_usd_micros: i128,
 }
 
@@ -39,6 +42,7 @@ pub const SEEDREAM_IMAGE_MODEL: ImageModel = ImageModel {
     id: "bytedance-seed/seedream-5-5",
     provider: OPENROUTER_PROVIDER,
     modalities: &["image"],
+    max_prompt_chars: 4_000,
     max_usd_micros: 50_000,
 };
 
@@ -48,6 +52,7 @@ pub const FLUX_IMAGE_MODEL: ImageModel = ImageModel {
     id: "black-forest-labs/flux-3-1-image",
     provider: OPENROUTER_PROVIDER,
     modalities: &["image"],
+    max_prompt_chars: 4_000,
     max_usd_micros: 100_000,
 };
 
@@ -57,6 +62,7 @@ pub const NANO_BANANA_IMAGE_MODEL: ImageModel = ImageModel {
     id: "google/gemini-nano-banana-3",
     provider: OPENROUTER_PROVIDER,
     modalities: &["image", "text"],
+    max_prompt_chars: 4_000,
     max_usd_micros: 250_000,
 };
 
@@ -66,6 +72,7 @@ pub const GPT_IMAGE_MODEL: ImageModel = ImageModel {
     id: "openai/gpt-image-2.6-sunburst",
     provider: OPENROUTER_PROVIDER,
     modalities: &["image"],
+    max_prompt_chars: 4_000,
     max_usd_micros: 400_000,
 };
 
@@ -74,6 +81,7 @@ pub const VENICE_CHROMA_IMAGE_MODEL: ImageModel = ImageModel {
     id: "chroma",
     provider: VENICE_PROVIDER,
     modalities: &["image"],
+    max_prompt_chars: 4_000,
     max_usd_micros: 10_000,
 };
 
@@ -82,6 +90,7 @@ pub const VENICE_LUSTIFY_IMAGE_MODEL: ImageModel = ImageModel {
     id: "lustify-v8",
     provider: VENICE_PROVIDER,
     modalities: &["image"],
+    max_prompt_chars: 1_500,
     max_usd_micros: 10_000,
 };
 
@@ -90,6 +99,7 @@ pub const VENICE_ANIME_IMAGE_MODEL: ImageModel = ImageModel {
     id: "wai-Illustrious",
     provider: VENICE_PROVIDER,
     modalities: &["image"],
+    max_prompt_chars: 1_500,
     max_usd_micros: 10_000,
 };
 
@@ -99,6 +109,7 @@ pub const VENICE_QWEN_UNRESTRICTED_EDIT_MODEL: ImageModel = ImageModel {
     id: "qwen-edit-uncensored",
     provider: VENICE_PROVIDER,
     modalities: &["image"],
+    max_prompt_chars: 1_500,
     max_usd_micros: 40_000,
 };
 
